@@ -88,14 +88,15 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         const auto divisor = rate.at(1).toDouble();
         project.fps = divisor > 0 ? project.fps / divisor : 0;
     }
-    if (project.frames < 1 || project.fps <= 0)
+    if (project.frames < 0 || project.fps <= 0)
         return {};
     project.inPoint = root.value("inPoint").toInt(-1);
     project.outPoint = root.value("outPoint").toInt(-1);
     const auto tracks = root.value("tracks").toArray();
     for (const auto &value : tracks) {
         const auto source = value.toObject();
-        TimelineTrack track{source.value("kind").toString() == "video", source.value("number").toInt(), {}};
+        TimelineTrack track{source.value("kind").toString() == "video",
+                            source.value("number").toInt(), source.value("locked").toBool(), {}};
         const auto clips = source.value("clips").toArray();
         for (const auto &value : clips) {
             const auto clip = value.toObject();
@@ -149,6 +150,8 @@ public:
                 [this] { markIn(); });
         connect(new QShortcut(QKeySequence(Qt::Key_O), this), &QShortcut::activated, this,
                 [this] { markOut(); });
+        connect(new QShortcut(QKeySequence(Qt::Key_Delete), this), &QShortcut::activated, this,
+                [this] { chooseDelete(); });
         updateActions();
     }
 
@@ -163,12 +166,16 @@ public:
     }
 
     void editTo(const QString &filename, const QString &operation) {
-        if (!splitButton_->isEnabled() || filename.isEmpty()) return;
+        if (filename.isEmpty()) return;
+        const bool deleting = operation == "--delete";
+        if (deleting ? !deleteButton_->isEnabled() : !splitButton_->isEnabled()) return;
         opening_ = QFileInfo(filename).absoluteFilePath();
         openingFrame_ = position_;
         openingEdit_ = true;
         statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(opening_).fileName()));
-        QStringList arguments{room_, operation, QString::number(openingFrame_), "--save-copy", opening_};
+        QStringList arguments{room_, operation};
+        if (!deleting) arguments << QString::number(openingFrame_);
+        arguments << "--save-copy" << opening_;
         const auto selected = timeline_->selectedClip();
         if (!selected.isEmpty()) arguments << "--selected-clip" << selected;
         run(load_, arguments);
@@ -176,7 +183,7 @@ public:
     }
 
     void exportTo(const QString &filename, bool rangeOnly = false) {
-        if (closing_ || room_.isEmpty() || load_.state() != QProcess::NotRunning
+        if (closing_ || !frames_ || room_.isEmpty() || load_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || filename.isEmpty()) return;
         exporting_ = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(exporting_).fileName()));
@@ -229,6 +236,9 @@ private:
             chooseEdit("--trim-tail", "-trimmed.room", tr("Save after trimming the end"));
         });
         trimButton_->setMenu(trimOptions);
+        deleteButton_ = new QPushButton(tr("Delete into copy..."));
+        deleteButton_->setObjectName("deleteProject");
+        deleteButton_->setToolTip(tr("Delete the selected clip and its unlocked links"));
         exportButton_ = new QPushButton(tr("Export"));
         exportButton_->setObjectName("exportProject");
         auto *formats = new QMenu(exportButton_);
@@ -246,12 +256,14 @@ private:
         bar->addWidget(projectName_, 1);
         bar->addWidget(splitButton_);
         bar->addWidget(trimButton_);
+        bar->addWidget(deleteButton_);
         bar->addWidget(exportButton_);
         layout->addLayout(bar);
         connect(openButton_, &QPushButton::clicked, this, [this] { chooseRoom(); });
         connect(splitButton_, &QPushButton::clicked, this, [this] {
             chooseEdit("--split-frame", "-split.room", tr("Split into a new project"));
         });
+        connect(deleteButton_, &QPushButton::clicked, this, [this] { chooseDelete(); });
         connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, [this] { chooseRoom(); });
 
         auto *workspace = new QSplitter(Qt::Vertical);
@@ -339,6 +351,12 @@ private:
                                              tr("Editroom projects (*.room *.cutplay)")));
     }
 
+    void chooseDelete() {
+        if (deleteButton_->isEnabled()) {
+            chooseEdit("--delete", "-deleted.room", tr("Save after deleting the selection"));
+        }
+    }
+
     void chooseEdit(const QString &operation, const QString &suffix, const QString &title) {
         const QFileInfo project(room_);
         const auto suggested = project.dir().filePath(project.completeBaseName() + suffix);
@@ -379,7 +397,7 @@ private:
     void finishOpen(bool ok) {
         if (closing_) { operationFinished(); return; }
         const auto project = ok ? decodeTimeline(load_.readAllStandardOutput()) : ProjectView{};
-        if (!project.frames) {
+        if (project.fps <= 0) {
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
             operationFinished();
@@ -414,8 +432,16 @@ private:
         }
         showRange();
         position_ = -1;
-        preview_->showFrame({}, tr("Loading frame..."));
-        seek(std::min(openingFrame_, frames_ - 1));
+        if (frames_) {
+            preview_->showFrame({}, tr("Loading frame..."));
+            seek(std::min(openingFrame_, frames_ - 1));
+        } else {
+            ++requested_;
+            seekTimer_.stop();
+            previewState_->clear();
+            positionLabel_->clear();
+            preview_->showFrame({}, tr("The timeline is empty"));
+        }
         const auto name = QFileInfo(room_).fileName();
         statusBar()->showMessage(openingEdit_ ? tr("Saved %1").arg(name)
                                                : tr("Opened %1").arg(name), 4000);
@@ -438,7 +464,7 @@ private:
     QString previewFile() const { return previewDir_.filePath("preview.png"); }
 
     void renderFrame() {
-        if (closing_ || previewJob_.state() != QProcess::NotRunning) return;
+        if (closing_ || !frames_ || previewJob_.state() != QProcess::NotRunning) return;
         if (!previewDir_.isValid()) {
             previewState_->clear();
             preview_->showFrame({}, tr("Could not create a temporary directory for previews."));
@@ -516,10 +542,11 @@ private:
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
-        trimButton_->setEnabled(splitButton_->isEnabled() && !timeline_->selectedClip().isEmpty());
-        exportButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty()
+        trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
+        deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
+        exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
                                  && exportJob_.state() == QProcess::NotRunning);
-        rangeButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
+        rangeButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
         clearRange_->setEnabled(in_ >= 0 || out_ >= 0);
         rangeVideo_->setEnabled(hasRange());
         rangeAudio_->setEnabled(hasRange());
@@ -561,6 +588,7 @@ private:
     QPushButton *openButton_;
     QPushButton *splitButton_;
     QPushButton *trimButton_;
+    QPushButton *deleteButton_;
     QPushButton *exportButton_;
     QListWidget *mediaList_;
     Preview *preview_;

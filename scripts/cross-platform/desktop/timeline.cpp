@@ -22,6 +22,7 @@ TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
 }
 
 void TimelineView::setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks) {
+    hasProject_ = true;
     frameCount_ = frameCount;
     fps_ = frameRate;
     position_ = 0;
@@ -58,7 +59,8 @@ void TimelineView::paintEvent(QPaintEvent *) {
     painter.fillRect(rect(), QColor("#171d28"));
     if (!frameCount_) {
         painter.setPen(QColor("#8591a5"));
-        painter.drawText(rect(), Qt::AlignCenter, tr("No timeline open"));
+        painter.drawText(rect(), Qt::AlignCenter,
+                         hasProject_ ? tr("No clips on the timeline") : tr("No timeline open"));
         return;
     }
 
@@ -139,6 +141,7 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
             for (const auto &clip : tracks_[row].clips) {
                 if (event->pos().x() >= frameX(clip.start) && event->pos().x() < frameX(clip.end)) {
                     selected_ = clip.id;
+                    selectionLocked_ = tracks_[row].locked;
                     break;
                 }
             }

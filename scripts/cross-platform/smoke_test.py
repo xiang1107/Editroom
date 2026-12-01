@@ -226,6 +226,63 @@ def verify_audio(tool, output, seconds=3, expected_tones=None):
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
 
+def verify_delete(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    original = json.loads(before)
+    project = original["project"]
+    clips = project["clips"]
+    delete = ["--delete", "--selected-clip"]
+    output = room.with_name("deleted.room")
+    arguments = [*invocation, *delete, clips[1]["id"], "--save-copy", str(output)]
+    plan = json.loads(subprocess.check_output(arguments, encoding="utf-8"))
+    saved = json.loads(output.read_text(encoding="utf-8"))["project"]
+    require(saved["clips"] == [clips[0], clips[3]], "Deletion affected unrelated clips or left a linked clip")
+    require(len(saved["assets"]) == len(project["assets"]) and plan["frames"] == 90,
+            "Deletion removed source media or shifted the timeline")
+    require(room.read_bytes() == before, "Deleting changed the input project")
+
+    invalid = room.with_name("locked-delete.room")
+    locked = subprocess.run([*invocation, *delete, clips[3]["id"], "--save-copy", str(invalid)],
+                            capture_output=True)
+    require(locked.returncode != 0 and not invalid.exists(), "Deletion on a locked track succeeded")
+
+    condition = room.with_name("locked-link.room")
+    changed = json.loads(before)
+    changed["project"]["clips"][3]["linkID"] = clips[1]["linkID"]
+    condition.write_text(json.dumps(changed), encoding="utf-8")
+    result = room.with_name("locked-link-result.room")
+    subprocess.run([sys.executable, str(PROBE), str(condition), *delete, clips[1]["id"],
+                    "--save-copy", str(result)], check=True, capture_output=True)
+    survivors = json.loads(result.read_text(encoding="utf-8"))["project"]["clips"]
+    require(survivors == [clips[0], changed["project"]["clips"][3]], "Deletion changed a locked link")
+
+    single = room.with_name("single.room")
+    changed["project"]["clips"] = clips[:1]
+    single.write_text(json.dumps(changed), encoding="utf-8")
+    empty = room.with_name("empty.room")
+    plan = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(single), *delete,
+                                               clips[0]["id"], "--save-copy", str(empty)], encoding="utf-8"))
+    require(plan["frames"] == 0 and not plan["tracks"], "Deleting the final clip did not create an empty timeline")
+    reopened = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(empty)], encoding="utf-8"))
+    require(reopened == plan, "Could not reopen the empty project")
+    rejected = subprocess.run([sys.executable, str(PROBE), str(empty), "--render",
+                               str(room.with_name("empty.mp4"))], capture_output=True)
+    require(rejected.returncode != 0 and b"timeline is empty" in rejected.stderr,
+            "An empty timeline should not render")
+
+    if melt is not None:
+        video = output.with_suffix(".mp4")
+        subprocess.run([sys.executable, str(PROBE), str(output), "--render", str(video),
+                        "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(video), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 90 * 3, "Deleting clips shifted the rendered timeline")
+        for index in range(90):
+            expected = 15 if 15 <= index < 75 else 0
+            verify_pixel(expected, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, video, expected_tones=((0.75, (False, False)), (1.2, (False, True))))
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -273,6 +330,8 @@ def main():
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
+        verify_delete(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):

@@ -106,9 +106,7 @@ def load_timeline(room, saved=None):
         entries.sort(key=lambda entry: entry["start"])
         if any(a["end"] > b["start"] for a, b in zip(entries, entries[1:])):
             raise ValueError(f"Overlapping clips on track {track['id']}")
-        active_tracks.append(dict(kind=kind, number=number, clips=entries))
-    if not active_tracks:
-        raise ValueError("The timeline has no enabled video or audio clips")
+        active_tracks.append(dict(kind=kind, number=number, locked=bool(track.get("locked")), clips=entries))
     points = {key: min(length, frame(project[key], fps)) for key in ("inPoint", "outPoint")
               if project.get(key) is not None}
     if len(points) == 2 and points["inPoint"] > points["outPoint"]:
@@ -161,17 +159,13 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     timeline = load_timeline(room, saved)
     if not 0 <= frame_number < timeline["frames"]:
         raise ValueError("The edit frame must be on the timeline")
-    if destination.suffix.lower() != ".room":
-        raise ValueError("The edited copy must use the .room extension")
-    if destination.exists():
-        raise ValueError(f"Output already exists: {destination}")
+    validate_copy_path(destination)
 
     project = saved["project"]
     fps = Fraction(timeline["fps"])
     cut = Fraction(frame_number, 1) / fps
     minimum = Fraction(1, 2) / fps
-    locked = {track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]
-              if track.get("locked")}
+    locked = locked_tracks(project)
 
     def crosses_cut(clip):
         start = Fraction(str(clip["start"]))
@@ -186,7 +180,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
             raise ValueError("The selected clip is locked or does not cross the edit frame")
         link = selected.get("linkID")
         targets = [clip for clip in targets if clip is selected
-                   or (link and (clip.get("linkID") or "").lower() == link.lower())]
+                   or same_link(clip, link)]
 
     if not targets:
         raise ValueError("No unlocked clips cross the edit frame")
@@ -219,7 +213,46 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
         right_clips.append(right)
 
     project["clips"].extend(right_clips)
-    rebase_media(project, room.parent, destination.parent)
+    return write_project_copy(saved, room, destination)
+
+
+def locked_tracks(project):
+    return {track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]
+            if track.get("locked")}
+
+
+def same_link(clip, link):
+    return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
+
+
+def delete_copy(room, destination, selected_clip):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    load_timeline(room, saved)
+    project = saved["project"]
+    locked = locked_tracks(project)
+    selected = next((clip for clip in project["clips"]
+                     if clip["id"].lower() == selected_clip.lower()), None)
+    if selected is None:
+        raise ValueError("The selected clip is no longer in the project")
+    if selected["trackID"].lower() in locked:
+        raise ValueError("The selected clip is on a locked track")
+    link = selected.get("linkID")
+    project["clips"] = [clip for clip in project["clips"] if not
+                        (clip["trackID"].lower() not in locked and
+                         (clip is selected or same_link(clip, link)))]
+    return write_project_copy(saved, room, destination)
+
+
+def validate_copy_path(destination):
+    if destination.suffix.lower() != ".room":
+        raise ValueError("The edited copy must use the .room extension")
+    if destination.exists():
+        raise ValueError(f"Output already exists: {destination}")
+
+
+def write_project_copy(saved, room, destination):
+    rebase_media(saved["project"], room.parent, destination.parent)
     result = load_timeline(destination, saved)
     with TemporaryDirectory(prefix="editroom-", dir=destination.parent) as working:
         temporary = Path(working) / "project.room"
@@ -310,6 +343,8 @@ def timeline_range(timeline, start, end):
 
 
 def render(timeline, output, melt="melt", seek_frame=None):
+    if timeline["frames"] == 0:
+        raise ValueError("The timeline is empty")
     output = output.resolve()
     if seek_frame is not None:
         if not 0 <= seek_frame < timeline["frames"] or output.suffix.lower() != ".png":
@@ -349,6 +384,7 @@ def main():
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
+    edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
@@ -358,15 +394,19 @@ def main():
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"), (args.trim_tail, "trim-tail"))
     frame_number, operation = next(((position, name) for position, name in edits if position is not None),
                                    (None, None))
+    if args.delete:
+        operation = "delete"
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation is None:
         parser.error("--selected-clip requires an edit")
-    if operation in ("trim-head", "trim-tail") and args.selected_clip is None:
-        parser.error("Trimming requires --selected-clip")
+    if operation in ("trim-head", "trim-tail", "delete") and args.selected_clip is None:
+        parser.error("Trimming and deletion require --selected-clip")
     try:
         room = args.room.resolve()
-        if args.save_copy:
+        if args.delete:
+            timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif args.save_copy:
             timeline = edit_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip, operation)
         else:
             timeline = load_timeline(room)
