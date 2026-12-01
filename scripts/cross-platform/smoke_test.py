@@ -604,6 +604,41 @@ def verify_track_gain(room, tool, melt=None):
                 f"Track gain affected the wrong audio or amount: {ratios}")
 
 
+def verify_clip_gain(room, tool, melt):
+    source = room.with_name("track-gain.room")
+    saved = json.loads(source.read_text(encoding="utf-8"))
+    clips = saved["project"]["clips"]
+    clip = clips[2]
+    other = dict(clip, id=uid("unadjusted same-track tone"), start=2, duration=1, linkID=None)
+    clips.append(other)
+    source = room.with_name("two-clips-same-track.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    destination = room.with_name("clip-gain.room")
+    args = [sys.executable, str(PROBE)]
+    plan = json.loads(subprocess.check_output([*args, str(source), "--clip-gain", "-6", "--selected-clip",
+                                               clip["id"], "--save-copy", str(destination)], encoding="utf-8"))
+    gains = [rendered["gainDB"] for rendered in plan["tracks"][0]["clips"]]
+    require(gains == [-12, -6], "Clip and track gain were not combined without changing other clips")
+    records = json.loads(destination.read_text(encoding="utf-8"))["project"]["clips"]
+    require(records == [*clips[:2], dict(clip, gainDB=-6), *clips[3:]],
+            "Clip gain changed other clip properties or its linked partner")
+    invalid = room.with_name("invalid-clip-gain.room")
+    for target in (clips[1], clips[3]):
+        check = subprocess.run([*args, str(source), "--clip-gain", "1", "--selected-clip", target["id"],
+                                "--save-copy", str(invalid)], capture_output=True)
+        require(check.returncode != 0 and not invalid.exists(), "Non-audio or locked clip gain was accepted")
+    wav = destination.with_suffix(".wav")
+    subprocess.run([*args, str(destination), "--render", str(wav), "--melt", melt], check=True)
+    neutral = mono_samples(tool, room.with_suffix(".wav"))
+    adjusted = mono_samples(tool, wav)
+    reference = tone_amplitude(neutral, 1.2, 440)
+    ratios = [tone_amplitude(adjusted, time, 440) / reference for time in (1.3, 2.3)]
+    require(all(abs(ratio - 10 ** (db / 20)) < 0.02 for ratio, db in zip(ratios, (-12, -6))),
+            f"Different clips on a track did not get their own gain: {ratios}")
+    require(abs(tone_amplitude(adjusted, 1.3, 880) / tone_amplitude(neutral, 1.3, 880) - 1) < 0.02,
+            "Clip gain changed the other track")
+
+
 def verify_track_structure(room):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -850,6 +885,8 @@ def main():
             print("PASS: all 90 video frames, H.264/AAC output, WAV duration and audio mixing/sync")
             verify_track_gain(room, tool, melt)
             print("PASS: per-track dB gain measured against an unchanged track")
+            verify_clip_gain(room, tool, melt)
+            print("PASS: selected clip dB gain combines with track gain without changing other clips")
             for index in (29, 30, 60, 75):
                 still = room.with_name(f"frame-{index}.png")
                 subprocess.run([*invocation, "--render", str(still), "--frame", str(index),

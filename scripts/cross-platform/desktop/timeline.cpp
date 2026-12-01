@@ -46,6 +46,17 @@ void TimelineView::setRange(int start, int end) {
     update();
 }
 
+const TimelineClip *TimelineView::selectedAudioClip() const {
+    if (!canEditSelection()) return nullptr;
+    for (const auto &track : tracks_) {
+        if (track.video) continue;
+        for (const auto &clip : track.clips) {
+            if (clip.id == selected_) return &clip;
+        }
+    }
+    return nullptr;
+}
+
 void TimelineView::clearSelection() {
     selected_.clear();
     if (drag_) drag_->canceled = true;

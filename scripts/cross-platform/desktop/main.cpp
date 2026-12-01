@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <utility>
 
 namespace {
@@ -133,7 +134,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
             const auto clip = value.toObject();
             track.clips.push_back({clip.value("start").toInt(), clip.value("end").toInt(),
                                    clip.value("id").toString(), clip.value("name").toString(),
-                                   clip.value("offline").toBool()});
+                                   clip.value("offline").toBool(),
+                                   clip.value("gainDB").toDouble()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -306,6 +308,8 @@ private:
             editTimeline("--move-to", position_);
         });
         moveAction_->setObjectName("moveClipToPlayhead");
+        clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
+        clipGainAction_->setObjectName("setAudioClipGain");
 
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
@@ -595,11 +599,27 @@ private:
         loadProject(LoadMode::Relink, target, position_, arguments);
     }
 
-    void addTrack(const QString &kind) {
-        applyTrackEdit({"--add-track", kind});
+    void setClipGain() {
+        const auto *clip = timeline_->selectedAudioClip();
+        if (!clipGainAction_->isEnabled() || !clip) return;
+        const auto clipId = clip->id;
+        const auto previousGain = clip->gain;
+        const auto value = askGain(tr("Audio clip gain"), previousGain);
+        if (value) applyTimelineEdit({"--clip-gain", *value, "--selected-clip", clipId});
     }
 
-    void applyTrackEdit(const QStringList &edit) {
+    std::optional<QString> askGain(const QString &title, double previousGain) {
+        bool ok = false;
+        const auto value = QInputDialog::getDouble(this, title, tr("Gain (dB)"), previousGain, -60, 12, 1, &ok);
+        if (ok && value != previousGain) return QString::number(value, 'f', 1);
+        return std::nullopt;
+    }
+
+    void addTrack(const QString &kind) {
+        applyTimelineEdit({"--add-track", kind});
+    }
+
+    void applyTimelineEdit(const QStringList &edit) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         const auto target = nextWorkingCopy();
         if (target.isEmpty()) return;
@@ -637,17 +657,14 @@ private:
         const auto *action = controls.exec(position);
         if (!action || !openButton_->isEnabled()) return;
         if (action == gain) {
-            bool ok = false;
-            const auto value = QInputDialog::getDouble(this, tr("Track gain"), tr("Gain (dB)"),
-                                                        currentGain, -60, 12, 1, &ok);
-            if (ok && value != currentGain)
-                applyTrackEdit({"--track-setting", trackId, "gainDB", QString::number(value, 'f', 1)});
+            const auto value = askGain(tr("Track gain"), currentGain);
+            if (value) applyTimelineEdit({"--track-setting", trackId, "gainDB", *value});
         } else if (action == remove) {
             if (count && QMessageBox::question(this, tr("Remove track"),
                     tr("Remove %1 and its %n clip(s)?", nullptr, count).arg(name)) != QMessageBox::Yes) return;
-            applyTrackEdit({"--remove-track", trackId});
+            applyTimelineEdit({"--remove-track", trackId});
         } else {
-            applyTrackEdit({"--track-setting", trackId, action->data().toString(),
+            applyTimelineEdit({"--track-setting", trackId, action->data().toString(),
                             action->isChecked() ? "on" : "off"});
         }
     }
@@ -1070,6 +1087,7 @@ private:
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
+        clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedAudioClip());
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
         addAudioTrack_->setEnabled(saveAsAction_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
@@ -1135,6 +1153,7 @@ private:
     QAction *undoAction_;
     QAction *redoAction_;
     QAction *moveAction_;
+    QAction *clipGainAction_;
     QAction *addVideoTrack_;
     QAction *addAudioTrack_;
     QLabel *projectName_;

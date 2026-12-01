@@ -46,7 +46,9 @@ def validate_clip(clip, kind):
     defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
                               "voiceIsolation"))
-    defaults.update(freeze=False, reversed=False, speed=1, fadeIn=0, fadeOut=0, gainDB=0)
+    defaults.update(freeze=False, reversed=False, speed=1, fadeIn=0, fadeOut=0)
+    if kind != "audio":
+        defaults["gainDB"] = 0
     for key, default in defaults.items():
         value = clip.get(key)
         if value is not None and value != default:
@@ -114,7 +116,7 @@ def load_timeline(room, saved=None):
             shown = dict(name=media["name"], path=media["path"], offline=media["offline"])
         else:
             shown = dict(name=(clip.get("text") or {}).get("string", clip["kind"]), path="", offline=False)
-        shown.update(id=clip["id"], start=start, end=end)
+        shown.update(id=clip["id"], start=start, end=end, gainDB=clip.get("gainDB", 0))
         display_tracks[track_id]["clips"].append(shown)
         if not enabled:
             continue
@@ -131,9 +133,9 @@ def load_timeline(room, saved=None):
         else:
             entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
             if kind == "audio":
-                gain = float(track.get("gainDB", 0))
+                gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
-                    raise ValueError(f"Audio track {track['id']} uses invalid gain")
+                    raise ValueError(f"Audio clip {clip['id']} or its track has invalid gain")
                 if gain:
                     entry["gainDB"] = gain
             entries.append(entry)
@@ -296,6 +298,19 @@ def edit_gain(value):
     if not -60 <= gain <= 12:
         raise ValueError("Audio gain must be between -60 and +12 dB")
     return round(gain, 1)
+
+
+def clip_gain_copy(room, destination, clip_id, gain):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
+    if selected is None or selected["kind"] != "audio":
+        raise ValueError("Select an audio clip to change its gain")
+    if selected["trackID"].lower() in locked_tracks(project):
+        raise ValueError("The selected clip is on a locked track")
+    selected["gainDB"] = gain
+    return write_project_copy(saved, room, destination)
 
 
 def track_setting_copy(room, destination, track_id, setting, value):
@@ -787,6 +802,7 @@ def main():
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
+    edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
     edits.add_argument("--add-track", choices=("video", "audio"), help="Add a blank track")
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
@@ -816,6 +832,8 @@ def main():
         operation = "track"
     if args.relink_media:
         operation = "relink"
+    if args.clip_gain is not None:
+        operation = "clip-gain"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
@@ -833,7 +851,7 @@ def main():
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -865,6 +883,8 @@ def main():
             else:
                 raise ValueError("Track state must be on or off")
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
+        elif operation == "clip-gain":
+            timeline = clip_gain_copy(room, args.save_copy.resolve(), args.selected_clip, edit_gain(args.clip_gain))
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
         elif deleting:
