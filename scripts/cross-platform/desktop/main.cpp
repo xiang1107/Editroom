@@ -85,6 +85,7 @@ struct ProjectView {
     double fps = 0;
     int inPoint = -1;
     int outPoint = -1;
+    QString documentHash;
     std::vector<TimelineTrack> tracks;
 };
 
@@ -102,6 +103,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         return {};
     project.inPoint = root.value("inPoint").toInt(-1);
     project.outPoint = root.value("outPoint").toInt(-1);
+    project.documentHash = root.value("documentHash").toString();
     const auto tracks = root.value("tracks").toArray();
     for (const auto &value : tracks) {
         const auto source = value.toObject();
@@ -134,7 +136,7 @@ QString backendError(QProcess &process) {
     return lines.constLast();
 }
 
-enum class LoadMode { Open, New, SaveAs, Edit, Import, Undo, Redo };
+enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Undo, Redo };
 
 struct Revision {
     QString filename;
@@ -157,7 +159,7 @@ public:
         connect(&seekTimer_, &QTimer::timeout, this, [this] { renderFrame(); });
         timeline_->seek = [this](int frame) { seek(frame); };
         timeline_->selectionChanged = [this] { updateActions(); };
-        timeline_->moveSelection = [this](int frame) { chooseMove(frame); };
+        timeline_->moveSelection = [this](int frame) { editTimeline("--move-to", frame); };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
@@ -185,21 +187,26 @@ public:
     void openRoom(const QString &filename, bool create = false) {
         if (closing_ || load_.state() != QProcess::NotRunning || filename.isEmpty()) return;
         const auto target = QFileInfo(filename).absoluteFilePath();
-        statusBar()->showMessage((create ? tr("Creating %1...") : tr("Opening %1..."))
-                                 .arg(QFileInfo(target).fileName()));
-        QStringList arguments{target};
-        if (create) arguments << "--new";
-        loadProject(create ? LoadMode::New : LoadMode::Open, target, 0, arguments);
+        confirmLeave([this, target, create] {
+            const auto working = nextWorkingCopy();
+            if (working.isEmpty()) return;
+            pendingDocument_ = target;
+            statusBar()->showMessage((create ? tr("Creating %1...") : tr("Opening %1..."))
+                                     .arg(QFileInfo(target).fileName()));
+            QStringList arguments{target, "--workspace-copy", working};
+            if (create) arguments << "--new";
+            loadProject(create ? LoadMode::New : LoadMode::Open, working, 0, arguments);
+        });
     }
 
-    void editTo(const QString &filename, const QString &operation, int destination = -1) {
-        if (filename.isEmpty()) return;
+    void editTimeline(const QString &operation, int destination = -1) {
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         const bool moving = operation == "--move-to";
         if (deleting ? !deleteButton_->isEnabled()
                      : moving ? !moveAction_->isEnabled() : !splitButton_->isEnabled()) return;
-        const auto target = QFileInfo(filename).absoluteFilePath();
-        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(target).fileName()));
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) return;
+        statusBar()->showMessage(tr("Applying edit..."));
         QStringList arguments{room_, operation};
         const int editFrame = destination >= 0 ? destination : position_;
         if (!deleting) arguments << QString::number(editFrame);
@@ -224,6 +231,19 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override {
+        if (!closing_ && load_.state() != QProcess::NotRunning) {
+            closeAfterLoad_ = true;
+            event->ignore();
+            return;
+        }
+        if (!closing_ && isDirty()) {
+            event->ignore();
+            confirmLeave([this] {
+                closing_ = true;
+                QTimer::singleShot(0, this, [this] { close(); });
+            });
+            return;
+        }
         if (!busy()) {
             pausePlayback(false);
             QMainWindow::closeEvent(event);
@@ -240,6 +260,9 @@ protected:
 private:
     void buildUi() {
         auto *file = menuBar()->addMenu(tr("&File"));
+        saveAction_ = file->addAction(tr("&Save"), this, [this] { saveDocument(document_); });
+        saveAction_->setShortcuts(QKeySequence::Save);
+        saveAction_->setObjectName("saveProject");
         saveAsAction_ = file->addAction(tr("Save &As..."), this, [this] { chooseSaveAs(); });
         saveAsAction_->setShortcuts(QKeySequence::SaveAs);
         saveAsAction_->setObjectName("saveProjectAs");
@@ -252,8 +275,8 @@ private:
         undoAction_->setObjectName("undoEdit");
         redoAction_->setObjectName("redoEdit");
         edit->addSeparator();
-        moveAction_ = edit->addAction(tr("Move clip to playhead..."), this, [this] {
-            chooseMove(position_);
+        moveAction_ = edit->addAction(tr("Move clip to playhead"), this, [this] {
+            editTimeline("--move-to", position_);
         });
         moveAction_->setObjectName("moveClipToPlayhead");
 
@@ -272,25 +295,25 @@ private:
         newButton_->setObjectName("newProject");
         openButton_ = new QPushButton(tr("Open project..."));
         openButton_->setObjectName("openProject");
-        splitButton_ = new QPushButton(tr("Split into copy..."));
+        splitButton_ = new QPushButton(tr("Split"));
         splitButton_->setObjectName("splitProject");
         splitButton_->setToolTip(tr("Split the selected clip and its links, or all unlocked clips, at the playhead"));
-        trimButton_ = new QPushButton(tr("Trim into copy"));
+        trimButton_ = new QPushButton(tr("Trim"));
         trimButton_->setObjectName("trimProject");
         auto *trimOptions = new QMenu(trimButton_);
-        trimOptions->addAction(tr("Trim start to playhead..."), this, [this] {
-            chooseEdit("--trim-head", "-trimmed.room", tr("Save after trimming the start"));
+        trimOptions->addAction(tr("Trim start to playhead"), this, [this] {
+            editTimeline("--trim-head");
         });
-        trimOptions->addAction(tr("Trim end to playhead..."), this, [this] {
-            chooseEdit("--trim-tail", "-trimmed.room", tr("Save after trimming the end"));
+        trimOptions->addAction(tr("Trim end to playhead"), this, [this] {
+            editTimeline("--trim-tail");
         });
         trimButton_->setMenu(trimOptions);
-        deleteButton_ = new QPushButton(tr("Delete into copy"));
+        deleteButton_ = new QPushButton(tr("Delete"));
         deleteButton_->setObjectName("deleteProject");
         deleteButton_->setToolTip(tr("Delete the selected clip and its unlocked links"));
         auto *deletions = new QMenu(deleteButton_);
-        deletions->addAction(tr("Delete..."), this, [this] { chooseDelete(); });
-        deletions->addAction(tr("Ripple delete..."), this, [this] { chooseDelete(true); });
+        deletions->addAction(tr("Delete"), this, [this] { chooseDelete(); });
+        deletions->addAction(tr("Ripple delete"), this, [this] { chooseDelete(true); });
         deleteButton_->setMenu(deletions);
         exportButton_ = new QPushButton(tr("Export"));
         exportButton_->setObjectName("exportProject");
@@ -317,7 +340,7 @@ private:
         connect(new QShortcut(QKeySequence::New, this), &QShortcut::activated, this, [this] { chooseNewRoom(); });
         connect(openButton_, &QPushButton::clicked, this, [this] { chooseRoom(); });
         connect(splitButton_, &QPushButton::clicked, this, [this] {
-            chooseEdit("--split-frame", "-split.room", tr("Split into a new project"));
+            editTimeline("--split-frame");
         });
         connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, [this] { chooseRoom(); });
 
@@ -337,7 +360,7 @@ private:
         auto *mediaBar = new QHBoxLayout;
         importButton_ = new QPushButton(tr("Import..."));
         importButton_->setObjectName("importMedia");
-        importButton_->setToolTip(tr("Append media to the timeline in a project copy"));
+        importButton_->setToolTip(tr("Append media to the timeline"));
         mediaBar->addWidget(mediaTitle, 1);
         mediaBar->addWidget(importButton_);
         mediaLayout->addLayout(mediaBar);
@@ -420,7 +443,7 @@ private:
 
     void chooseNewRoom() {
         if (!newButton_->isEnabled()) return;
-        const auto folder = room_.isEmpty() ? QDir::home() : QFileInfo(room_).dir();
+        const auto folder = document_.isEmpty() ? QDir::home() : QFileInfo(document_).dir();
         auto filename = QFileDialog::getSaveFileName(this, tr("New Editroom project"),
                                                      folder.filePath("Untitled.room"),
                                                      tr("Editroom projects (*.room)"), nullptr,
@@ -431,21 +454,16 @@ private:
 
     void chooseRoom() {
         if (!openButton_->isEnabled()) return;
-        openRoom(QFileDialog::getOpenFileName(this, tr("Open Editroom project"), room_,
+        openRoom(QFileDialog::getOpenFileName(this, tr("Open Editroom project"), document_,
                                              tr("Editroom projects (*.room *.cutplay)")));
     }
 
     void chooseDelete(bool ripple = false) {
-        if (!deleteButton_->isEnabled()) return;
-        if (ripple) {
-            chooseEdit("--ripple-delete", "-ripple.room", tr("Save after ripple deleting the selection"));
-        } else {
-            chooseEdit("--delete", "-deleted.room", tr("Save after deleting the selection"));
-        }
+        editTimeline(ripple ? "--ripple-delete" : "--delete");
     }
 
     QString chooseRoomCopy(const QString &suffix, const QString &title) {
-        const QFileInfo project(room_);
+        const QFileInfo project(document_);
         const auto suggested = project.dir().filePath(project.completeBaseName() + suffix);
         auto filename = QFileDialog::getSaveFileName(this, title, suggested,
                                                      tr("Editroom projects (*.room)"), nullptr,
@@ -457,33 +475,54 @@ private:
     void chooseSaveAs() {
         if (!saveAsAction_->isEnabled()) return;
         const auto filename = chooseRoomCopy("-copy.room", tr("Save Editroom project as"));
-        if (filename.isEmpty()) return;
-        const auto target = QFileInfo(filename).absoluteFilePath();
-        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(target).fileName()));
-        const QStringList arguments{room_, "--copy-project", target, "--in-frame", QString::number(in_),
-                                    "--out-frame", QString::number(out_)};
-        loadProject(LoadMode::SaveAs, target, position_, arguments);
+        if (!filename.isEmpty()) saveDocument(QFileInfo(filename).absoluteFilePath(), true);
     }
 
-    void chooseMove(int destination) {
-        if (!moveAction_->isEnabled()) return;
-        const auto target = chooseRoomCopy("-moved.room", tr("Save after moving the selected clip"));
-        editTo(target, "--move-to", destination);
+    void saveDocument(const QString &filename, bool saveAs = false, std::function<void()> next = {}) {
+        if (filename.isEmpty() || load_.state() != QProcess::NotRunning) return;
+        pendingDocument_ = filename;
+        afterSave_ = std::move(next);
+        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(filename).fileName()));
+        QStringList arguments{room_, "--in-frame", QString::number(in_), "--out-frame", QString::number(out_)};
+        if (saveAs) {
+            arguments << "--copy-project" << filename << "--report-document-hash";
+        } else {
+            arguments << "--replace-project" << filename << "--expected-hash" << documentHash_;
+        }
+        loadProject(saveAs ? LoadMode::SaveAs : LoadMode::Save, room_, position_, arguments);
     }
 
-    void chooseEdit(const QString &operation, const QString &suffix, const QString &title) {
-        editTo(chooseRoomCopy(suffix, title), operation);
+    QString nextWorkingCopy() {
+        if (workspace_.isValid()) return workspace_.filePath(QString("revision-%1.room").arg(++revisionNumber_));
+        QMessageBox::warning(this, tr("Editroom"), tr("Could not create a folder for the working project."));
+        return {};
+    }
+
+    bool isDirty() const {
+        return !document_.isEmpty()
+            && (room_ != saved_.filename || in_ != saved_.inPoint || out_ != saved_.outPoint);
+    }
+
+    void confirmLeave(std::function<void()> next) {
+        if (!isDirty()) {
+            next();
+            return;
+        }
+        const auto answer = QMessageBox::warning(this, tr("Unsaved changes"),
+            tr("Save changes to %1?").arg(QFileInfo(document_).fileName()),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        if (answer == QMessageBox::Save) saveDocument(document_, false, std::move(next));
+        else if (answer == QMessageBox::Discard) next();
     }
 
     void chooseImport() {
         if (!importButton_->isEnabled()) return;
         const auto files = QFileDialog::getOpenFileNames(this, tr("Import audio and video"),
-                                                        QFileInfo(room_).absolutePath(),
+                                                        QFileInfo(document_).absolutePath(),
                                                         tr("All files (*)"));
         if (files.isEmpty()) return;
-        auto filename = chooseRoomCopy("-imported.room", tr("Save project with imported media"));
-        if (filename.isEmpty()) return;
-        const auto target = QFileInfo(filename).absoluteFilePath();
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) return;
         statusBar()->showMessage(tr("Importing media..."));
         QStringList arguments{room_, "--save-copy", target, "--ffprobe", ffprobe_};
         for (const auto &file : files) arguments << "--append-media" << file;
@@ -491,7 +530,7 @@ private:
     }
 
     void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
-        const QFileInfo project(room_);
+        const QFileInfo project(document_);
         const auto suggested = project.dir().filePath(project.completeBaseName()
                                                        + (rangeOnly ? "-range" : "") + extension);
         auto filename = QFileDialog::getSaveFileName(this, tr("Export"), suggested, filter,
@@ -540,8 +579,6 @@ private:
         case LoadMode::New:
             undo_.clear();
             redo_.clear();
-            [[fallthrough]];
-        case LoadMode::SaveAs:
             return {opening_, openingFrame_, project.inPoint, project.outPoint};
         case LoadMode::Edit:
         case LoadMode::Import:
@@ -557,6 +594,9 @@ private:
             source.pop_back();
             return revision;
         }
+        case LoadMode::Save:
+        case LoadMode::SaveAs:
+            return previous_;
         }
         return {};
     }
@@ -565,6 +605,7 @@ private:
         switch (loadMode_) {
         case LoadMode::Open: return tr("Could not open project");
         case LoadMode::New: return tr("Could not create project");
+        case LoadMode::Save: return tr("Could not save project");
         case LoadMode::SaveAs: return tr("Could not save project copy");
         case LoadMode::Edit: return tr("Could not save project edit");
         case LoadMode::Import: return tr("Could not import media");
@@ -578,9 +619,10 @@ private:
         switch (loadMode_) {
         case LoadMode::Open: return tr("Opened %1").arg(name);
         case LoadMode::New:
-        case LoadMode::SaveAs:
-        case LoadMode::Edit:
-        case LoadMode::Import: return tr("Saved %1").arg(name);
+        case LoadMode::Save:
+        case LoadMode::SaveAs: return tr("Saved %1").arg(name);
+        case LoadMode::Edit: return tr("Edit applied");
+        case LoadMode::Import: return tr("Media imported");
         case LoadMode::Undo: return tr("Undid edit");
         case LoadMode::Redo: return tr("Redid edit");
         }
@@ -590,11 +632,27 @@ private:
     void finishOpen(bool ok) {
         if (closing_) { operationFinished(); return; }
         const auto project = ok ? decodeTimeline(load_.readAllStandardOutput()) : ProjectView{};
-        if (project.fps <= 0) {
+        const bool saving = loadMode_ == LoadMode::Save || loadMode_ == LoadMode::SaveAs;
+        const bool opening = loadMode_ == LoadMode::Open || loadMode_ == LoadMode::New;
+        if (project.fps <= 0 || ((saving || opening) && project.documentHash.isEmpty())) {
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
-            operationFinished();
+            afterSave_ = {};
             QMessageBox::warning(this, projectErrorTitle(), details);
+            operationFinished();
+            return;
+        }
+
+        if (saving || opening) {
+            document_ = pendingDocument_;
+            documentHash_ = project.documentHash;
+        }
+        if (saving) {
+            saved_ = previous_;
+            statusBar()->showMessage(projectStatus(QFileInfo(document_).fileName()), 4000);
+            auto next = std::exchange(afterSave_, {});
+            operationFinished();
+            if (next) next();
             return;
         }
 
@@ -603,8 +661,6 @@ private:
         room_ = revision.filename;
         frames_ = project.frames;
         fps_ = project.fps;
-        projectName_->setText(QFileInfo(room_).fileName());
-        projectName_->setToolTip(room_);
         mediaList_->clear();
         QSet<QString> added;
         for (const auto &track : project.tracks) {
@@ -619,6 +675,7 @@ private:
         timeline_->setProject(frames_, fps_, project.tracks);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
         out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
+        if (opening) saved_ = {room_, revision.frame, in_, out_};
         showRange();
         position_ = -1;
         if (frames_) {
@@ -631,7 +688,7 @@ private:
             positionLabel_->clear();
             preview_->showFrame({}, tr("The timeline is empty"));
         }
-        const auto name = QFileInfo(room_).fileName();
+        const auto name = QFileInfo(document_).fileName();
         statusBar()->showMessage(projectStatus(name), 4000);
         operationFinished();
     }
@@ -870,7 +927,13 @@ private:
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         newButton_->setEnabled(openButton_->isEnabled());
-        saveAsAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
+        saveAction_->setEnabled(openButton_->isEnabled() && isDirty());
+        saveAsAction_->setEnabled(openButton_->isEnabled() && !document_.isEmpty());
+        const auto name = QFileInfo(document_).fileName();
+        if (!name.isEmpty()) {
+            projectName_->setText(name + (isDirty() ? " *" : ""));
+            projectName_->setToolTip(document_);
+        }
         undoAction_->setEnabled(openButton_->isEnabled() && !undo_.empty());
         redoAction_->setEnabled(openButton_->isEnabled() && !redo_.empty());
         playButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
@@ -890,14 +953,22 @@ private:
 
     void operationFinished() {
         updateActions();
-        if (closing_ && !busy()) QTimer::singleShot(0, this, [this] { close(); });
+        if ((closing_ && !busy()) || (closeAfterLoad_ && load_.state() == QProcess::NotRunning)) {
+            closeAfterLoad_ = false;
+            QTimer::singleShot(0, this, [this] { close(); });
+        }
     }
 
     QString python_;
     QString melt_;
     QString ffprobe_;
     QString room_;
+    QString document_;
+    QString documentHash_;
+    QString pendingDocument_;
     QString opening_;
+    QTemporaryDir workspace_;
+    quint64 revisionNumber_ = 0;
     QString exporting_;
     QTemporaryDir previewDir_;
     QProcess load_;
@@ -923,10 +994,14 @@ private:
     quint64 requested_ = 0;
     quint64 rendering_ = 0;
     bool closing_ = false;
+    bool closeAfterLoad_ = false;
+    std::function<void()> afterSave_;
+    Revision saved_;
     LoadMode loadMode_ = LoadMode::Open;
     Revision previous_;
     std::vector<Revision> undo_;
     std::vector<Revision> redo_;
+    QAction *saveAction_;
     QAction *saveAsAction_;
     QAction *undoAction_;
     QAction *redoAction_;

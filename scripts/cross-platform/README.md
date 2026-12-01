@@ -1,6 +1,6 @@
 # Editroom cross-platform media prototype
 
-This command-line prototype reads a version 1 `.room` project and renders a basic SDR timeline with MLT. It leaves the project and its media unchanged. It supports video and audio cuts, source trims, track ordering, gaps, video track visibility, audio mute and solo, and audio mixing. It reports unsupported active effects such as titles, transitions, speed changes, and custom gain. It exports H.264/AAC MP4, 48 kHz stereo PCM WAV, or a PNG of an individual timeline frame.
+This command-line prototype reads a version 1 `.room` project and renders a basic SDR timeline with MLT. Inspection and rendering read from the project and its media. It supports video and audio cuts, source trims, track ordering, gaps, video track visibility, audio mute and solo, and audio mixing. It reports unsupported active effects such as titles, transitions, speed changes, and custom gain. It exports H.264/AAC MP4, 48 kHz stereo PCM WAV, or a PNG of an individual timeline frame.
 
 Media resolves relative to the project first, then by its original absolute path. Copy the project and media with their relative layout intact. The prototype ignores macOS bookmarks and cached transcodes.
 
@@ -77,7 +77,7 @@ Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, toget
 
 ## Move a clip to a new position
 
-Use **Edit → Move clip to playhead** after selecting a clip and placing the playhead. You can also **Shift-drag** a clip horizontally to see its proposed position before saving. Its linked clips move by the same amount on their original tracks. The move requires room on all affected tracks and skips saving if a linked clip is locked or would move before the timeline start.
+Use **Edit → Move clip to playhead** after selecting a clip and placing the playhead. You can also **Shift-drag** a clip horizontally to preview its position before dropping it. Its linked clips move by the same amount on their original tracks. The move requires room on all affected tracks and is canceled if a linked clip is locked or would move before the timeline start.
 
 ```sh
 python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip UUID --move-to 60 --save-copy build/moved.room
@@ -85,9 +85,13 @@ python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip 
 
 ## Build the desktop prototype
 
-The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to select audio or video files, append them to the timeline and open the saved project copy. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Use **Save As** to write changes to those points to a new project file. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks.
+Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to append audio or video files. Click or drag the timeline to preview a frame, use Left and Right to step one frame, or double-click a listed asset to jump to its first visible use.
 
-Press **Space** or click **Play** for continuous audio/video playback. The first play after opening or editing a project renders a temporary H.264 preview up to 960×540. Play and pause reuse that cache until the project changes. Timeline clicks and frame stepping pause playback and display the exact selected frame. MP4 and WAV exports use the project settings. **Edit → Undo** and **Redo** switch between successful edits in the current session. They also restore the playhead and marked range. Opening a project starts a new history. The saved versions remain as separate files. In-place saving is future work.
+Select a clip and use the ruler to move the playhead without clearing the selection. **Split** cuts the selected clip and its links, or all unlocked clips at the playhead when nothing is selected. **Trim** shortens the selected clip without shifting later clips. **Delete** removes the selected clip and its unlocked links. **Shift+Delete** performs a ripple delete. Use **Edit → Undo** and **Redo** to revisit earlier edits, including the playhead position and marked range. Opening a project starts a new history.
+
+Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.
+
+Press **Space** or click **Play** for continuous audio/video playback. The first play after opening or editing a project renders a temporary H.264 preview up to 960×540. Play and pause reuse that cache until the project changes. Timeline clicks and frame stepping pause playback and display the exact selected frame. Set in and out points with **I** and **O**, then choose the marked range in the Export menu for MP4 or WAV. Exports use the project settings and include unsaved edits.
 
 CMake prefers Qt 6 and can also build with Qt 5. Both require Qt Multimedia and an H.264/AAC playback backend. On Ubuntu with Qt 5, install `qtmultimedia5-dev libqt5multimedia5-plugins gstreamer1.0-libav`. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`. Media import also needs FFprobe, which you can override with `--ffprobe`.
 
