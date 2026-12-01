@@ -4,6 +4,7 @@
 #include <QWidget>
 
 #include <functional>
+#include <optional>
 #include <vector>
 
 struct TimelineClip {
@@ -32,22 +33,36 @@ public:
     void clearSelection();
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;
+    std::function<void(int)> moveSelection;
 
 protected:
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
 
 private:
+    struct ClipDrag {
+        int row;
+        int start;
+        int length;
+        int pressX;
+        int target;
+        bool active = false;
+        bool canceled = false;
+    };
+
     double frameX(int frame) const;
-    int frameAt(int x) const;
+    int horizontalFrames(int distance) const;
     void seekAt(int x);
+    void updateDrag(int x);
 
     std::vector<TimelineTrack> tracks_;
     int frameCount_ = 0;
     int position_ = 0;
     double fps_ = 30;
     QString selected_;
+    std::optional<ClipDrag> drag_;
     bool selectionLocked_ = false;
     bool hasProject_ = false;
     int in_ = -1;

@@ -1,5 +1,6 @@
 #include "timeline.h"
 
+#include <QApplication>
 #include <QFileInfo>
 #include <QMouseEvent>
 #include <QPainter>
@@ -18,6 +19,7 @@ constexpr int TrackHeight = 37;
 TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
     setObjectName("timelineView");
     setAccessibleName(tr("Timeline"));
+    setToolTip(tr("Drag to seek. Shift-drag an unlocked clip to move it."));
     setMinimumHeight(130);
 }
 
@@ -27,6 +29,7 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     fps_ = frameRate;
     position_ = 0;
     tracks_ = std::move(tracks);
+    drag_.reset();
     selected_.clear();
     setMinimumHeight(std::max(130, RulerHeight + int(tracks_.size()) * TrackHeight + 12));
     update();
@@ -45,6 +48,7 @@ void TimelineView::setRange(int start, int end) {
 
 void TimelineView::clearSelection() {
     selected_.clear();
+    if (drag_) drag_->canceled = true;
     update();
     if (selectionChanged) selectionChanged();
 }
@@ -112,6 +116,20 @@ void TimelineView::paintEvent(QPaintEvent *) {
         painter.drawLine(QPointF(left, 0), QPointF(left, height()));
         painter.drawLine(QPointF(right, 0), QPointF(right, height()));
     }
+    if (drag_ && drag_->active && !drag_->canceled) {
+        const auto &drag = *drag_;
+        const double left = frameX(drag.target);
+        const double width = frameX(drag.target + drag.length) - left;
+        const QRectF ghost(left, RulerHeight + drag.row * TrackHeight + 4,
+                           std::max(1.0, width - 2), TrackHeight - 8);
+        painter.save();
+        painter.setClipRect(QRect(TrackLabelWidth, 0, this->width() - TrackLabelWidth, height()));
+        painter.setPen(QPen(QColor("#c8d9ff"), 1, Qt::DashLine));
+        painter.setBrush(QColor(153, 182, 255, 90));
+        painter.drawRoundedRect(ghost, 4, 4);
+        painter.drawLine(QPointF(left, 1), QPointF(left, height()));
+        painter.restore();
+    }
     const auto cursor = frameX(position_);
     painter.setPen(QPen(QColor("#a7bcff"), 1));
     painter.drawLine(QPointF(cursor, 7), QPointF(cursor, height()));
@@ -121,14 +139,23 @@ void TimelineView::paintEvent(QPaintEvent *) {
     painter.drawPolygon(marker);
 }
 
-int TimelineView::frameAt(int x) const {
+int TimelineView::horizontalFrames(int distance) const {
     const int laneWidth = std::max(1, width() - TrackLabelWidth - RightMargin);
-    const auto position = int(std::lround(double(x - TrackLabelWidth) * frameCount_ / laneWidth));
-    return std::clamp(position, 0, frameCount_ - 1);
+    return int(std::lround(double(distance) * frameCount_ / laneWidth));
 }
 
 void TimelineView::seekAt(int x) {
-    if (frameCount_ && seek) seek(frameAt(x));
+    if (frameCount_ && seek)
+        seek(std::clamp(horizontalFrames(x - TrackLabelWidth), 0, frameCount_ - 1));
+}
+
+void TimelineView::updateDrag(int x) {
+    if (!drag_ || drag_->canceled) return;
+    const int distance = x - drag_->pressX;
+    if (!drag_->active && std::abs(distance) < QApplication::startDragDistance()) return;
+    drag_->active = true;
+    drag_->target = std::clamp(drag_->start + horizontalFrames(distance), 0, frameCount_);
+    update();
 }
 
 void TimelineView::mousePressEvent(QMouseEvent *event) {
@@ -142,6 +169,9 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
                 if (event->pos().x() >= frameX(clip.start) && event->pos().x() < frameX(clip.end)) {
                     selected_ = clip.id;
                     selectionLocked_ = tracks_[row].locked;
+                    if (!selectionLocked_ && moveSelection && (event->modifiers() & Qt::ShiftModifier)) {
+                        drag_ = ClipDrag{row, clip.start, clip.end - clip.start, event->pos().x(), clip.start};
+                    }
                     break;
                 }
             }
@@ -149,10 +179,21 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
         update();
         if (selectionChanged) selectionChanged();
     }
-    seekAt(event->pos().x());
+    if (!drag_) seekAt(event->pos().x());
 }
 
 void TimelineView::mouseMoveEvent(QMouseEvent *event) {
-    if (event->buttons() & Qt::LeftButton)
-        seekAt(event->pos().x());
+    if (!(event->buttons() & Qt::LeftButton)) return;
+    if (drag_) updateDrag(event->pos().x());
+    else seekAt(event->pos().x());
+}
+
+void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() != Qt::LeftButton || !drag_) return;
+    updateDrag(event->pos().x());
+    const auto drag = *drag_;
+    drag_.reset();
+    update();
+    if (drag.active && !drag.canceled && drag.target != drag.start && moveSelection)
+        moveSelection(drag.target);
 }

@@ -157,6 +157,7 @@ public:
         connect(&seekTimer_, &QTimer::timeout, this, [this] { renderFrame(); });
         timeline_->seek = [this](int frame) { seek(frame); };
         timeline_->selectionChanged = [this] { updateActions(); };
+        timeline_->moveSelection = [this](int frame) { chooseMove(frame); };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
@@ -191,7 +192,7 @@ public:
         loadProject(create ? LoadMode::New : LoadMode::Open, target, 0, arguments);
     }
 
-    void editTo(const QString &filename, const QString &operation) {
+    void editTo(const QString &filename, const QString &operation, int destination = -1) {
         if (filename.isEmpty()) return;
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         const bool moving = operation == "--move-to";
@@ -200,11 +201,12 @@ public:
         const auto target = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(target).fileName()));
         QStringList arguments{room_, operation};
-        if (!deleting) arguments << QString::number(position_);
+        const int editFrame = destination >= 0 ? destination : position_;
+        if (!deleting) arguments << QString::number(editFrame);
         arguments << "--save-copy" << target;
         const auto selected = timeline_->selectedClip();
         if (!selected.isEmpty()) arguments << "--selected-clip" << selected;
-        loadProject(LoadMode::Edit, target, position_, arguments);
+        loadProject(LoadMode::Edit, target, editFrame, arguments);
     }
 
     void exportTo(const QString &filename, bool rangeOnly = false) {
@@ -251,7 +253,7 @@ private:
         redoAction_->setObjectName("redoEdit");
         edit->addSeparator();
         moveAction_ = edit->addAction(tr("Move clip to playhead..."), this, [this] {
-            chooseEdit("--move-to", "-moved.room", tr("Save after moving the selected clip"));
+            chooseMove(position_);
         });
         moveAction_->setObjectName("moveClipToPlayhead");
 
@@ -461,6 +463,12 @@ private:
         const QStringList arguments{room_, "--copy-project", target, "--in-frame", QString::number(in_),
                                     "--out-frame", QString::number(out_)};
         loadProject(LoadMode::SaveAs, target, position_, arguments);
+    }
+
+    void chooseMove(int destination) {
+        if (!moveAction_->isEnabled()) return;
+        const auto target = chooseRoomCopy("-moved.room", tr("Save after moving the selected clip"));
+        editTo(target, "--move-to", destination);
     }
 
     void chooseEdit(const QString &operation, const QString &suffix, const QString &title) {
