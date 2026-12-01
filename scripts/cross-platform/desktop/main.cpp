@@ -7,6 +7,7 @@
 #include <QMediaDevices>
 #endif
 #include <QCloseEvent>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -99,6 +100,7 @@ struct ProjectView {
     double fps = 0;
     int inPoint = -1;
     int outPoint = -1;
+    int focusFrame = -1;
     QString documentHash;
     std::vector<TimelineTrack> tracks;
     std::vector<MediaEntry> media;
@@ -119,6 +121,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.inPoint = root.value("inPoint").toInt(-1);
     project.outPoint = root.value("outPoint").toInt(-1);
     project.documentHash = root.value("documentHash").toString();
+    project.focusFrame = root.value("focusFrame").toInt(-1);
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
@@ -317,6 +320,8 @@ private:
         moveAction_->setObjectName("moveClipToPlayhead");
         clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
         clipGainAction_->setObjectName("setAudioClipGain");
+        addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
+        addSolidAction_->setObjectName("insertSolidColor");
         audioFadesAction_ = edit->addAction(tr("Set audio fades..."), this, [this] { setClipFades(false); });
         audioFadesAction_->setObjectName("setAudioFades");
         videoFadesAction_ = edit->addAction(tr("Set video fades..."), this, [this] { setClipFades(true); });
@@ -619,6 +624,15 @@ private:
         if (value) applyTimelineEdit({"--clip-gain", *value, "--selected-clip", clipId});
     }
 
+    void addSolid() {
+        if (!addSolidAction_->isEnabled()) return;
+        const auto color = QColorDialog::getColor(QColor("#292933"), this, tr("Solid color"),
+                                                   QColorDialog::ShowAlphaChannel);
+        if (!color.isValid()) return;
+        const auto hex = color.name(QColor::HexRgb) + QString("%1").arg(color.alpha(), 2, 16, QChar('0'));
+        applyTimelineEdit({"--add-solid", QString::number(std::max(0, position_)), "5", hex});
+    }
+
     void setClipFades(bool video) {
         const auto *clip = timeline_->selectedClipOfKind(video);
         auto *action = video ? videoFadesAction_ : audioFadesAction_;
@@ -788,7 +802,8 @@ private:
         case LoadMode::Relink:
             undo_.push_back(previous_);
             redo_.clear();
-            return {opening_, openingFrame_, previous_.inPoint, previous_.outPoint};
+            return {opening_, project.focusFrame < 0 ? openingFrame_ : project.focusFrame,
+                    previous_.inPoint, previous_.outPoint};
         case LoadMode::Undo:
         case LoadMode::Redo: {
             auto &source = loadMode_ == LoadMode::Undo ? undo_ : redo_;
@@ -1151,6 +1166,7 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
+        addSolidAction_->setEnabled(saveAsAction_->isEnabled());
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
@@ -1219,6 +1235,7 @@ private:
     QAction *redoAction_;
     QAction *moveAction_;
     QAction *clipGainAction_;
+    QAction *addSolidAction_;
     QAction *audioFadesAction_;
     QAction *videoFadesAction_;
     QAction *addVideoTrack_;

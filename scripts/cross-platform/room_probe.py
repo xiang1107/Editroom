@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -111,7 +112,7 @@ def limit_fades(clip):
 
 
 def validate_clip(clip, kind):
-    if clip["kind"] != kind:
+    if clip["kind"] != kind and not (kind == "video" and clip["kind"] == "solid"):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
@@ -185,7 +186,8 @@ def load_timeline(room, saved=None):
                 media["firstFrame"] = start
             shown = dict(name=media["name"], path=media["path"], offline=media["offline"])
         else:
-            shown = dict(name=(clip.get("text") or {}).get("string", clip["kind"]), path="", offline=False)
+            name = "Solid" if clip["kind"] == "solid" else (clip.get("text") or {}).get("string", clip["kind"])
+            shown = dict(name=name, path="", offline=False)
         shown.update(id=clip["id"], start=start, end=end, duration=clip["duration"],
                      gainDB=clip.get("gainDB", 0),
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
@@ -197,11 +199,13 @@ def load_timeline(room, saved=None):
         validate_clip(clip, kind)
         if kind == "audio" and track.get("duckUnder"):
             raise ValueError(f"Audio track {track['id']} uses ducking")
-        if asset is None:
-            raise ValueError(f"Clip {clip['id']} references a missing asset")
-        source = frame(clip["sourceStart"], fps)
-        if source + end - start > frame(asset["duration"], fps):
-            raise ValueError(f"Clip {clip['id']} extends past its source")
+        generated = clip["kind"] == "solid"
+        source = 0 if generated else frame(clip["sourceStart"], fps)
+        if not generated:
+            if asset is None:
+                raise ValueError(f"Clip {clip['id']} references a missing asset")
+            if source + end - start > frame(asset["duration"], fps):
+                raise ValueError(f"Clip {clip['id']} extends past its source")
         if shown["offline"]:
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
         else:
@@ -212,6 +216,8 @@ def load_timeline(room, saved=None):
             in_curve, out_curve = shown["fadeInCurve"], shown["fadeOutCurve"]
             if any(curve not in FADE_CURVES for curve in (in_curve, out_curve)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade curve")
+            if generated:
+                entry.update(color=solid_color(clip["color"]), generatorLength=end - start)
             if kind == "audio":
                 gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
@@ -239,7 +245,8 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
-    composite = any("videoFades" in clip for track in active_tracks for clip in track["clips"])
+    composite = any("videoFades" in clip or "color" in clip
+                    for track in active_tracks for clip in track["clips"])
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks,
                 composite=composite,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
@@ -322,16 +329,17 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     for clip in targets:
         start = Fraction(str(clip["start"]))
         end = start + Fraction(str(clip["duration"]))
-        if clip["kind"] not in ("video", "audio"):
+        if clip["kind"] not in ("video", "audio", "solid"):
             raise ValueError(f"Cannot edit unsupported clip kind: {clip['kind']}")
-        validate_clip(clip, clip["kind"])
+        validate_clip(clip, "audio" if clip["kind"] == "audio" else "video")
         if operation == "trim-tail":
             clip["duration"] = float(cut - start)
             limit_fades(clip)
             continue
-        source_frame = frame(clip["sourceStart"], fps)
-        right_edge = dict(start=float(cut), duration=float(end - cut),
-                          sourceStart=float((source_frame + frame_number - frame(start, fps)) / fps))
+        right_edge = dict(start=float(cut), duration=float(end - cut))
+        if clip["kind"] != "solid":
+            source_frame = frame(clip["sourceStart"], fps)
+            right_edge["sourceStart"] = float((source_frame + frame_number - frame(start, fps)) / fps)
         if operation == "trim-head":
             clip.update(right_edge)
             limit_fades(clip)
@@ -397,7 +405,8 @@ def edit_gain(value):
 
 def editable_clip(project, clip_id, kind):
     selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
-    if selected is None or selected["kind"] != kind:
+    if selected is None or (selected["kind"] != kind and not
+                            (kind == "video" and selected["kind"] == "solid")):
         raise ValueError(f"Select a {kind} clip to edit")
     if selected["trackID"].lower() in locked_tracks(project):
         raise ValueError("The selected clip is on a locked track")
@@ -600,12 +609,67 @@ def append_track(project, kind):
     return track["id"]
 
 
-def make_media_clip(asset, kind, track_id, start, duration):
-    return dict(id=new_id(), assetID=asset["id"], kind=kind, trackID=track_id,
+def make_clip(kind, track_id, start, duration):
+    return dict(id=new_id(), kind=kind, trackID=track_id,
                 start=start, duration=duration, sourceStart=0, speed=1, fadeIn=0, fadeOut=0,
                 gainDB=0, color=dict(r=0.16, g=0.16, b=0.2, a=1),
                 text=dict(string="Text", fontName="Helvetica", bold=True, size=110,
                           color=dict(r=1, g=1, b=1, a=1), x=0.5, y=0.5))
+
+
+def solid_color(color):
+    channels = [float(color[key]) for key in "rgba"]
+    if any(not math.isfinite(value) or not 0 <= value <= 1 for value in channels):
+        raise ValueError("Solid color channels must be between 0 and 1")
+    return "0x" + "".join(f"{round(value * 255):02x}" for value in channels)
+
+
+def visual_spot(project, start_frame, length, fps):
+    best = None
+    for track in project["videoTracks"]:
+        if track.get("locked") or track.get("hidden"):
+            continue
+        intervals = []
+        for clip in project["clips"]:
+            if clip["trackID"].lower() == track["id"].lower():
+                start = Fraction(str(clip["start"]))
+                intervals.append((frame(start, fps), frame(start + Fraction(str(clip["duration"])), fps)))
+        candidate = start_frame
+        for head, tail in sorted(intervals):
+            if candidate + length <= head:
+                break
+            candidate = max(candidate, tail)
+        if best is None or candidate < best[1]:
+            best = (track["id"], candidate)
+    if best is not None:
+        return best
+    track = new_track("video")
+    project["videoTracks"].append(track)
+    return track["id"], start_frame
+
+
+def add_solid_copy(room, destination, position, length_seconds, color_text):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    if not 0 <= position <= timeline["frames"]:
+        raise ValueError("Place the playhead within the timeline")
+    if not re.fullmatch(r"#[0-9a-fA-F]{8}", color_text):
+        raise ValueError("Solid color must use #RRGGBBAA")
+    color = {key: int(color_text[index:index + 2], 16) / 255
+             for key, index in zip("rgba", (1, 3, 5, 7))}
+    fps = Fraction(timeline["fps"])
+    length = frame(length_seconds, fps)
+    if length < 1:
+        raise ValueError("A solid must last at least one frame")
+    project = saved["project"]
+    track_id, start = visual_spot(project, position, length, fps)
+    clip = make_clip("solid", track_id, float(start / fps), float(length / fps))
+    clip["color"] = color
+    project["clips"].append(clip)
+    project["settingsLocked"] = True
+    result = write_project_copy(saved, room, destination)
+    return dict(result, focusFrame=start)
 
 
 def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
@@ -675,7 +739,8 @@ def append_media_copy(room, destination, files, ffprobe):
             raise ValueError(f"Media is shorter than one project frame: {source}")
         start_time, clip_duration = float(start / fps), float(length / fps)
         kinds = (asset["kind"], "audio") if asset["kind"] == "video" and asset["hasAudio"] else (asset["kind"],)
-        clips = [make_media_clip(asset, kind, append_track(project, kind), start_time, clip_duration)
+        clips = [dict(make_clip(kind, append_track(project, kind), start_time, clip_duration),
+                      assetID=asset["id"])
                  for kind in kinds]
         if len(clips) == 2:
             clips[0]["linkID"] = clips[1]["linkID"] = new_id()
@@ -795,8 +860,14 @@ def write_mlt(timeline, destination):
 
     for number, track in enumerate(timeline["tracks"], 1):
         for index, clip in enumerate(track["clips"]):
-            chain = ET.SubElement(root, "chain", id=f"source{number}_{index}")
-            properties(chain, mlt_service="avformat", resource=clip["path"])
+            identifier = f"source{number}_{index}"
+            if "color" in clip:
+                chain = ET.SubElement(root, "producer", id=identifier)
+                properties(chain, mlt_service="color", resource=clip["color"], length=clip["generatorLength"],
+                           eof="pause")
+            else:
+                chain = ET.SubElement(root, "chain", id=identifier)
+                properties(chain, mlt_service="avformat", resource=clip["path"])
             options = audio_volume_options(clip)
             if options:
                 volume = ET.SubElement(chain, "filter")
@@ -927,6 +998,8 @@ def main():
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
+    edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
+                       help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
     edits.add_argument("--audio-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
                        help="Set both fades for the selected audio clip")
@@ -961,6 +1034,8 @@ def main():
         operation = "track"
     if args.relink_media:
         operation = "relink"
+    if args.add_solid:
+        operation = "add-solid"
     if args.clip_gain is not None:
         operation = "clip-gain"
     if args.audio_fades is not None:
@@ -980,7 +1055,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid"):
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
@@ -1001,6 +1076,9 @@ def main():
             timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
+        elif args.add_solid:
+            position, seconds, color = args.add_solid
+            timeline = add_solid_copy(room, args.save_copy.resolve(), int(position), seconds, color)
         elif args.relink_media:
             asset_id, replacement = args.relink_media
             timeline = relink_media_copy(room, args.save_copy.resolve(), asset_id, Path(replacement), args.ffprobe)

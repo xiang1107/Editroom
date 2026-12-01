@@ -722,6 +722,47 @@ def verify_video_fades(room, tool, melt):
             "The still preview and playback used different fade positions")
 
 
+def verify_solids(room, tool, melt=None):
+    before = room.read_bytes()
+    output = room.with_name("with-solid.room")
+    args = [sys.executable, str(PROBE)]
+    plan = json.loads(subprocess.check_output([*args, str(room), "--add-solid", "36", "0.5", "#00ff0080",
+                                              "--save-copy", str(output)], encoding="utf-8"))
+    saved = json.loads(output.read_text(encoding="utf-8"))["project"]
+    solid = saved["clips"][-1]
+    require(plan["focusFrame"] == 60 and solid["trackID"] == saved["videoTracks"][1]["id"]
+            and solid["start"] == 2 and solid["duration"] == 0.5, "Solid did not use the earliest free track")
+    require(solid["kind"] == "solid" and solid["color"] == dict(r=0, g=1, b=0, a=128 / 255)
+            and "assetID" not in solid, "Solid created an asset or lost its color")
+    require(room.read_bytes() == before, "Inserting a solid changed the source project")
+
+    split = room.with_name("split-solid.room")
+    subprocess.run([*args, str(output), "--selected-clip", solid["id"], "--split-frame", "66",
+                    "--save-copy", str(split)], capture_output=True, check=True)
+    halves = json.loads(split.read_text(encoding="utf-8"))["project"]["clips"][-2:]
+    require([part["sourceStart"] for part in halves] == [0, 0]
+            and [part["duration"] for part in halves] == [0.2, 0.3],
+            "Solid split acquired a source trim or the wrong duration")
+    if melt is None:
+        return
+
+    still = output.with_suffix(".png")
+    subprocess.run([*args, str(output), "--render", str(still), "--frame", "62", "--melt", melt], check=True)
+    pixel = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                   "-f", "rawvideo", "-threads", "1", "-")
+    require(100 <= pixel[0] <= 150 and 100 <= pixel[1] <= 150 and pixel[2] < 25,
+            f"Solid transparency did not reveal the bottom track: {tuple(pixel)}")
+
+    trimmed = room.with_name("cropped-solid.mp4")
+    subprocess.run([*args, str(output), "--render", str(trimmed), "--export-range", "63", "72",
+                    "--melt", melt], check=True)
+    pixels = ffmpeg(tool, "-i", str(trimmed), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-threads", "1", "-")
+    require(len(pixels) == 27 and all(pixels[i] > 100 for i in range(0, len(pixels), 3))
+            and all(pixels[i] > 100 for i in range(1, len(pixels), 3)),
+            "Range export did not keep the generated solid visible")
+
+
 def verify_track_structure(room):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -956,6 +997,8 @@ def main():
         print("PASS: add/remove tracks, clip scope and locked/last track protection", flush=True)
         verify_cross_track_move(room)
         print("PASS: vertical and diagonal moves, linked timing, destination types and locks", flush=True)
+        verify_solids(room, tool, None if args.prepare_only else melt)
+        print("PASS: solid insertion, splitting, transparency and marked export", flush=True)
         verify_offline_media(room, tool, None if args.prepare_only else melt)
         print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:
