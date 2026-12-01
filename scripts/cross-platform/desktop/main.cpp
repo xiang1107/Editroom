@@ -194,7 +194,9 @@ public:
     void editTo(const QString &filename, const QString &operation) {
         if (filename.isEmpty()) return;
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
-        if (deleting ? !deleteButton_->isEnabled() : !splitButton_->isEnabled()) return;
+        const bool moving = operation == "--move-to";
+        if (deleting ? !deleteButton_->isEnabled()
+                     : moving ? !moveAction_->isEnabled() : !splitButton_->isEnabled()) return;
         const auto target = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(target).fileName()));
         QStringList arguments{room_, operation};
@@ -247,6 +249,11 @@ private:
         redoAction_->setShortcuts(QKeySequence::Redo);
         undoAction_->setObjectName("undoEdit");
         redoAction_->setObjectName("redoEdit");
+        edit->addSeparator();
+        moveAction_ = edit->addAction(tr("Move clip to playhead..."), this, [this] {
+            chooseEdit("--move-to", "-moved.room", tr("Save after moving the selected clip"));
+        });
+        moveAction_->setObjectName("moveClipToPlayhead");
 
         auto *central = new QWidget;
         auto *layout = new QVBoxLayout(central);
@@ -864,6 +871,7 @@ private:
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
+        moveAction_->setEnabled(deleteButton_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
                                  && exportJob_.state() == QProcess::NotRunning);
         rangeButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
@@ -914,6 +922,7 @@ private:
     QAction *saveAsAction_;
     QAction *undoAction_;
     QAction *redoAction_;
+    QAction *moveAction_;
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;

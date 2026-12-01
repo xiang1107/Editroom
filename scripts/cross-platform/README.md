@@ -75,6 +75,14 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 
 Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, together with `--selected-clip UUID`, to shorten a clip and its linked clips at the playhead. Other clips keep their original positions. Use `--delete --selected-clip UUID --save-copy FILE.room` to remove the selected clip and its unlocked linked clips. Deletion keeps gaps in place and retains the source assets. Use `--ripple-delete` with the same arguments to shift following clips on each affected track by the duration removed from that track.
 
+## Move a clip to a new position
+
+Use **Edit → Move clip to playhead** after selecting a clip and placing the playhead. Its linked clips move by the same amount on their original tracks. The move requires room on all affected tracks and skips saving if a linked clip is locked or would move before the timeline start.
+
+```sh
+python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip UUID --move-to 60 --save-copy build/moved.room
+```
+
 ## Build the desktop prototype
 
 The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to select audio or video files, append them to the timeline and open the saved project copy. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Use **Save As** to write changes to those points to a new project file. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks.

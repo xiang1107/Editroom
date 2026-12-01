@@ -225,6 +225,48 @@ def same_link(clip, link):
     return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
 
 
+def move_copy(room, destination, selected_clip, destination_frame):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    if not 0 <= destination_frame <= timeline["frames"]:
+        raise ValueError("The destination frame must be on the timeline or at its end")
+
+    project = saved["project"]
+    selected = next((clip for clip in project["clips"]
+                     if clip["id"].lower() == selected_clip.lower()), None)
+    if selected is None:
+        raise ValueError("The selected clip is no longer in the project")
+    link = selected.get("linkID")
+    moving = [clip for clip in project["clips"] if clip is selected or same_link(clip, link)]
+    moving_tracks = {clip["trackID"].lower() for clip in moving}
+    if moving_tracks & locked_tracks(project):
+        raise ValueError("The selection includes a clip on a locked track")
+
+    fps = Fraction(timeline["fps"])
+    if frame(selected["start"], fps) == destination_frame:
+        raise ValueError("The selected clip already starts at that frame")
+    delta = destination_frame / fps - Fraction(str(selected["start"]))
+    epsilon = Fraction(1, 1_000_000)
+    for clip in moving:
+        start = Fraction(str(clip["start"])) + delta
+        if start < -epsilon:
+            raise ValueError("The move would place a linked clip before the start of the timeline")
+        clip["start"] = float(max(0, start))
+
+    intervals = {track: [] for track in moving_tracks}
+    for clip in project["clips"]:
+        track = clip["trackID"].lower()
+        if track in intervals:
+            start = Fraction(str(clip["start"]))
+            intervals[track].append((start, start + Fraction(str(clip["duration"]))))
+    for track in intervals.values():
+        track.sort()
+        if any(end > next_start + epsilon for (_, end), (next_start, _) in zip(track, track[1:])):
+            raise ValueError("The move would overlap another clip on the same track")
+    return write_project_copy(saved, room, destination)
+
+
 def delete_copy(room, destination, selected_clip, ripple=False):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -568,6 +610,7 @@ def main():
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
+    edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
@@ -579,7 +622,8 @@ def main():
     args = parser.parse_args()
     if (args.frame is not None or args.export_range is not None or args.playback_preview) and args.render is None:
         parser.error("Frame, range and playback preview options require --render")
-    edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"), (args.trim_tail, "trim-tail"))
+    edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"),
+             (args.trim_tail, "trim-tail"), (args.move_to, "move"))
     frame_number, operation = next(((position, name) for position, name in edits if position is not None),
                                    (None, None))
     deleting = args.delete or args.ripple_delete
@@ -597,8 +641,8 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "append"):
         parser.error("--selected-clip requires a clip edit")
-    if operation in ("trim-head", "trim-tail", "delete") and args.selected_clip is None:
-        parser.error("Trimming and deletion require --selected-clip")
+    if operation in ("trim-head", "trim-tail", "delete", "move") and args.selected_clip is None:
+        parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
         if args.new:
@@ -607,6 +651,8 @@ def main():
             timeline = save_project_as(room, args.copy_project.resolve(), args.in_frame, args.out_frame)
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
+        elif operation == "move":
+            timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number)
         elif deleting:
             timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:

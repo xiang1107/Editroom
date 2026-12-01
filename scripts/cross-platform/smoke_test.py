@@ -424,6 +424,53 @@ def verify_import(room, tool, probe, melt):
     verify_pixel(15, pixel)
 
 
+def verify_move(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    saved = json.loads(before)
+    base, selected, linked, locked = saved["project"]["clips"]
+    output = room.with_name("moved.room")
+    args = ["--selected-clip", selected["id"].lower(), "--move-to", "60"]
+    plan = json.loads(subprocess.check_output([*invocation, *args, "--save-copy", str(output)],
+                                              encoding="utf-8"))
+    clips = json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips == [base, dict(selected, start=2), dict(linked, start=1.5), locked],
+            "Move changed a source offset, duration, link, or unrelated clip")
+    require(plan["frames"] == 90 and room.read_bytes() == before, "Move changed the original project")
+
+    no_copy = room.with_name("rejected-move.room")
+    scenarios = [(room, selected["id"], "0", b"before the start"),
+                 (room, selected["id"], "30", b"already starts"),
+                 (room, locked["id"], "45", b"locked track")]
+    locked_link = room.with_name("locked-move.room")
+    saved["project"]["audioTracks"][0]["locked"] = True
+    locked_link.write_text(json.dumps(saved), encoding="utf-8")
+    scenarios.append((locked_link, selected["id"], "60", b"locked track"))
+    saved["project"]["audioTracks"][0]["locked"] = False
+    obstacle = dict(selected, id=uid("move obstacle"), start=2.1, duration=0.5, linkID=None)
+    saved["project"]["clips"].append(obstacle)
+    overlap = room.with_name("move-overlap.room")
+    overlap.write_text(json.dumps(saved), encoding="utf-8")
+    scenarios.append((overlap, selected["id"], "60", b"overlap"))
+    for source, clip, target_frame, reason in scenarios:
+        rejected = subprocess.run([sys.executable, str(PROBE), str(source), "--selected-clip", clip,
+                                   "--move-to", target_frame, "--save-copy", str(no_copy)], capture_output=True)
+        require(rejected.returncode != 0 and reason in rejected.stderr and not no_copy.exists(),
+                f"Invalid move was accepted: {reason}")
+
+    if melt is not None:
+        video = output.with_suffix(".mp4")
+        subprocess.run([sys.executable, str(PROBE), str(output), "--render", str(video),
+                        "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(video), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 90 * 3, "Move changed the rendered duration")
+        for index in range(90):
+            expected = 30 if index >= 60 else 15 if index >= 15 else 0
+            verify_pixel(expected, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, video, expected_tones=((0.75, (False, False)), (1.2, (False, True)),
+                                                  (1.6, (True, True)), (2.75, (True, True))))
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -504,6 +551,8 @@ def main():
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
         verify_ripple_delete(room, tool, None if args.prepare_only else melt)
         print("PASS: ripple deletion moves following clips on the affected tracks", flush=True)
+        verify_move(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: linked moves, overlaps, locks and timeline boundaries", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):
