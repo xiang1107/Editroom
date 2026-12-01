@@ -70,6 +70,18 @@ const TimelineClip *TimelineView::selectedClipOfKind(bool video, bool includeLoc
     return nullptr;
 }
 
+bool TimelineView::canCloseAllGaps() const {
+    for (const auto &track : tracks_) {
+        if (track.locked) continue;
+        if (!selected_.isEmpty() && std::none_of(track.clips.begin(), track.clips.end(),
+                                                [&](const auto &clip) { return clip.id == selected_; })) continue;
+        const auto gap = std::adjacent_find(track.clips.begin(), track.clips.end(),
+                                            [](const auto &a, const auto &b) { return a.end < b.start; });
+        if (gap != track.clips.end()) return true;
+    }
+    return false;
+}
+
 void TimelineView::clearSelection() {
     selected_.clear();
     if (drag_) drag_->canceled = true;

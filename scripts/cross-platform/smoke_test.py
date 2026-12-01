@@ -507,6 +507,42 @@ def verify_close_gap(room, invocation, tool, melt=None):
         verify_audio(tool, rendered, expected_tones=((2.05, (False, True)), (2.3, (True, True))))
 
 
+def verify_close_all_gaps(room, invocation):
+    source = room.with_name("gap-source.room")
+    saved = json.loads(source.read_text(encoding="utf-8"))
+    project = saved["project"]
+    lower, upper, _, locked = project["clips"][:4]
+    extra_lower = dict(lower, id=uid("later lower track"), start=4.2, duration=0.4)
+    extra_upper = dict(upper, id=uid("later upper track"), start=4.4, duration=0.25, linkID=None)
+    project["clips"].extend((extra_lower, extra_upper))
+    fixture = room.with_name("all-gaps-source.room")
+    fixture.write_text(json.dumps(saved), encoding="utf-8")
+    original = fixture.read_bytes()
+    command = invocation[:-1]
+
+    def close(input_room, output_name, *options):
+        target = room.with_name(output_name + ".room")
+        subprocess.run([*command, str(input_room), "--close-all-gaps", *options, "--save-copy", str(target)],
+                       check=True, capture_output=True)
+        return target, json.loads(target.read_text(encoding="utf-8"))["project"]["clips"]
+
+    selected, clips = close(fixture, "gaps-selected", "--selected-clip", upper["id"])
+    require(clips[0:4] == project["clips"][:4] and [clip["start"] for clip in clips[4:]] == [2, 2.2, 4.2, 2.5],
+            "Closing all gaps on one track moved another track or lost a linked position")
+    all_tracks, clips = close(fixture, "gaps-all")
+    require(clips[0:4] == project["clips"][:4] and [clip["start"] for clip in clips[4:]] == [2, 2.2, 2.5, 2.5],
+            "Closing all gaps did not cover all unlocked tracks or preserve an earlier locked clip")
+    _, sequential = close(selected, "gaps-all-after-selected")
+    require(sequential == clips and fixture.read_bytes() == original,
+            "Closing remaining gaps from the scoped edit produced a different timeline or changed the source")
+
+    rejected = room.with_name("gaps-all-rejected.room")
+    for input_room, options in ((all_tracks, []), (fixture, ["--selected-clip", locked["id"]])):
+        result = subprocess.run([*command, str(input_room), "--close-all-gaps", *options,
+                                 "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode != 0 and not rejected.exists(), "A blocked or locked gap created an edit")
+
+
 def verify_reverse(room, invocation, tool, melt=None):
     project = json.loads(room.read_text(encoding="utf-8"))["project"]
     lower, video, audio, locked = project["clips"]
@@ -1825,6 +1861,8 @@ def main():
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: leading and linked track gaps, partial travel, locks and rendered timing", flush=True)
+        verify_close_all_gaps(room, invocation)
+        print("PASS: close every movable gap on a selected track or across unlocked tracks", flush=True)
         verify_reverse(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: reversed linked sound and picture, legacy restore, split, marked export and freeze", flush=True)
         verify_speed(room, invocation, tool, None if args.prepare_only else melt)

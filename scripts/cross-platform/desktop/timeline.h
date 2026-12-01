@@ -60,6 +60,7 @@ public:
     void setRange(int start, int end);
     QString selectedClip() const { return selected_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
+    bool canCloseAllGaps() const;
     const TimelineClip *selectedClipOfKind(bool video, bool includeLocked = false) const;
     void clearSelection();
     void selectClip(const QString &id);

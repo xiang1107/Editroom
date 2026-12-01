@@ -396,6 +396,13 @@ private:
             applyTimelineEdit({"--reverse-clip", "--selected-clip", timeline_->selectedClip()});
         });
         reverseAction_->setObjectName("reverseClip");
+        closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
+            QStringList edit{"--close-all-gaps"};
+            const auto selected = timeline_->selectedClip();
+            if (!selected.isEmpty()) edit << "--selected-clip" << selected;
+            applyTimelineEdit(edit);
+        });
+        closeGapsAction_->setObjectName("closeAllGaps");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -1680,6 +1687,7 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(deleteButton_->isEnabled());
+        closeGapsAction_->setEnabled(openButton_->isEnabled() && timeline_->canCloseAllGaps());
         const auto *source = selectedSourceClip();
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);
         reverseAction_->setEnabled(speedAction_->isEnabled());
@@ -1790,6 +1798,7 @@ private:
     QAction *freezeAction_;
     QAction *speedAction_;
     QAction *reverseAction_;
+    QAction *closeGapsAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

@@ -1015,6 +1015,31 @@ def close_gap_copy(room, destination, track_id, position):
     return write_project_copy(saved, room, destination)
 
 
+def close_all_gaps_copy(room, destination, selected_clip):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    if selected_clip is None:
+        locked = locked_tracks(project)
+        tracks = [track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]
+                  if track["id"].lower() not in locked]
+    else:
+        tracks = [editable_clip(project, selected_clip)["trackID"].lower()]
+
+    moved = False
+    for track in tracks:
+        clips = sorted((clip for clip in project["clips"] if clip["trackID"].lower() == track),
+                       key=lambda clip: clip["start"])
+        for previous, following in zip(clips, clips[1:]):
+            end = Fraction(str(previous["start"])) + Fraction(str(previous["duration"]))
+            start = Fraction(str(following["start"]))
+            if start > end and pull_track_left(project, track, start, start - end):
+                moved = True
+    if not moved:
+        raise ValueError("There are no gaps that can be closed on the chosen tracks")
+    return write_project_copy(saved, room, destination)
+
+
 def unlink_copy(room, destination, selected_clip):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -1735,6 +1760,8 @@ def main():
     edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
                        help="Insert a hold from a selected video at the playhead")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
+    edits.add_argument("--close-all-gaps", action="store_true",
+                       help="Close the gaps between clips on the selected clip's track or on all unlocked tracks")
     edits.add_argument("--close-gap", nargs=2, metavar=("TRACK", "FRAME"),
                        help="Slide later clips and unlocked links into a gap on the selected track")
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
@@ -1765,6 +1792,8 @@ def main():
         operation = "detach-audio"
     if args.close_gap:
         operation = "close-gap"
+    if args.close_all_gaps:
+        operation = "close-all-gaps"
     if args.duplicate:
         operation = "duplicate"
     if args.freeze_frame:
@@ -1891,6 +1920,8 @@ def main():
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
         elif args.duplicate:
             timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif args.close_all_gaps:
+            timeline = close_all_gaps_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif args.close_gap:
             track, position = args.close_gap
             timeline = close_gap_copy(room, args.save_copy.resolve(), track, int(position))
