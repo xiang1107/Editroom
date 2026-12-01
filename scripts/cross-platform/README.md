@@ -38,3 +38,33 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 ```
 
 `--prepare-only` on the smoke test generates the project and checks the timeline and media paths with FFmpeg only. A direct frame seek checks cut boundaries independently of sequential export. Interactive scrubbing latency and Mac round-trip compatibility still need separate tests.
+
+## Build the desktop prototype
+
+The desktop app opens the same projects as the command-line prototype. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. The Export menu writes MP4 or WAV. The initial desktop prototype is for inspection and export. Playback, clip edits and project saving are future work.
+
+CMake prefers Qt 6 and can also build with Qt 5. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`.
+
+### Ubuntu x64
+
+Install the media dependencies above and the desktop build dependencies.
+
+```sh
+sudo apt install build-essential cmake qt6-base-dev
+cmake -S scripts/cross-platform/desktop -B build/cross-platform-desktop -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cross-platform-desktop --parallel
+build/cross-platform-desktop/bin/editroom-desktop build/cross-platform-smoke/basic.room
+```
+
+### Windows x64
+
+Keep using the MSYS2 UCRT64 shell with the media dependencies above installed.
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base}
+cmake -S scripts/cross-platform/desktop -B build/cross-platform-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cross-platform-desktop --parallel
+build/cross-platform-desktop/bin/editroom-desktop.exe build/cross-platform-smoke/basic.room
+```
+
+The Windows instructions build from source in UCRT64. An installer and native Windows runtime verification are still pending.

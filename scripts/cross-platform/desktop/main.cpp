@@ -1,0 +1,478 @@
+#include "timeline.h"
+
+#include <QApplication>
+#include <QCloseEvent>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QListWidget>
+#include <QMainWindow>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
+#include <QProcess>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSet>
+#include <QShortcut>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <utility>
+
+namespace {
+
+class Preview : public QWidget {
+public:
+    Preview() {
+        setObjectName("framePreview");
+        setAccessibleName(tr("Frame preview"));
+        setMinimumSize(200, 140);
+    }
+
+    void showFrame(QPixmap pixmap = {}, QString message = {}) {
+        pixmap_ = std::move(pixmap);
+        message_ = std::move(message);
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor("#090d15"));
+        if (pixmap_.isNull()) {
+            painter.setPen(QColor("#a6b2c5"));
+            painter.drawText(rect().adjusted(18, 8, -18, -8),
+                             Qt::AlignCenter | Qt::TextWordWrap, message_);
+            return;
+        }
+        const auto size = pixmap_.size().scaled(this->size(), Qt::KeepAspectRatio);
+        const QRect target(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawPixmap(target, pixmap_);
+    }
+
+private:
+    QPixmap pixmap_;
+    QString message_;
+};
+
+struct ProjectView {
+    int frames = 0;
+    double fps = 0;
+    std::vector<TimelineTrack> tracks;
+};
+
+ProjectView decodeTimeline(const QByteArray &bytes) {
+    const auto root = QJsonDocument::fromJson(bytes).object();
+    ProjectView project;
+    project.frames = root.value("frames").toInt();
+    const auto rate = root.value("fps").toString().split('/');
+    project.fps = rate.at(0).toDouble();
+    if (rate.size() == 2) {
+        const auto divisor = rate.at(1).toDouble();
+        project.fps = divisor > 0 ? project.fps / divisor : 0;
+    }
+    if (project.frames < 1 || project.fps <= 0)
+        return {};
+    const auto tracks = root.value("tracks").toArray();
+    for (const auto &value : tracks) {
+        const auto source = value.toObject();
+        TimelineTrack track{source.value("kind").toString() == "video", source.value("number").toInt(), {}};
+        const auto clips = source.value("clips").toArray();
+        for (const auto &value : clips) {
+            const auto clip = value.toObject();
+            track.clips.push_back({clip.value("start").toInt(), clip.value("end").toInt(),
+                                   clip.value("path").toString()});
+        }
+        project.tracks.push_back(std::move(track));
+    }
+    // Editroom stores video tracks low to high and audio tracks top to bottom.
+    std::stable_sort(project.tracks.begin(), project.tracks.end(), [](const auto &a, const auto &b) {
+        if (a.video != b.video) return a.video;
+        return a.video ? a.number > b.number : a.number < b.number;
+    });
+    return project;
+}
+
+QString backendError(QProcess &process) {
+    const auto error = QString::fromUtf8(process.readAllStandardError()).trimmed();
+    if (error.isEmpty()) return process.errorString();
+    const auto lines = error.split('\n');
+    for (auto line = lines.crbegin(); line != lines.crend(); ++line) {
+        if (line->startsWith("error:") && !line->contains("returned non-zero exit status"))
+            return *line;
+    }
+    return lines.constLast();
+}
+
+class EditorWindow : public QMainWindow {
+public:
+    EditorWindow(QString python, QString melt) : python_(std::move(python)), melt_(std::move(melt)) {
+        setWindowTitle(tr("Editroom"));
+        resize(1080, 710);
+        setMinimumSize(620, 470);
+        buildUi();
+
+        seekTimer_.setSingleShot(true);
+        seekTimer_.setInterval(70);
+        connect(&seekTimer_, &QTimer::timeout, this, [this] { renderFrame(); });
+        timeline_->seek = [this](int frame) { seek(frame); };
+        connectJob(load_, [this](bool ok) { finishOpen(ok); });
+        connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
+        connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
+        connect(new QShortcut(QKeySequence(Qt::Key_Left), this), &QShortcut::activated, this,
+                [this] { seek(position_ - 1); });
+        connect(new QShortcut(QKeySequence(Qt::Key_Right), this), &QShortcut::activated, this,
+                [this] { seek(position_ + 1); });
+        updateActions();
+    }
+
+    void openRoom(const QString &filename) {
+        if (closing_ || load_.state() != QProcess::NotRunning || filename.isEmpty()) return;
+        opening_ = QFileInfo(filename).absoluteFilePath();
+        statusBar()->showMessage(tr("Opening %1...").arg(QFileInfo(opening_).fileName()));
+        run(load_, {opening_});
+        updateActions();
+    }
+
+    void exportTo(const QString &filename) {
+        if (closing_ || room_.isEmpty() || load_.state() != QProcess::NotRunning
+            || exportJob_.state() != QProcess::NotRunning || filename.isEmpty()) return;
+        exporting_ = QFileInfo(filename).absoluteFilePath();
+        statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(exporting_).fileName()));
+        run(exportJob_, {room_, "--render", exporting_, "--melt", melt_});
+        updateActions();
+    }
+
+protected:
+    void closeEvent(QCloseEvent *event) override {
+        if (!busy()) {
+            QMainWindow::closeEvent(event);
+            return;
+        }
+        closing_ = true;
+        seekTimer_.stop();
+        updateActions();
+        statusBar()->showMessage(tr("Closing when the current operation finishes..."));
+        event->ignore();
+    }
+
+private:
+    void buildUi() {
+        auto *central = new QWidget;
+        auto *layout = new QVBoxLayout(central);
+        layout->setContentsMargins(14, 12, 14, 8);
+        layout->setSpacing(11);
+        setCentralWidget(central);
+
+        auto *bar = new QHBoxLayout;
+        projectName_ = new QLabel(tr("Untitled"));
+        projectName_->setObjectName("projectName");
+        projectName_->setTextFormat(Qt::PlainText);
+        projectName_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        openButton_ = new QPushButton(tr("Open project..."));
+        openButton_->setObjectName("openProject");
+        exportButton_ = new QPushButton(tr("Export"));
+        exportButton_->setObjectName("exportProject");
+        auto *formats = new QMenu(exportButton_);
+        formats->addAction(tr("MP4 video..."), this, [this] { chooseExport(".mp4", tr("MP4 video (*.mp4)")); });
+        formats->addAction(tr("WAV audio..."), this, [this] { chooseExport(".wav", tr("WAV audio (*.wav)")); });
+        exportButton_->setMenu(formats);
+        bar->addWidget(openButton_);
+        bar->addWidget(projectName_, 1);
+        bar->addWidget(exportButton_);
+        layout->addLayout(bar);
+        connect(openButton_, &QPushButton::clicked, this, [this] { chooseRoom(); });
+        connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, [this] { chooseRoom(); });
+
+        auto *workspace = new QSplitter(Qt::Vertical);
+        workspace->setChildrenCollapsible(false);
+        auto *panels = new QSplitter(Qt::Horizontal);
+        panels->setChildrenCollapsible(false);
+        auto *media = new QWidget;
+        auto *mediaLayout = new QVBoxLayout(media);
+        mediaLayout->setContentsMargins(0, 0, 0, 0);
+        auto *mediaTitle = new QLabel(tr("Media"));
+        mediaTitle->setProperty("section", true);
+        mediaList_ = new QListWidget;
+        mediaList_->setObjectName("mediaList");
+        mediaList_->setAccessibleName(tr("Timeline media"));
+        mediaList_->setMinimumWidth(125);
+        mediaLayout->addWidget(mediaTitle);
+        mediaLayout->addWidget(mediaList_, 1);
+        connect(mediaList_, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
+            seek(item->data(Qt::UserRole).toInt());
+        });
+        panels->addWidget(media);
+
+        auto *viewer = new QWidget;
+        auto *viewerLayout = new QVBoxLayout(viewer);
+        viewerLayout->setContentsMargins(0, 0, 0, 0);
+        auto *viewerBar = new QHBoxLayout;
+        auto *viewerTitle = new QLabel(tr("Preview"));
+        viewerTitle->setProperty("section", true);
+        positionLabel_ = new QLabel;
+        positionLabel_->setObjectName("positionLabel");
+        viewerBar->addWidget(viewerTitle);
+        viewerBar->addStretch();
+        previewState_ = new QLabel;
+        previewState_->setProperty("section", true);
+        viewerBar->addWidget(previewState_);
+        viewerBar->addWidget(positionLabel_);
+        viewerLayout->addLayout(viewerBar);
+        preview_ = new Preview;
+        preview_->showFrame({}, tr("Open a .room project to preview its timeline"));
+        viewerLayout->addWidget(preview_, 1);
+        panels->addWidget(viewer);
+        panels->setStretchFactor(1, 1);
+        panels->setSizes({220, 810});
+
+        auto *timelinePanel = new QWidget;
+        timelinePanel->setMinimumHeight(217);
+        auto *timelineLayout = new QVBoxLayout(timelinePanel);
+        timelineLayout->setContentsMargins(0, 0, 0, 0);
+        auto *timelineTitle = new QLabel(tr("Timeline"));
+        timelineTitle->setProperty("section", true);
+        timelineLayout->addWidget(timelineTitle);
+        auto *scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        timeline_ = new TimelineView;
+        scroll->setWidget(timeline_);
+        timelineLayout->addWidget(scroll, 1);
+        workspace->addWidget(panels);
+        workspace->addWidget(timelinePanel);
+        workspace->setStretchFactor(0, 2);
+        workspace->setStretchFactor(1, 1);
+        workspace->setSizes({435, 216});
+        layout->addWidget(workspace, 1);
+        statusBar()->setSizeGripEnabled(false);
+    }
+
+    void chooseRoom() {
+        if (!openButton_->isEnabled()) return;
+        openRoom(QFileDialog::getOpenFileName(this, tr("Open Editroom project"), room_,
+                                             tr("Editroom projects (*.room *.cutplay)")));
+    }
+
+    void chooseExport(const QString &extension, const QString &filter) {
+        const QFileInfo project(room_);
+        const auto suggested = project.dir().filePath(project.completeBaseName() + extension);
+        auto filename = QFileDialog::getSaveFileName(this, tr("Export"), suggested, filter,
+                                                     nullptr, QFileDialog::DontConfirmOverwrite);
+        if (!filename.isEmpty() && !filename.endsWith(extension, Qt::CaseInsensitive)) filename += extension;
+        exportTo(filename);
+    }
+
+    void run(QProcess &process, const QStringList &arguments) {
+        const auto script = QDir(QCoreApplication::applicationDirPath()).filePath("room_probe.py");
+        QStringList parameters{"-B", script};
+        parameters << arguments;
+        process.start(python_, parameters, QIODevice::ReadOnly);
+    }
+
+    void connectJob(QProcess &process, std::function<void(bool)> complete) {
+        connect(&process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                this, [complete](int code, QProcess::ExitStatus status) {
+            complete(status == QProcess::NormalExit && code == 0);
+        });
+        connect(&process, &QProcess::errorOccurred, this, [complete](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) complete(false);
+        });
+    }
+
+    void finishOpen(bool ok) {
+        if (closing_) { operationFinished(); return; }
+        const auto project = ok ? decodeTimeline(load_.readAllStandardOutput()) : ProjectView{};
+        if (!project.frames) {
+            const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
+            statusBar()->clearMessage();
+            operationFinished();
+            QMessageBox::warning(this, tr("Could not open project"), details);
+            return;
+        }
+
+        room_ = opening_;
+        frames_ = project.frames;
+        fps_ = project.fps;
+        projectName_->setText(QFileInfo(room_).fileName());
+        projectName_->setToolTip(room_);
+        mediaList_->clear();
+        QSet<QString> added;
+        for (const auto &track : project.tracks) {
+            for (const auto &clip : track.clips) {
+                if (added.contains(clip.path)) continue;
+                added.insert(clip.path);
+                auto *item = new QListWidgetItem(QFileInfo(clip.path).fileName(), mediaList_);
+                item->setToolTip(QDir::toNativeSeparators(clip.path));
+                item->setData(Qt::UserRole, clip.start);
+            }
+        }
+        timeline_->setProject(frames_, fps_, project.tracks);
+        position_ = -1;
+        preview_->showFrame({}, tr("Loading frame..."));
+        seek(0);
+        statusBar()->showMessage(tr("Opened %1").arg(QFileInfo(room_).fileName()), 4000);
+        operationFinished();
+    }
+
+    void seek(int frame) {
+        if (closing_ || !frames_) return;
+        const auto next = std::clamp(frame, 0, frames_ - 1);
+        if (next == position_) return;
+        position_ = next;
+        timeline_->setPosition(position_);
+        positionLabel_->setText(tr("%1 s  /  Frame %2").arg(position_ / fps_, 0, 'f', 3).arg(position_));
+        ++requested_;
+        previewState_->setText(tr("Rendering..."));
+        seekTimer_.start();
+    }
+
+    QString previewFile() const { return previewDir_.filePath("preview.png"); }
+
+    void renderFrame() {
+        if (closing_ || previewJob_.state() != QProcess::NotRunning) return;
+        if (!previewDir_.isValid()) {
+            previewState_->clear();
+            preview_->showFrame({}, tr("Could not create a temporary directory for previews."));
+            return;
+        }
+        QFile::remove(previewFile());
+        rendering_ = requested_;
+        run(previewJob_, {room_, "--render", previewFile(), "--frame", QString::number(position_),
+                          "--melt", melt_});
+    }
+
+    void finishPreview(bool ok) {
+        if (!closing_) {
+            if (rendering_ == requested_) {
+                previewState_->clear();
+                QPixmap pixmap;
+                QFile frame(previewFile());
+                if (ok && frame.open(QIODevice::ReadOnly)) pixmap.loadFromData(frame.readAll(), "PNG");
+                if (!pixmap.isNull())
+                    preview_->showFrame(pixmap);
+                else
+                    preview_->showFrame({}, ok ? tr("Could not decode the preview image.") : backendError(previewJob_));
+            } else if (!seekTimer_.isActive()) {
+                seekTimer_.start();
+            }
+        }
+        operationFinished();
+    }
+
+    void finishExport(bool ok) {
+        if (!closing_) {
+            statusBar()->showMessage(ok ? tr("Exported %1").arg(QDir::toNativeSeparators(exporting_))
+                                        : tr("Export failed"), 6000);
+            if (!ok) {
+                const auto details = backendError(exportJob_);
+                operationFinished();
+                QMessageBox::warning(this, tr("Could not export"), details);
+                return;
+            }
+        }
+        operationFinished();
+    }
+
+    bool busy() const {
+        return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
+            || exportJob_.state() != QProcess::NotRunning;
+    }
+
+    void updateActions() {
+        openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
+        exportButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty()
+                                 && exportJob_.state() == QProcess::NotRunning);
+    }
+
+    void operationFinished() {
+        updateActions();
+        if (closing_ && !busy()) QTimer::singleShot(0, this, [this] { close(); });
+    }
+
+    QString python_;
+    QString melt_;
+    QString room_;
+    QString opening_;
+    QString exporting_;
+    QTemporaryDir previewDir_;
+    QProcess load_;
+    QProcess previewJob_;
+    QProcess exportJob_;
+    QTimer seekTimer_;
+    int position_ = 0;
+    int frames_ = 0;
+    double fps_ = 0;
+    quint64 requested_ = 0;
+    quint64 rendering_ = 0;
+    bool closing_ = false;
+    QLabel *projectName_;
+    QLabel *positionLabel_;
+    QLabel *previewState_;
+    QPushButton *openButton_;
+    QPushButton *exportButton_;
+    QListWidget *mediaList_;
+    Preview *preview_;
+    TimelineView *timeline_;
+};
+
+const char *Style = R"(
+QMainWindow, QWidget { background: #141a24; color: #e3eaf5; }
+QLabel { background: transparent; }
+QLabel[section="true"] { color: #a6b2c5; font-weight: bold; }
+QLabel#projectName { font-size: 15px; font-weight: bold; padding: 0 8px; }
+QPushButton { min-height: 28px; padding: 0 12px; border: 1px solid #3b475f;
+              border-radius: 5px; background: #252e3f; }
+QPushButton:hover, QPushButton:focus { border-color: #a7bcff; }
+QPushButton:disabled { color: #8591a5; border-color: #2b3649; background: #1c2431; }
+QPushButton#exportProject:enabled { background: #a7bcff; color: #111938; border-color: #a7bcff; }
+QListWidget, QScrollArea { border: 1px solid #2b3649; }
+QListWidget::item { padding: 8px 9px; }
+QListWidget::item:selected, QMenu::item:selected { background: #354e86; }
+QScrollBar:vertical { background: #171d28; width: 8px; }
+QScrollBar::handle:vertical { background: #45536e; min-height: 28px; border-radius: 4px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
+QSplitter::handle { background: #293446; }
+QSplitter::handle:hover { background: #6a7eaa; }
+QStatusBar { color: #a6b2c5; }
+)";
+
+} // namespace
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    app.setApplicationName("Editroom Desktop");
+    app.setStyle("Fusion");
+    app.setStyleSheet(Style);
+
+    auto python = QStandardPaths::findExecutable("python3");
+    if (python.isEmpty()) python = QStandardPaths::findExecutable("python");
+    if (python.isEmpty()) python = "python3";
+    QCommandLineParser parser;
+    parser.setApplicationDescription("Editroom cross-platform media prototype");
+    parser.addHelpOption();
+    parser.addPositionalArgument("project", "An Editroom .room project to open.", "[project]");
+    parser.addOption({"python", "Python executable for the media backend.", "path", python});
+    parser.addOption({"melt", "MLT melt executable.", "path", "melt"});
+    parser.process(app);
+
+    EditorWindow window(parser.value("python"), parser.value("melt"));
+    window.show();
+    if (!parser.positionalArguments().isEmpty()) window.openRoom(parser.positionalArguments().constFirst());
+    return app.exec();
+}
