@@ -789,14 +789,15 @@ private:
             return QColor::fromRgbF(value.value("r").toDouble(fallback), value.value("g").toDouble(fallback),
                                     value.value("b").toDouble(fallback), value.value("a").toDouble(1));
         };
-        const auto addColor = [&](const QString &label, const QString &title, QColor &color, const char *name) {
-            auto *picker = new QPushButton(color.name(QColor::HexArgb));
+        const auto addColor = [&](const QString &label, const QString &title, QColor &color, const char *name,
+                                  QColorDialog::ColorDialogOptions options = QColorDialog::ShowAlphaChannel) {
+            auto *picker = new QPushButton(color.name(options ? QColor::HexArgb : QColor::HexRgb));
             picker->setObjectName(name);
-            connect(picker, &QPushButton::clicked, &dialog, [&dialog, &color, picker, title] {
-                const auto value = QColorDialog::getColor(color, &dialog, title, QColorDialog::ShowAlphaChannel);
+            connect(picker, &QPushButton::clicked, &dialog, [&dialog, &color, picker, title, options] {
+                const auto value = QColorDialog::getColor(color, &dialog, title, options);
                 if (!value.isValid()) return;
                 color = value;
-                picker->setText(color.name(QColor::HexArgb));
+                picker->setText(color.name(options ? QColor::HexArgb : QColor::HexRgb));
             });
             layout->addRow(label, picker);
             return picker;
@@ -822,6 +823,28 @@ private:
         connect(outlineEnabled, &QCheckBox::toggled, outlinePicker, &QPushButton::setEnabled);
         connect(outlineEnabled, &QCheckBox::toggled, outlineWidth, &QDoubleSpinBox::setEnabled);
 
+        auto shadow = style.value("shadow").toObject();
+        auto *shadowEnabled = new QCheckBox(tr("Shadow"));
+        shadowEnabled->setObjectName("titleShadowEnabled");
+        shadowEnabled->setChecked(shadow.value("on").toBool());
+        layout->addRow(QString{}, shadowEnabled);
+        auto shadowColor = readColor(shadow.value("color").toObject(), 0);
+        auto *shadowPicker = addColor(tr("Shadow color"), tr("Title shadow color"), shadowColor, "titleShadowColor", {});
+        auto *shadowOpacity = number(tr("Shadow opacity"), 100 * shadow.value("opacity").toDouble(0.6), 0, 100, "%");
+        const auto blur = shadow.value("blur").toDouble(14);
+        auto *shadowBlur = number(tr("Shadow blur"), blur, 0, std::max(60.0, blur), tr(" px"));
+        const auto distance = shadow.value("distance").toDouble(5);
+        auto *shadowDistance = number(tr("Shadow distance"), distance, std::min(0.0, distance),
+                                      std::max(60.0, distance), tr(" px"));
+        shadowOpacity->setObjectName("titleShadowOpacity");
+        shadowBlur->setObjectName("titleShadowBlur");
+        shadowDistance->setObjectName("titleShadowDistance");
+        const QList<QWidget *> shadowControls{shadowPicker, shadowOpacity, shadowBlur, shadowDistance};
+        for (auto *control : shadowControls) {
+            control->setEnabled(shadowEnabled->isChecked());
+            connect(shadowEnabled, &QCheckBox::toggled, control, &QWidget::setEnabled);
+        }
+
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         connect(text, &QPlainTextEdit::textChanged, &dialog, [&] {
             buttons->button(QDialogButtonBox::Ok)->setEnabled(!text->toPlainText().trimmed().isEmpty());
@@ -839,6 +862,14 @@ private:
             outline["width"] = outlineWidth->value();
             outline["color"] = colorData(outlineColor);
             data["outline"] = outline;
+        }
+        if (shadowEnabled->isChecked() || !shadow.isEmpty()) {
+            shadow["on"] = shadowEnabled->isChecked();
+            shadow["opacity"] = shadowOpacity->value() / 100;
+            shadow["blur"] = shadowBlur->value();
+            shadow["distance"] = shadowDistance->value();
+            shadow["color"] = colorData(shadowColor);
+            data["shadow"] = shadow;
         }
         const auto json = QString::fromUtf8(QJsonDocument(data).toJson(QJsonDocument::Compact));
         if (inserting) {

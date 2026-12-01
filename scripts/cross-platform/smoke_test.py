@@ -1212,6 +1212,48 @@ def verify_titles(room, tool, melt=None):
     white = sum(1 for pixel in zip(pixels[0::3], pixels[1::3], pixels[2::3]) if min(pixel) > 175)
     require(green > 300 and white > 300, "Title outline did not render around the glyph fill")
     verify_pixel(15, pixels[:3])
+    verify_title_shadows(room, updated, clip["id"], args, tool, melt)
+
+
+def verify_title_shadows(room, source, clip, command, tool, melt):
+    def read_pixels(still):
+        return ffmpeg(tool, "-i", str(still), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+
+    base = read_pixels(room.with_name("updated-title-frame.png"))
+    shadow = dict(on=True, color=dict(r=0, g=0, b=1, a=1), opacity=0.85, blur=0, distance=54)
+
+    def render(label, **settings):
+        style = dict(shadow, **settings)
+        target = room.with_name(label + ".room")
+        subprocess.run([*command, str(source), "--selected-clip", clip, "--update-title",
+                        json.dumps(dict(shadow=style)), "--save-copy", str(target)], capture_output=True, check=True)
+        saved = json.loads(target.read_text(encoding="utf-8"))["project"]["clips"][-1]["text"]
+        require(saved["shadow"] == style and saved["string"] == "Saved title", "Title shadow settings were lost")
+        still = target.with_suffix(".png")
+        subprocess.run([*command, str(target), "--render", str(still), "--frame", "20", "--melt", melt],
+                       check=True)
+        pixels = read_pixels(still)
+        require(len(pixels) == len(base), "Title shadow changed the sequence size")
+        verify_pixel(15, pixels[:3])
+        return pixels
+
+    def contrast(pixels):
+        return [int(b) - g - (int(original_b) - original_g)
+                for g, b, original_g, original_b in zip(pixels[1::3], pixels[2::3], base[1::3], base[2::3])]
+
+    sharp = contrast(render("sharp-title-shadow"))
+    soft_pixels = render("soft-title-shadow", blur=36)
+    soft = contrast(soft_pixels)
+    faint = contrast(render("faint-title-shadow", opacity=0.36))
+    tint_rows = [index // 320 for index, value in enumerate(sharp) if value > 35]
+    bright = [index // 320 for index, pixel in enumerate(zip(soft_pixels[0::3], soft_pixels[1::3], soft_pixels[2::3]))
+              if min(pixel) > 175]
+    require(len(tint_rows) > 300 and len(bright) > 300
+            and sum(tint_rows) / len(tint_rows) > sum(bright) / len(bright) + 3,
+            "Shadow did not land below the unchanged title fill")
+    require(sum(value > 18 for value in soft) > sum(value > 18 for value in sharp)
+            and max(soft) < max(sharp) and max(faint) < max(sharp),
+            "Title blur or opacity did not affect the shadow as expected")
 
 
 def verify_track_structure(room):
@@ -1520,7 +1562,7 @@ def main():
         verify_solids(room, tool, None if args.prepare_only else melt)
         print("PASS: solid insertion, splitting, transparency and marked export", flush=True)
         verify_titles(room, tool, None if args.prepare_only else melt)
-        print("PASS: multiline title insert/edit, outline, positioning and transparent compositing", flush=True)
+        print("PASS: title editing, outline, soft shadow, positioning and transparent compositing", flush=True)
         verify_offline_media(room, tool, None if args.prepare_only else melt)
         print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:

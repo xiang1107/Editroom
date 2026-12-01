@@ -970,8 +970,12 @@ def title_style(style):
         if not math.isfinite(outline_width) or outline_width < 0:
             raise ValueError("Title outline width must be finite and nonnegative")
         solid_color(outline["color"])
-    if (style.get("shadow") or {}).get("on"):
-        raise ValueError("Title shadows are not supported by this renderer")
+    shadow = style.get("shadow") or {}
+    if shadow.get("on"):
+        opacity, blur, distance = (float(shadow[key]) for key in ("opacity", "blur", "distance"))
+        if not all(math.isfinite(value) for value in (opacity, blur, distance)) or not 0 <= opacity <= 1 or blur < 0:
+            raise ValueError("Title shadow needs a finite distance, nonnegative blur, and opacity from 0 to 1")
+        solid_color(shadow["color"])
     return style
 
 
@@ -1005,28 +1009,61 @@ def title_copy(room, destination, data, *, position=None, seconds=None, selected
 def title_producer(root, identifier, style, length, width, height):
     duration = {"in": "0", "out": str(length - 1)}
     base, words = identifier + "_transparent", identifier + "_glyphs"
+    scale = height / 1080
+    x = round((float(style["x"]) - 0.5) * width)
+    y = round((float(style["y"]) - 0.5) * height)
     blank = ET.SubElement(root, "producer", id=base, **duration)
     properties(blank, mlt_service="color", resource="0x00000000", length=length, eof="pause")
     glyphs = ET.SubElement(root, "producer", id=words, **duration)
     settings = dict(mlt_service="pango", resource="+", text=style["string"],
                     family=style["fontName"] or "Sans", align="centre",
-                    size=max(1, round(float(style["size"]) * height / 1080)),
+                    size=max(1, round(float(style["size"]) * scale)),
                     weight=700 if style.get("bold") else 400,
                     fgcolour=solid_color(style["color"]), bgcolour="0x00000000", length=length)
     outline = style.get("outline") or {}
     if outline.get("on"):
-        settings.update(outline=max(0, round(float(outline["width"]) * height / 1080)),
+        settings.update(outline=max(0, round(float(outline["width"]) * scale)),
                         olcolour=solid_color(outline["color"]))
     properties(glyphs, **settings)
 
+    def composite_layer(tractor, layer, offset_x, offset_y, full_frame=False):
+        blend = ET.SubElement(tractor, "transition", **duration)
+        properties(blend, mlt_service="composite", a_track=0, b_track=layer, fill=int(full_frame), progressive=1,
+                   geometry=f"{offset_x}/{offset_y}:{width}x{height}:100", halign="centre", valign="middle")
+
+    layers = [base]
+    shadow = style.get("shadow") or {}
+    if shadow.get("on") and float(shadow["opacity"]) > 0:
+        mask_id, background_id, shadow_id = (identifier + suffix for suffix in (
+            "_shadow_glyphs", "_shadow_background", "_shadow"))
+        color = shadow["color"]
+        transparent = solid_color(dict(color, a=0))
+        background = ET.SubElement(root, "producer", id=background_id, **duration)
+        properties(background, mlt_service="color", resource=transparent, length=length, eof="pause")
+        opacity = float(shadow["opacity"])
+        mask_settings = dict(settings, fgcolour=solid_color(dict(color, a=opacity * style["color"].get("a", 1))),
+                             bgcolour=transparent)
+        if outline.get("on"):
+            mask_settings["olcolour"] = solid_color(dict(color, a=opacity * outline["color"].get("a", 1)))
+        mask = ET.SubElement(root, "producer", id=mask_id, **duration)
+        properties(mask, **mask_settings)
+        shadow_canvas = ET.SubElement(root, "tractor", id=shadow_id, **duration)
+        for source in (background_id, mask_id):
+            ET.SubElement(shadow_canvas, "track", producer=source, hide="audio")
+        composite_layer(shadow_canvas, 1, x, y + round(float(shadow["distance"]) * scale))
+        if float(shadow["blur"]) > 0:
+            blur = ET.SubElement(shadow_canvas, "filter", **duration)
+            radius = float(shadow["blur"]) * scale * 1000 / width
+            properties(blur, mlt_service="box_blur", hradius=radius, vradius=radius, preserve_alpha=0)
+        layers.append(shadow_id)
+
+    layers.append(words)
     title = ET.SubElement(root, "tractor", id=identifier, **duration)
-    for source in (base, words):
+    for source in layers:
         ET.SubElement(title, "track", producer=source, hide="audio")
-    blend = ET.SubElement(title, "transition", **duration)
-    x = round((float(style["x"]) - 0.5) * width)
-    y = round((float(style["y"]) - 0.5) * height)
-    properties(blend, mlt_service="composite", a_track=0, b_track=1, fill=0, progressive=1,
-               geometry=f"{x}/{y}:{width}x{height}:100", halign="centre", valign="middle")
+    if len(layers) == 3:
+        composite_layer(title, 1, 0, 0, full_frame=True)
+    composite_layer(title, len(layers) - 1, x, y)
     return title
 
 
