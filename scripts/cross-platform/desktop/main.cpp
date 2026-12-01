@@ -165,7 +165,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
-                                   clip.value("linked").toBool()});
+                                   clip.value("linked").toBool(), clip.value("canMatchSequence").toBool()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -389,6 +389,10 @@ private:
         auto *sequence = menuBar()->addMenu(tr("&Sequence"));
         sequenceAction_ = sequence->addAction(tr("Sequence settings..."), this, [this] { editSequence(); });
         sequenceAction_->setObjectName("sequenceSettings");
+        matchSequenceAction_ = sequence->addAction(tr("Match selected video"), this, [this] {
+            applyTimelineEdit({"--match-sequence", "--selected-clip", timeline_->selectedClip()});
+        });
+        matchSequenceAction_->setObjectName("matchSequence");
 
         auto *markers = menuBar()->addMenu(tr("&Markers"));
         addMarkerAction_ = markers->addAction(tr("Add or edit marker at playhead"), this, [this] { addMarker(); });
@@ -1486,6 +1490,8 @@ private:
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
         sequenceAction_->setEnabled(saveAsAction_->isEnabled());
+        const auto *matched = timeline_->selectedClipOfKind(true, true);
+        matchSequenceAction_->setEnabled(sequenceAction_->isEnabled() && matched && matched->canMatchSequence);
         addMarkerAction_->setEnabled(saveAsAction_->isEnabled());
         clearMarkerAction_->setEnabled(addMarkerAction_->isEnabled() && !markers_.empty());
         markerList_->setEnabled(clearMarkerAction_->isEnabled());
@@ -1575,6 +1581,7 @@ private:
     QAction *audioFadesAction_;
     QAction *videoFadesAction_;
     QAction *sequenceAction_;
+    QAction *matchSequenceAction_;
     QAction *addMarkerAction_;
     QAction *clearMarkerAction_;
     QMenu *markerList_;

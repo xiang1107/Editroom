@@ -372,6 +372,52 @@ def verify_sequence(room, invocation, tool, probe, melt=None):
         verify_sequence_rounding(room, invocation, tool, melt)
 
 
+def verify_match_sequence(room, invocation, tool, probe, melt=None):
+    vertical = room.with_name("vertical-sequence.room")
+    original = json.loads(vertical.read_text(encoding="utf-8"))
+    clips = original["project"]["clips"]
+    selected = clips[1]["id"]
+    arguments = [*invocation[:-1], str(vertical)]
+    plan = json.loads(subprocess.check_output(arguments, encoding="utf-8"))
+    display = {clip["id"]: clip for track in plan["displayTracks"] for clip in track["clips"]}
+    require(display[selected]["canMatchSequence"] and not display[clips[2]["id"]].get("canMatchSequence"),
+            "Only the selected video should provide a sequence match")
+    matched = room.with_name("matched-sequence.room")
+    plan = json.loads(subprocess.check_output(
+        [*arguments, "--match-sequence", "--selected-clip", selected, "--save-copy", str(matched)],
+        encoding="utf-8"))
+    require((plan["width"], plan["height"], plan["fps"], plan["frames"]) == (WIDTH, HEIGHT, "30", 90),
+            "Match did not use the selected video's frame size and frame rate")
+    display = next(clip for track in plan["displayTracks"] for clip in track["clips"] if clip["id"] == selected)
+    require(not display["canMatchSequence"]
+            and json.loads(matched.read_text(encoding="utf-8"))["project"]["clips"] == clips,
+            "Matching still appears available or changed the edited clips")
+
+    project = original["project"]
+    asset = next(asset for asset in project["assets"] if asset["id"] == clips[1]["assetID"])
+    asset.update(width=153, height=85, fps=25.005, path="/missing/unavailable.mp4",
+                 relativePath="unavailable.mp4")
+    project["videoTracks"][1]["locked"] = True
+    offline = room.with_name("match-offline.room")
+    offline.write_text(json.dumps(original), encoding="utf-8")
+    alternate = room.with_name("match-locked-video.room")
+    plan = json.loads(subprocess.check_output(
+        [*invocation[:-1], str(offline), "--match-sequence", "--selected-clip", selected,
+         "--save-copy", str(alternate)], encoding="utf-8"))
+    require((plan["width"], plan["height"], plan["fps"]) == (152, 84, "25") and plan["offlineClips"],
+            "Matching lost an offline asset's size or did not round to an encodable frame size and standard rate")
+
+    rejected = room.with_name("match-audio-rejected.room")
+    result = subprocess.run([*arguments, "--match-sequence", "--selected-clip", clips[2]["id"],
+                             "--save-copy", str(rejected)], capture_output=True)
+    require(result.returncode != 0 and not rejected.exists(), "An audio clip provided an invalid sequence match")
+    if melt is not None:
+        rendered = matched.with_suffix(".mp4")
+        subprocess.run([*invocation[:-1], str(matched), "--render", str(rendered), "--melt", melt], check=True)
+        verify_video(tool, probe, rendered)
+        verify_audio(tool, rendered)
+
+
 def verify_sequence_rounding(room, invocation, tool, melt):
     source = room.with_name("fps-rounding-source.room")
     document = json.loads(room.read_text(encoding="utf-8"))
@@ -1377,6 +1423,9 @@ def main():
         verify_sequence(room, invocation, tool, None if args.prepare_only else probe,
                         None if args.prepare_only else melt)
         print("PASS: vertical fractional-rate sequence export and preserved timing", flush=True)
+        verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
+                              None if args.prepare_only else melt)
+        print("PASS: sequence settings matched to online or offline selected video", flush=True)
         verify_markers(room, invocation)
         print("PASS: marker import, add, rename, move, recolor, delete and clear", flush=True)
         verify_paste(room, invocation, tool, None if args.prepare_only else melt)

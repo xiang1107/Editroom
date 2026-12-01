@@ -43,6 +43,22 @@ def frame(seconds, fps):
 
 FADE_CURVES = ("linear", "easeIn", "easeOut", "smooth")
 MARKER_TINTS = ("white", "yellow", "green", "blue", "purple", "red")
+SEQUENCE_RATES = tuple(Fraction(rate) for rate in (
+    "24000/1001", "24", "25", "30000/1001", "30", "50", "60000/1001", "60", "100", "120000/1001", "120"
+))
+
+
+def sequence_for_asset(asset):
+    if asset is None or asset["kind"] != "video":
+        return None
+    width, height = asset.get("width", 0), asset.get("height", 0)
+    if any(type(size) is not int or size < 2 for size in (width, height)):
+        return None
+    rate = float(asset.get("fps") or 0)
+    fps = Fraction(30)
+    if math.isfinite(rate) and rate > 1:
+        fps = min(SEQUENCE_RATES, key=lambda value: abs(float(value) - rate))
+    return width // 2 * 2, height // 2 * 2, fps
 
 
 def fade_factor(progress, curve):
@@ -197,6 +213,10 @@ def load_timeline(room, saved=None):
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
         if clip["kind"] == "text":
             shown["textStyle"] = clip.get("text")
+        elif clip["kind"] == "video":
+            matched = sequence_for_asset(asset)
+            if matched is not None:
+                shown["canMatchSequence"] = (matched[:2] != (width, height) or abs(float(matched[2] - fps)) >= 0.001)
         display_tracks[track_id]["clips"].append(shown)
         if not enabled or start == end:
             continue
@@ -396,8 +416,18 @@ def same_link(clip, link):
     return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
 
 
-def sequence_copy(room, destination, width, height, rate):
+def sequence_copy(room, destination, width=None, height=None, rate=None, *, selected_clip=None):
     validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    if selected_clip is not None:
+        clip = next((item for item in project["clips"] if item["id"].lower() == selected_clip.lower()), None)
+        asset_id = (clip.get("assetID") or "").lower() if clip and clip["kind"] == "video" else ""
+        asset = next((item for item in project["assets"] if item["id"].lower() == asset_id), None)
+        matched = sequence_for_asset(asset)
+        if matched is None:
+            raise ValueError("Select a video clip with known dimensions")
+        width, height, rate = matched
     if any(size <= 0 or size % 2 for size in (width, height)):
         raise ValueError("Width and height must be even and positive")
     try:
@@ -406,8 +436,7 @@ def sequence_copy(room, destination, width, height, rate):
         raise ValueError("Enter a finite, positive frame rate") from error
     if fps <= 0 or not math.isfinite(fps):
         raise ValueError("Enter a finite, positive frame rate")
-    saved = read_room(room)
-    saved["project"].update(width=width, height=height, fps=fps, settingsLocked=True)
+    project.update(width=width, height=height, fps=fps, settingsLocked=True)
     return write_project_copy(saved, room, destination)
 
 
@@ -1398,6 +1427,8 @@ def main():
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
     edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
                        help="Set the sequence dimensions and frame rate")
+    edits.add_argument("--match-sequence", action="store_true",
+                       help="Match sequence dimensions and frame rate to the selected video")
     edits.add_argument("--add-marker", type=int, metavar="FRAME", help="Add a marker")
     edits.add_argument("--edit-marker", nargs=2, metavar=("MARKER", "SETTINGS_JSON"),
                        help="Change a marker's frame, name or color")
@@ -1434,6 +1465,8 @@ def main():
         operation = "paste"
     if args.sequence:
         operation = "sequence"
+    elif args.match_sequence:
+        operation = "match-sequence"
     if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
         operation = "marker"
     if args.append_media:
@@ -1471,7 +1504,7 @@ def main():
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1523,6 +1556,8 @@ def main():
         elif args.sequence:
             width, height, rate = args.sequence
             timeline = sequence_copy(room, args.save_copy.resolve(), int(width), int(height), rate)
+        elif args.match_sequence:
+            timeline = sequence_copy(room, args.save_copy.resolve(), selected_clip=args.selected_clip)
         elif operation == "marker":
             timeline = marker_copy(room, args.save_copy.resolve(), add=args.add_marker,
                                    edit=args.edit_marker, remove=args.remove_marker)

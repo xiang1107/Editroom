@@ -23,6 +23,7 @@ struct TimelineClip {
     QString kind;
     QJsonObject titleStyle;
     bool linked;
+    bool canMatchSequence;
 };
 
 struct TimelineTrack {
@@ -56,7 +57,7 @@ public:
     void setRange(int start, int end);
     QString selectedClip() const { return selected_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
-    const TimelineClip *selectedClipOfKind(bool video) const;
+    const TimelineClip *selectedClipOfKind(bool video, bool includeLocked = false) const;
     void clearSelection();
     void selectClip(const QString &id);
     std::function<void(int)> seek;
