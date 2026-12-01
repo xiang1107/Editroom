@@ -907,6 +907,52 @@ def verify_cross_track_move(room):
                 f"Invalid track destination accepted: {reason}")
 
 
+def verify_still_images(room, tool, probe, melt):
+    source = room.parent / "media & clips" / "square% picture.png"
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=c=green@0.5:s=80x80:d=0.1,format=rgba",
+           "-frames:v", "1", "-threads", "1", str(source))
+    original = room.with_name("new project.room")
+    project = room.with_name("still-image.room")
+    args = [sys.executable, str(PROBE)]
+    subprocess.run([*args, str(original), "--append-media", str(source), "--ffprobe", probe,
+                    "--save-copy", str(project)], check=True, capture_output=True)
+    document = json.loads(project.read_text(encoding="utf-8"))
+    asset, = document["project"]["assets"]
+    clip, = document["project"]["clips"]
+    require(asset["kind"] == "image" and asset["duration"] == 0 and not asset["hasAudio"]
+            and (asset["width"], asset["height"]) == (80, 80)
+            and clip["kind"] == "image" and clip["duration"] == 5, "Still import produced incorrect .room data")
+
+    trimmed = room.with_name("trimmed-image.room")
+    subprocess.run([*args, str(project), "--selected-clip", clip["id"], "--trim-head", "30",
+                    "--save-copy", str(trimmed)], check=True, capture_output=True)
+    result = json.loads(trimmed.read_text(encoding="utf-8"))["project"]["clips"][0]
+    require(result["start"] == 1 and result["duration"] == 4 and result["sourceStart"] == 0,
+            "Trimming a still image changed its source offset")
+
+    def color(project, position, label):
+        output = room.with_name(label + ".png")
+        subprocess.run([*args, str(project), "--render", str(output), "--frame",
+                        str(position), "--melt", melt], check=True)
+        return [ffmpeg(tool, "-i", str(output), "-vf", f"crop=2:2:{x}:{y},scale=1:1",
+                       "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+                for x, y in (("(iw-2)/2", "(ih-2)/4"), ("iw/8", "(ih-2)/2"))]
+
+    head, side = color(project, 0, "still-first")
+    tail, tail_side = color(trimmed, 110, "still-tail")
+    require(head == tail and side == tail_side and 45 < tail[1] < 95 and max(side) < 15,
+            "The still image did not retain transparency, aspect ratio, or its held frame")
+
+    replacement = source.with_name("yellow.jpg")
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=c=yellow:s=80x80:d=0.1", "-frames:v", "1",
+           "-threads", "1", str(replacement))
+    relinked = project.with_name("relinked-image.room")
+    subprocess.run([*args, str(project), "--relink-media", asset["id"], str(replacement),
+                    "--save-copy", str(relinked), "--ffprobe", probe], check=True, capture_output=True)
+    center, _ = color(relinked, 149, "relinked-still-tail")
+    require(center[0] > 205 and center[1] > 205 and center[2] < 40, "A relinked image was not visible at its tail")
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -1039,6 +1085,8 @@ def main():
             print("PASS: 960x540 playback cache, all cut frames and rendered audio")
             verify_relink(room, tool, probe, melt)
             print("PASS: relink restores export and rejects incompatible or too-short sources")
+            verify_still_images(room, tool, probe, melt)
+            print("PASS: still image import, held alpha, aspect fit, trim and relink")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

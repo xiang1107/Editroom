@@ -585,7 +585,7 @@ private:
 
     void chooseImport() {
         if (!importButton_->isEnabled()) return;
-        const auto files = QFileDialog::getOpenFileNames(this, tr("Import audio and video"),
+        const auto files = QFileDialog::getOpenFileNames(this, tr("Import video, audio or images"),
                                                         QFileInfo(document_).absolutePath(),
                                                         tr("All files (*)"));
         if (files.isEmpty()) return;

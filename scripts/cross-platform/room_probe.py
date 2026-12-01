@@ -112,7 +112,7 @@ def limit_fades(clip):
 
 
 def validate_clip(clip, kind):
-    if clip["kind"] != kind and not (kind == "video" and clip["kind"] == "solid"):
+    if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
@@ -199,13 +199,14 @@ def load_timeline(room, saved=None):
         validate_clip(clip, kind)
         if kind == "audio" and track.get("duckUnder"):
             raise ValueError(f"Audio track {track['id']} uses ducking")
-        generated = clip["kind"] == "solid"
-        source = 0 if generated else frame(clip["sourceStart"], fps)
-        if not generated:
-            if asset is None:
-                raise ValueError(f"Clip {clip['id']} references a missing asset")
-            if source + end - start > frame(asset["duration"], fps):
-                raise ValueError(f"Clip {clip['id']} extends past its source")
+        solid, still = clip["kind"] == "solid", clip["kind"] == "image"
+        if not solid and asset is None:
+            raise ValueError(f"Clip {clip['id']} references a missing asset")
+        if still and asset["kind"] != "image":
+            raise ValueError(f"Image clip {clip['id']} does not reference an image")
+        source = 0 if solid or still else frame(clip["sourceStart"], fps)
+        if not (solid or still) and source + end - start > frame(asset["duration"], fps):
+            raise ValueError(f"Clip {clip['id']} extends past its source")
         if shown["offline"]:
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
         else:
@@ -216,8 +217,10 @@ def load_timeline(room, saved=None):
             in_curve, out_curve = shown["fadeInCurve"], shown["fadeOutCurve"]
             if any(curve not in FADE_CURVES for curve in (in_curve, out_curve)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade curve")
-            if generated:
+            if solid:
                 entry.update(color=solid_color(clip["color"]), generatorLength=end - start)
+            if still:
+                entry.update(still=True, generatorLength=end - start)
             if kind == "audio":
                 gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
@@ -245,7 +248,7 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
-    composite = any("videoFades" in clip or "color" in clip
+    composite = any("videoFades" in clip or "generatorLength" in clip
                     for track in active_tracks for clip in track["clips"])
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks,
                 composite=composite,
@@ -329,7 +332,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     for clip in targets:
         start = Fraction(str(clip["start"]))
         end = start + Fraction(str(clip["duration"]))
-        if clip["kind"] not in ("video", "audio", "solid"):
+        if clip["kind"] not in ("video", "audio", "solid", "image"):
             raise ValueError(f"Cannot edit unsupported clip kind: {clip['kind']}")
         validate_clip(clip, "audio" if clip["kind"] == "audio" else "video")
         if operation == "trim-tail":
@@ -337,7 +340,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
             limit_fades(clip)
             continue
         right_edge = dict(start=float(cut), duration=float(end - cut))
-        if clip["kind"] != "solid":
+        if clip["kind"] in ("video", "audio"):
             source_frame = frame(clip["sourceStart"], fps)
             right_edge["sourceStart"] = float((source_frame + frame_number - frame(start, fps)) / fps)
         if operation == "trim-head":
@@ -406,7 +409,7 @@ def edit_gain(value):
 def editable_clip(project, clip_id, kind):
     selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
     if selected is None or (selected["kind"] != kind and not
-                            (kind == "video" and selected["kind"] == "solid")):
+                            (kind == "video" and selected["kind"] in ("solid", "image"))):
         raise ValueError(f"Select a {kind} clip to edit")
     if selected["trackID"].lower() in locked_tracks(project):
         raise ValueError("The selected clip is on a locked track")
@@ -563,7 +566,8 @@ def probe_source(tool, source):
         raise ValueError(f"Could not read media metadata: {source}") from error
     info = json.loads(data.stdout)
     format_info = info.get("format", {})
-    if set(format_info.get("format_name", "").split(",")) & {"hls", "dash", "concat", "image2"}:
+    format_names = set(format_info.get("format_name", "").split(","))
+    if format_names & {"hls", "dash", "concat"}:
         raise ValueError(f"Unsupported media format: {source}")
     video, audio = None, None
     for stream in info.get("streams", []):
@@ -577,6 +581,13 @@ def probe_source(tool, source):
             audio = stream
     if not (video or audio):
         raise ValueError(f"No playable video or audio in: {source}")
+    image_types = {"png_pipe", "jpeg_pipe", "webp_pipe", "bmp_pipe", "tiff_pipe", "image2"}
+    image_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+    if video and not audio and source.suffix.lower() in image_extensions and format_names & image_types:
+        return dict(id=new_id(), path=str(source), name=source.stem, kind="image", duration=0,
+                    hasAudio=False, width=video.get("width", 0), height=video.get("height", 0), fps=0)
+    if format_names & image_types:
+        raise ValueError(f"Unsupported still image format: {source}")
     if video and video.get("color_transfer") in ("arib-std-b67", "smpte2084"):
         raise ValueError(f"HDR video is not supported by the SDR timeline: {source}")
 
@@ -698,7 +709,7 @@ def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
             required = Fraction(str(clip.get("sourceStart", 0)))
             if not clip.get("freeze"):
                 required += Fraction(str(clip["duration"])) * Fraction(str(clip.get("speed", 1)))
-        if required > duration + tolerance:
+        if asset["kind"] != "image" and required > duration + tolerance:
             raise ValueError("The replacement is too short for an existing timeline clip")
 
     for key in ("path", "duration", "width", "height", "fps", "hasAudio"):
@@ -733,13 +744,17 @@ def append_media_copy(room, destination, files, ffprobe):
             project["assets"].append(asset)
         if (asset["kind"], asset["hasAudio"]) != (metadata["kind"], metadata["hasAudio"]):
             raise ValueError(f"Media streams have changed since the project imported: {source}")
-        duration = min(asset["duration"], metadata["duration"])
-        length = int(Fraction(str(duration)) * fps + Fraction(1, 1_000_000))
+        if asset["kind"] == "image":
+            length = frame(5, fps)
+        else:
+            duration = min(asset["duration"], metadata["duration"])
+            length = int(Fraction(str(duration)) * fps + Fraction(1, 1_000_000))
         if length < 1:
             raise ValueError(f"Media is shorter than one project frame: {source}")
         start_time, clip_duration = float(start / fps), float(length / fps)
         kinds = (asset["kind"], "audio") if asset["kind"] == "video" and asset["hasAudio"] else (asset["kind"],)
-        clips = [dict(make_clip(kind, append_track(project, kind), start_time, clip_duration),
+        clips = [dict(make_clip(kind, append_track(project, "video" if kind == "image" else kind),
+                                start_time, clip_duration),
                       assetID=asset["id"])
                  for kind in kinds]
         if len(clips) == 2:
@@ -843,6 +858,15 @@ def properties(element, **values):
         ET.SubElement(element, "property", name=name).text = str(value)
 
 
+def image_resource(source, directory, identifier):
+    if "%" in source or ".all." in Path(source).name or "<svg" in source:
+        # pixbuf treats these strings as an image sequence or inline SVG.
+        destination = directory / (identifier + Path(source).suffix)
+        shutil.copyfile(source, destination)
+        return destination.as_posix()
+    return source
+
+
 def write_mlt(timeline, destination):
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
@@ -865,6 +889,11 @@ def write_mlt(timeline, destination):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 properties(chain, mlt_service="color", resource=clip["color"], length=clip["generatorLength"],
                            eof="pause")
+            elif clip.get("still"):
+                chain = ET.SubElement(root, "producer", id=identifier)
+                resource = image_resource(clip["path"], destination.parent, identifier)
+                properties(chain, mlt_service="pixbuf", resource=resource, length=clip["generatorLength"],
+                           eof="pause", ttl=clip["generatorLength"])
             else:
                 chain = ET.SubElement(root, "chain", id=identifier)
                 properties(chain, mlt_service="avformat", resource=clip["path"])
@@ -899,7 +928,8 @@ def write_mlt(timeline, destination):
         elif timeline["composite"]:
             transition = ET.SubElement(tractor, "transition", **duration)
             properties(transition, mlt_service="composite", a_track=0, b_track=number,
-                       geometry=f"0/0:{width}x{height}:100", progressive=1, halign="centre", valign="middle")
+                       geometry=f"0/0:{width}x{height}:100", progressive=1, fill=1,
+                       halign="centre", valign="middle")
     ET.ElementTree(root).write(destination, encoding="utf-8", xml_declaration=True)
 
 

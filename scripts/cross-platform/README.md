@@ -20,11 +20,11 @@ python3 -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 Open the [MSYS2 UCRT64 shell](https://www.msys2.org/) and run:
 
 ```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-mlt mingw-w64-ucrt-x86_64-ffmpeg
+pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-mlt mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-gdk-pixbuf2
 python -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 ```
 
-The [MSYS2 MLT package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-mlt) provides `melt.exe`. The smoke test also accepts explicit executable paths through `--melt`, `--ffmpeg`, and `--ffprobe`. The MLT installation needs its `avformat` module and access to the `libx264` encoder for the MP4 test. The installed dependencies are for development testing. Review the enabled Qt, MLT and FFmpeg components before bundling a release.
+The [MSYS2 MLT package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-mlt) provides `melt.exe`. The smoke test also accepts explicit executable paths through `--melt`, `--ffmpeg`, and `--ffprobe`. The MLT installation needs its `avformat` and `pixbuf` modules and access to the `libx264` encoder for the MP4 test. The installed dependencies are for development testing. Review the enabled Qt, MLT and FFmpeg components before bundling a release.
 
 ## Try a project
 
@@ -85,7 +85,7 @@ python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip 
 
 ## Build the desktop prototype
 
-Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to append audio or video files. Click or drag the timeline to preview a frame, use Left and Right to step one frame, or double-click a listed asset to jump to its first visible use.
+Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to append audio, video or still images. Supported still formats are PNG, JPEG, BMP and TIFF. Still clips start at five seconds and preserve their aspect ratio and transparency. Click or drag the timeline to preview a frame, use Left and Right to step one frame, or double-click a listed asset to jump to its first visible use.
 
 Use **Edit → Insert solid color** to add a color clip at the earliest free position, starting at the playhead. The color picker supports transparency.
 
