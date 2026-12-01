@@ -40,6 +40,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -102,7 +103,10 @@ struct MediaEntry {
 
 struct ProjectView {
     int frames = 0;
+    int width = 0;
+    int height = 0;
     double fps = 0;
+    QString frameRate;
     int inPoint = -1;
     int outPoint = -1;
     int focusFrame = -1;
@@ -113,17 +117,23 @@ struct ProjectView {
     std::vector<MediaEntry> media;
 };
 
+double framesPerSecond(const QString &rate) {
+    const auto parts = rate.split('/');
+    if (parts.size() == 1) return parts.first().toDouble();
+    if (parts.size() != 2) return 0;
+    const auto divisor = parts.last().toDouble();
+    return divisor > 0 ? parts.first().toDouble() / divisor : 0;
+}
+
 ProjectView decodeTimeline(const QByteArray &bytes) {
     const auto root = QJsonDocument::fromJson(bytes).object();
     ProjectView project;
     project.frames = root.value("frames").toInt();
-    const auto rate = root.value("fps").toString().split('/');
-    project.fps = rate.at(0).toDouble();
-    if (rate.size() == 2) {
-        const auto divisor = rate.at(1).toDouble();
-        project.fps = divisor > 0 ? project.fps / divisor : 0;
-    }
-    if (project.frames < 0 || project.fps <= 0)
+    project.width = root.value("width").toInt();
+    project.height = root.value("height").toInt();
+    project.frameRate = root.value("fps").toString();
+    project.fps = framesPerSecond(project.frameRate);
+    if (project.frames < 0 || project.fps <= 0 || project.width <= 0 || project.height <= 0)
         return {};
     project.inPoint = root.value("inPoint").toInt(-1);
     project.outPoint = root.value("outPoint").toInt(-1);
@@ -375,6 +385,10 @@ private:
         audioFadesAction_->setObjectName("setAudioFades");
         videoFadesAction_ = edit->addAction(tr("Set video fades..."), this, [this] { setClipFades(true); });
         videoFadesAction_->setObjectName("setVideoFades");
+
+        auto *sequence = menuBar()->addMenu(tr("&Sequence"));
+        sequenceAction_ = sequence->addAction(tr("Sequence settings..."), this, [this] { editSequence(); });
+        sequenceAction_->setObjectName("sequenceSettings");
 
         auto *markers = menuBar()->addMenu(tr("&Markers"));
         addMarkerAction_ = markers->addAction(tr("Add or edit marker at playhead"), this, [this] { addMarker(); });
@@ -824,6 +838,81 @@ private:
         applyTimelineEdit({"--add-track", kind});
     }
 
+    void editSequence() {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Sequence settings"));
+        auto *form = new QFormLayout(&dialog);
+        auto *preset = new QComboBox;
+        preset->addItem(tr("Custom"));
+        preset->addItem(tr("4K · 3840 × 2160"), QSize(3840, 2160));
+        preset->addItem(tr("1440p · 2560 × 1440"), QSize(2560, 1440));
+        preset->addItem(tr("1080p · 1920 × 1080"), QSize(1920, 1080));
+        preset->addItem(tr("720p · 1280 × 720"), QSize(1280, 720));
+        preset->addItem(tr("Vertical · 1080 × 1920"), QSize(1080, 1920));
+        preset->addItem(tr("Vertical 4K · 2160 × 3840"), QSize(2160, 3840));
+        preset->addItem(tr("Square · 1080 × 1080"), QSize(1080, 1080));
+
+        auto *width = new QSpinBox;
+        auto *height = new QSpinBox;
+        width->setObjectName("sequenceWidth");
+        height->setObjectName("sequenceHeight");
+        width->setRange(std::min(16, frameSize_.width()), std::max(8192, frameSize_.width()));
+        height->setRange(std::min(16, frameSize_.height()), std::max(8192, frameSize_.height()));
+        width->setSingleStep(2);
+        height->setSingleStep(2);
+        width->setValue(frameSize_.width());
+        height->setValue(frameSize_.height());
+        const auto refreshPreset = [=] {
+            const QSignalBlocker block(preset);
+            preset->setCurrentIndex(std::max(0, preset->findData(QSize(width->value(), height->value()))));
+        };
+        refreshPreset();
+        connect(preset, QOverload<int>::of(&QComboBox::activated), &dialog, [=](int index) {
+            if (!index) return;
+            const auto size = preset->itemData(index).toSize();
+            const QSignalBlocker blockWidth(width), blockHeight(height);
+            width->setValue(size.width());
+            height->setValue(size.height());
+        });
+        connect(width, QOverload<int>::of(&QSpinBox::valueChanged), &dialog, refreshPreset);
+        connect(height, QOverload<int>::of(&QSpinBox::valueChanged), &dialog, refreshPreset);
+
+        auto *rate = new QComboBox;
+        rate->setObjectName("sequenceFrameRate");
+        int current = -1;
+        for (const auto *option : {"24000/1001", "24", "25", "30000/1001", "30", "50",
+                                   "60000/1001", "60", "100", "120000/1001", "120"}) {
+            const auto value = QString::fromLatin1(option);
+            const auto fps = framesPerSecond(value);
+            const auto label = QString::number(fps, 'f', std::floor(fps) == fps ? 0 : 3);
+            if (std::abs(fps - fps_) < 0.001) {
+                current = rate->count();
+                rate->addItem(label, frameRate_);
+            } else {
+                rate->addItem(label, value);
+            }
+        }
+        if (current < 0) {
+            current = rate->count();
+            rate->addItem(QString::number(fps_, 'g', 7), frameRate_);
+        }
+        rate->setCurrentIndex(current);
+
+        form->addRow(tr("Frame size"), preset);
+        form->addRow(tr("Width"), width);
+        form->addRow(tr("Height"), height);
+        form->addRow(tr("Frames per second"), rate);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        form->addRow(buttons);
+        if (dialog.exec() != QDialog::Accepted) return;
+        const QSize size(width->value() / 2 * 2, height->value() / 2 * 2);
+        const auto selectedRate = rate->currentData().toString();
+        if (size == frameSize_ && selectedRate == frameRate_) return;
+        applyTimelineEdit({"--sequence", QString::number(size.width()), QString::number(size.height()), selectedRate});
+    }
+
     const TimelineMarker *findMarker(const QString &id) const {
         const auto found = std::find_if(markers_.begin(), markers_.end(),
                                         [&](const auto &marker) { return marker.id == id; });
@@ -1006,11 +1095,16 @@ private:
             return {opening_, openingFrame_, project.inPoint, project.outPoint};
         case LoadMode::Edit:
         case LoadMode::Import:
-        case LoadMode::Relink:
+        case LoadMode::Relink: {
             undo_.push_back(previous_);
             redo_.clear();
-            return {opening_, project.focusFrame < 0 ? openingFrame_ : project.focusFrame,
-                    previous_.inPoint, previous_.outPoint};
+            const auto retime = [&](int position) {
+                if (position < 0 || fps_ == project.fps) return position;
+                return std::min(project.frames, qRound(position * project.fps / fps_));
+            };
+            return {opening_, project.focusFrame < 0 ? retime(openingFrame_) : project.focusFrame,
+                    retime(previous_.inPoint), retime(previous_.outPoint)};
+        }
         case LoadMode::Undo:
         case LoadMode::Redo: {
             auto &source = loadMode_ == LoadMode::Undo ? undo_ : redo_;
@@ -1090,6 +1184,8 @@ private:
         room_ = revision.filename;
         frames_ = project.frames;
         fps_ = project.fps;
+        frameSize_ = QSize(project.width, project.height);
+        frameRate_ = project.frameRate;
         mediaList_->clear();
         for (const auto &asset : project.media) {
             auto *item = new QListWidgetItem(asset.offline ? tr("%1 (offline)").arg(asset.name) : asset.name,
@@ -1389,6 +1485,7 @@ private:
                                        && ((audio && audio->linked) || (visual && visual->linked)));
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
+        sequenceAction_->setEnabled(saveAsAction_->isEnabled());
         addMarkerAction_->setEnabled(saveAsAction_->isEnabled());
         clearMarkerAction_->setEnabled(addMarkerAction_->isEnabled() && !markers_.empty());
         markerList_->setEnabled(clearMarkerAction_->isEnabled());
@@ -1442,6 +1539,8 @@ private:
     int position_ = 0;
     int frames_ = 0;
     double fps_ = 0;
+    QSize frameSize_;
+    QString frameRate_;
     quint64 requested_ = 0;
     quint64 rendering_ = 0;
     bool closing_ = false;
@@ -1475,6 +1574,7 @@ private:
     QAction *editTitleAction_;
     QAction *audioFadesAction_;
     QAction *videoFadesAction_;
+    QAction *sequenceAction_;
     QAction *addMarkerAction_;
     QAction *clearMarkerAction_;
     QMenu *markerList_;

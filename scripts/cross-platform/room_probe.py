@@ -175,9 +175,10 @@ def load_timeline(room, saved=None):
         kind, _, enabled, track, entries = tracks[track_id]
         start_time = Fraction(str(clip["start"]))
         start = frame(start_time, fps)
-        end = frame(start_time + Fraction(str(clip["duration"])), fps)
-        if end <= start:
-            raise ValueError(f"Clip {clip['id']} occupies fewer than one frame")
+        clip_duration = Fraction(str(clip["duration"]))
+        if clip_duration <= 0:
+            raise ValueError(f"Clip {clip['id']} must have a positive duration")
+        end = frame(start_time + clip_duration, fps)
         length = max(length, end)
         asset_id = (clip.get("assetID") or "").lower()
         asset = assets.get(asset_id)
@@ -197,7 +198,7 @@ def load_timeline(room, saved=None):
         if clip["kind"] == "text":
             shown["textStyle"] = clip.get("text")
         display_tracks[track_id]["clips"].append(shown)
-        if not enabled:
+        if not enabled or start == end:
             continue
         validate_clip(clip, kind)
         if kind == "audio" and track.get("duckUnder"):
@@ -207,13 +208,24 @@ def load_timeline(room, saved=None):
             raise ValueError(f"Clip {clip['id']} references a missing asset")
         if still and asset["kind"] != "image":
             raise ValueError(f"Image clip {clip['id']} does not reference an image")
-        source = 0 if solid or still or title else frame(clip["sourceStart"], fps)
-        if not (solid or still or title) and source + end - start > frame(asset["duration"], fps):
-            raise ValueError(f"Clip {clip['id']} extends past its source")
+        source, source_limit = 0, None
+        if not (solid or still or title):
+            source_time = Fraction(str(clip["sourceStart"]))
+            asset_duration = Fraction(str(asset["duration"]))
+            source = frame(source_time, fps)
+            available = max(1, frame(asset_duration, fps))
+            if source + end - start > available:
+                # Timeline boundaries and source times snap independently when changing frame rate.
+                # Retain the intended edit and fill a single rounded tail frame when necessary.
+                if source + end - start != available + 1 or source_time + clip_duration > asset_duration + Fraction(1, 1_000_000):
+                    raise ValueError(f"Clip {clip['id']} extends past its source")
+                source_limit = available
         if shown["offline"]:
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
         else:
             entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
+            if source_limit is not None:
+                entry["sourceLimit"] = source_limit
             fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
             if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade duration")
@@ -382,6 +394,21 @@ def locked_tracks(project):
 
 def same_link(clip, link):
     return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
+
+
+def sequence_copy(room, destination, width, height, rate):
+    validate_copy_path(destination)
+    if any(size <= 0 or size % 2 for size in (width, height)):
+        raise ValueError("Width and height must be even and positive")
+    try:
+        fps = float(Fraction(rate))
+    except (ValueError, OverflowError, ZeroDivisionError) as error:
+        raise ValueError("Enter a finite, positive frame rate") from error
+    if fps <= 0 or not math.isfinite(fps):
+        raise ValueError("Enter a finite, positive frame rate")
+    saved = read_room(room)
+    saved["project"].update(width=width, height=height, fps=fps, settingsLocked=True)
+    return write_project_copy(saved, room, destination)
 
 
 def marker_copy(room, destination, *, add=None, edit=None, remove=None):
@@ -1228,9 +1255,19 @@ def write_mlt(timeline, destination):
         for index, clip in enumerate(track["clips"]):
             if clip["start"] > position:
                 ET.SubElement(playlist, "blank", length=str(clip["start"] - position))
-            last = clip["source"] + clip["end"] - clip["start"] - 1
-            ET.SubElement(playlist, "entry", producer=f"source{number}_{index}",
-                          **{"in": str(clip["source"]), "out": str(last)})
+            identifier = f"source{number}_{index}"
+            first = clip["source"]
+            last = first + clip["end"] - clip["start"] - 1
+            last_available = min(last, clip.get("sourceLimit", last + 1) - 1)
+            if first <= last_available:
+                ET.SubElement(playlist, "entry", producer=identifier,
+                              **{"in": str(first), "out": str(last_available)})
+            if last > last_available:
+                if track["kind"] == "audio":
+                    ET.SubElement(playlist, "blank", length="1")
+                else:
+                    held = str(last_available)
+                    ET.SubElement(playlist, "entry", producer=identifier, **{"in": held, "out": held})
             position = clip["end"]
 
     tractor = ET.SubElement(root, "tractor", id="timeline", **duration)
@@ -1359,6 +1396,8 @@ def main():
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
+    edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
+                       help="Set the sequence dimensions and frame rate")
     edits.add_argument("--add-marker", type=int, metavar="FRAME", help="Add a marker")
     edits.add_argument("--edit-marker", nargs=2, metavar=("MARKER", "SETTINGS_JSON"),
                        help="Change a marker's frame, name or color")
@@ -1393,6 +1432,8 @@ def main():
         operation = "duplicate"
     if args.paste_clips:
         operation = "paste"
+    if args.sequence:
+        operation = "sequence"
     if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
         operation = "marker"
     if args.append_media:
@@ -1426,7 +1467,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence"):
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
@@ -1479,6 +1520,9 @@ def main():
                                        kind="video")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
+        elif args.sequence:
+            width, height, rate = args.sequence
+            timeline = sequence_copy(room, args.save_copy.resolve(), int(width), int(height), rate)
         elif operation == "marker":
             timeline = marker_copy(room, args.save_copy.resolve(), add=args.add_marker,
                                    edit=args.edit_marker, remove=args.remove_marker)

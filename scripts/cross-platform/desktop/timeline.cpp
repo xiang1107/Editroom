@@ -277,12 +277,14 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
         if (row >= 0 && trackMenu) trackMenu(tracks_[row], mapToGlobal(event->pos()));
         return;
     }
-    if (!frameCount_) return;
+    if (!hasProject_) return;
     if (event->pos().y() >= RulerHeight) {
         selected_.clear();
         if (row >= 0) {
             for (const auto &clip : tracks_[row].clips) {
-                if (event->pos().x() >= frameX(clip.start) && event->pos().x() < frameX(clip.end)) {
+                const auto left = frameX(clip.start);
+                const auto right = std::max(left + 1, frameX(clip.end));
+                if (event->pos().x() >= left && event->pos().x() < right) {
                     selected_ = clip.id;
                     selectionLocked_ = tracks_[row].locked;
                     if (!selectionLocked_ && moveSelection && (event->modifiers() & Qt::ShiftModifier)) {

@@ -328,6 +328,88 @@ def verify_audio(tool, output, seconds=3, expected_tones=None):
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
 
+def verify_sequence(room, invocation, tool, probe, melt=None):
+    source = room.with_name("sequence-source.room")
+    document = json.loads(room.read_text(encoding="utf-8"))
+    original = document["project"]
+    original.update(inPoint=0.5, outPoint=2.5,
+                    markers=[dict(id=uid("sequence marker"), time=1.5, name="Cue", tint="red")])
+    source.write_text(json.dumps(document), encoding="utf-8")
+    before = source.read_bytes()
+    args = [*invocation[:-1], str(source), "--sequence"]
+    output = room.with_name("vertical-sequence.room")
+    plan = json.loads(subprocess.check_output(
+        [*args, "90", "160", "24000/1001", "--save-copy", str(output)], encoding="utf-8"))
+    changed = json.loads(output.read_text(encoding="utf-8"))["project"]
+    require((plan["width"], plan["height"], plan["fps"], plan["frames"]) == (90, 160, "24000/1001", 72),
+            "Sequence output did not use the requested vertical dimensions and fractional frame rate")
+    require((plan["inPoint"], plan["outPoint"], plan["markers"][0]["frame"]) == (12, 60, 36),
+            "Sequence marks changed time when the frame rate changed")
+    require(changed["clips"] == original["clips"] and changed["markers"] == original["markers"]
+            and changed["inPoint"] == original["inPoint"] and changed["outPoint"] == original["outPoint"]
+            and changed["settingsLocked"] and source.read_bytes() == before,
+            "Sequence settings rewrote source times or the original document")
+
+    rejected = room.with_name("sequence-rejected.room")
+    for values in (("89", "160", "24"), ("90", "0", "24"), ("90", "160", "24/0"), ("90", "160", "0")):
+        result = subprocess.run([*args, *values, "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode != 0 and not rejected.exists(), "Invalid sequence settings were saved")
+
+    if melt is not None:
+        rendered = output.with_suffix(".mp4")
+        subprocess.run([*invocation[:-1], str(output), "--render", str(rendered), "--melt", melt], check=True)
+        streams = json.loads(subprocess.check_output(
+            [probe, "-v", "error", "-show_streams", "-of", "json", str(rendered)]))["streams"]
+        video = next(stream for stream in streams if stream["codec_type"] == "video")
+        require((video["width"], video["height"], video["avg_frame_rate"]) == (90, 160, "24000/1001"),
+                "MP4 frame size or frame rate does not match the sequence settings")
+        pixels = ffmpeg(tool, "-i", str(rendered), "-vf", "crop=2:2:44:78,scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 72 * 3, "The new frame rate changed the render duration")
+        for index, old_position in ((0, 0), (16, 19), (36, 45), (50, 63), (65, 81)):
+            verify_pixel(old_position, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, rendered)
+        verify_sequence_rounding(room, invocation, tool, melt)
+
+
+def verify_sequence_rounding(room, invocation, tool, melt):
+    source = room.with_name("fps-rounding-source.room")
+    document = json.loads(room.read_text(encoding="utf-8"))
+    project = document["project"]
+    short = room.parent / "media & clips" / "sequence-length.mp4"
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=red:s=160x90:r=30:d=0.6",
+           "-c:v", "mpeg4", "-pix_fmt", "yuv420p", str(short))
+    project["assets"][0].update(duration=0.6, relativePath=short.relative_to(room.parent).as_posix())
+    picture = dict(project["clips"][0], start=4 / 30, duration=0.6)
+    short_audio = dict(project["clips"][2], start=2 / 30, duration=1 / 30, linkID=None)
+    project["clips"] = [picture, short_audio]
+    source.write_text(json.dumps(document), encoding="utf-8")
+    command = invocation[:-1]
+    output = room.with_name("fps-rounding.room")
+    plan = json.loads(subprocess.check_output(
+        [*command, str(source), "--sequence", str(WIDTH), str(HEIGHT), "24", "--save-copy", str(output)],
+        encoding="utf-8"))
+    require(plan["frames"] == 18 and plan["tracks"][0]["clips"][0]["sourceLimit"] == 14,
+            "Frame-rate change did not accept a source ending on independent sample boundaries")
+    rendered = output.with_suffix(".mp4")
+    last_frame = room.with_name("fps-rounding-last.png")
+    for export, options in ((rendered, ()), (last_frame, ("--frame", "17"))):
+        subprocess.run([*command, str(output), "--render", str(export), "--melt", melt, *options], check=True)
+        pixels = ffmpeg(tool, "-i", str(export), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == (18 if export == rendered else 1) * 3, "Rounded tail changed the output length")
+        verify_pixel(15, pixels[-3:])
+
+    subframe = room.with_name("fps-subframe.room")
+    plan = json.loads(subprocess.check_output(
+        [*command, str(source), "--sequence", str(WIDTH), str(HEIGHT), "10", "--save-copy", str(subframe)],
+        encoding="utf-8"))
+    display = next(track for track in plan["displayTracks"] if track["id"] == short_audio["trackID"])
+    require(len(display["clips"]) == 1 and not any(track["kind"] == "audio" for track in plan["tracks"])
+            and json.loads(subframe.read_text(encoding="utf-8"))["project"]["clips"] == project["clips"],
+            "A clip shorter than one new output frame was erased or moved")
+
+
 def verify_markers(room, invocation):
     original = json.loads(room.read_text(encoding="utf-8"))
     original["project"]["markers"] = [
@@ -1292,6 +1374,9 @@ def main():
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
+        verify_sequence(room, invocation, tool, None if args.prepare_only else probe,
+                        None if args.prepare_only else melt)
+        print("PASS: vertical fractional-rate sequence export and preserved timing", flush=True)
         verify_markers(room, invocation)
         print("PASS: marker import, add, rename, move, recolor, delete and clear", flush=True)
         verify_paste(room, invocation, tool, None if args.prepare_only else melt)
