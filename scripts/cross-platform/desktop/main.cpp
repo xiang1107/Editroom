@@ -321,6 +321,12 @@ private:
         undoAction_->setObjectName("undoEdit");
         redoAction_->setObjectName("redoEdit");
         edit->addSeparator();
+        cutAction_ = edit->addAction(tr("Cu&t"), this, [this] {
+            copySelection();
+            chooseDelete();
+        });
+        cutAction_->setShortcuts(QKeySequence::Cut);
+        cutAction_->setObjectName("cutClip");
         copyAction_ = edit->addAction(tr("&Copy"), this, [this] { copySelection(); });
         copyAction_->setShortcuts(QKeySequence::Copy);
         copyAction_->setObjectName("copyClip");
@@ -1275,6 +1281,7 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(deleteButton_->isEnabled());
+        cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
         pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clip.isEmpty());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
@@ -1358,6 +1365,7 @@ private:
     };
     Clipboard clipboard_;
     quint64 documentSerial_ = 0;
+    QAction *cutAction_;
     QAction *copyAction_;
     QAction *pasteAction_;
     QAction *moveAction_;
