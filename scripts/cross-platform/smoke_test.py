@@ -456,6 +456,60 @@ def verify_sequence_rounding(room, invocation, tool, melt):
             "A clip shorter than one new output frame was erased or moved")
 
 
+def verify_ripple_trim(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    project = json.loads(before)["project"]
+    base, picture, audio, locked = project["clips"]
+    command = invocation[:-1]
+
+    def trim(name, edge, position, *options):
+        target = room.with_name(name + ".room")
+        reply = json.loads(subprocess.check_output(
+            [*invocation, "--ripple-trim-" + edge, str(position), *options, "--save-copy", str(target)],
+            encoding="utf-8"))
+        clips = json.loads(target.read_text(encoding="utf-8"))["project"]["clips"]
+        return target, reply, clips
+
+    head, plan, clips = trim("ripple-head", "head", 45)
+    require(plan["focusFrame"] == 30 and locked in clips, "Ripple head did not land at the edit or touched a lock")
+    after_picture = next(clip for clip in clips if clip["trackID"] == picture["trackID"])
+    after_audio = next(clip for clip in clips if clip["trackID"] == audio["trackID"] and clip["start"] == 1)
+    require((after_picture["start"], after_picture["sourceStart"], after_picture["duration"]) == (1, 1, 0.5)
+            and (after_audio["sourceStart"], after_audio["duration"]) == (1, 0.5)
+            and after_picture["linkID"] == after_audio["linkID"] != audio["linkID"],
+            "Ripple head did not preserve staggered audio/video alignment and links")
+    after_base = next(clip for clip in clips if clip["trackID"] == base["trackID"] and clip["start"] == 1)
+    require((after_base["sourceStart"], after_base["duration"]) == (1, 1),
+            "Ripple head did not cut through the other unlocked tracks")
+
+    _, plan, clips = trim("ripple-tail-selected", "tail", 45, "--selected-clip", picture["id"])
+    require(plan["focusFrame"] == 45 and base in clips and locked in clips
+            and dict(picture, duration=0.5) in clips and dict(audio, duration=1) in clips,
+            "Selected ripple tail touched unrelated tracks or kept the wrong part of a linked clip")
+    _, _, clips = trim("ripple-tail-all", "tail", 45)
+    require(dict(base, duration=1) in clips
+            and any(clip["trackID"] == base["trackID"] and (clip["start"], clip["sourceStart"], clip["duration"])
+                    == (1.5, 1.5, 0.5) for clip in clips), "Global ripple tail left a gap on another track")
+
+    rejected = room.with_name("ripple-trim-rejected.room")
+    for pos in (0, 85):
+        result = subprocess.run([*invocation, "--ripple-trim-head", str(pos), "--save-copy", str(rejected)],
+                                capture_output=True)
+        require(result.returncode != 0 and not rejected.exists(), "Ripple trim accepted an empty or locked position")
+    require(room.read_bytes() == before, "Ripple trim changed the source project")
+
+    if melt is not None:
+        rendered = head.with_suffix(".mp4")
+        subprocess.run([*command, str(head), "--render", str(rendered), "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(rendered), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 90 * 3, "Ripple trim moved media on a locked track")
+        verify_pixel(45, pixels[38 * 3:39 * 3])
+        verify_pixel(15, pixels[48 * 3:49 * 3])
+        verify_pixel(0, pixels[65 * 3:66 * 3])
+        verify_audio(tool, rendered, expected_tones=((1.2, (True, True)), (1.65, (False, True))))
+
+
 def verify_close_gap(room, invocation, tool, melt=None):
     before = room.read_bytes()
     saved = json.loads(before)
@@ -1859,6 +1913,8 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: leading and linked track gaps, partial travel, locks and rendered timing", flush=True)
         verify_close_all_gaps(room, invocation)

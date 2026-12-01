@@ -403,6 +403,12 @@ private:
             applyTimelineEdit(edit);
         });
         closeGapsAction_->setObjectName("closeAllGaps");
+        rippleHeadAction_ = edit->addAction(tr("Ripple trim start to playhead"), this, [this] { rippleTrim(true); });
+        rippleTailAction_ = edit->addAction(tr("Ripple trim end to playhead"), this, [this] { rippleTrim(false); });
+        rippleHeadAction_->setShortcut(QKeySequence(Qt::Key_Q));
+        rippleTailAction_->setShortcut(QKeySequence(Qt::Key_W));
+        rippleHeadAction_->setObjectName("rippleTrimHead");
+        rippleTailAction_->setObjectName("rippleTrimTail");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -1134,12 +1140,23 @@ private:
         updateActions();
     }
 
-    void applyTimelineEdit(const QStringList &edit) {
+    void rippleTrim(bool head) {
+        const auto *action = head ? rippleHeadAction_ : rippleTailAction_;
+        if (!action->isEnabled()) return;
+        QStringList arguments{head ? "--ripple-trim-head" : "--ripple-trim-tail", QString::number(position_)};
+        const auto selected = timeline_->selectedClip();
+        if (!selected.isEmpty()) arguments << "--selected-clip" << selected;
+        applyTimelineEdit(arguments, playingVideo_);
+    }
+
+    void applyTimelineEdit(const QStringList &edit, bool resumePlayback = false) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         const auto target = nextWorkingCopy();
         if (target.isEmpty()) return;
         QStringList arguments{room_};
         arguments << edit << "--save-copy" << target;
+        if (resumePlayback) pausePlayback(false);
+        resumeAfterEdit_ = resumePlayback;
         loadProject(LoadMode::Edit, target, position_, arguments);
     }
 
@@ -1303,6 +1320,7 @@ private:
     }
 
     void finishOpen(bool ok) {
+        const bool resume = std::exchange(resumeAfterEdit_, false);
         if (closing_) { operationFinished(); return; }
         const auto project = ok ? decodeTimeline(load_.readAllStandardOutput()) : ProjectView{};
         const bool saving = loadMode_ == LoadMode::Save || loadMode_ == LoadMode::SaveAs;
@@ -1314,6 +1332,7 @@ private:
             if (loadMode_ == LoadMode::Import) pendingImport_.clear();
             QMessageBox::warning(this, projectErrorTitle(), details);
             operationFinished();
+            if (resume && frames_ && !closing_) beginPlayback();
             return;
         }
 
@@ -1381,6 +1400,7 @@ private:
         const auto name = QFileInfo(document_).fileName();
         statusBar()->showMessage(projectStatus(name), 4000);
         operationFinished();
+        if (resume && frames_ && !closing_) beginPlayback();
     }
 
     void seek(int frame) {
@@ -1397,7 +1417,7 @@ private:
         position_ = frame;
         timeline_->setPosition(position_);
         positionLabel_->setText(tr("%1 s  /  Frame %2").arg(position_ / fps_, 0, 'f', 3).arg(position_));
-        updateFreezeAction();
+        updatePlayheadActions();
     }
 
     void requestStill() {
@@ -1661,10 +1681,13 @@ private:
             || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning;
     }
 
-    void updateFreezeAction() {
+    void updatePlayheadActions() {
         const auto *video = timeline_->selectedClipOfKind(true);
         freezeAction_->setEnabled(openButton_->isEnabled() && video && video->kind == "video" && !video->frozen
                                   && position_ >= video->start && position_ < video->end);
+        const bool ripple = openButton_->isEnabled() && timeline_->canRippleTrim(position_);
+        rippleHeadAction_->setEnabled(ripple);
+        rippleTailAction_->setEnabled(ripple);
     }
 
     void updateActions() {
@@ -1692,7 +1715,7 @@ private:
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);
         reverseAction_->setEnabled(speedAction_->isEnabled());
         reverseAction_->setText(source && source->reversed ? tr("Play clip forward") : tr("Reverse clip"));
-        updateFreezeAction();
+        updatePlayheadActions();
         cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
         pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clip.isEmpty());
@@ -1757,6 +1780,7 @@ private:
     QString renderingPlaybackFile_;
     quint64 projectGeneration_ = 0;
     bool playbackWanted_ = false;
+    bool resumeAfterEdit_ = false;
     bool playingVideo_ = false;
     QTimer seekTimer_;
     int in_ = -1;
@@ -1799,6 +1823,8 @@ private:
     QAction *speedAction_;
     QAction *reverseAction_;
     QAction *closeGapsAction_;
+    QAction *rippleHeadAction_;
+    QAction *rippleTailAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

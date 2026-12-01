@@ -82,6 +82,13 @@ bool TimelineView::canCloseAllGaps() const {
     return false;
 }
 
+bool TimelineView::canRippleTrim(int frame) const {
+    return std::any_of(tracks_.begin(), tracks_.end(), [=](const auto &track) {
+        return !track.locked && std::any_of(track.clips.begin(), track.clips.end(),
+                                           [=](const auto &clip) { return clip.start < frame && frame < clip.end; });
+    });
+}
+
 void TimelineView::clearSelection() {
     selected_.clear();
     if (drag_) drag_->canceled = true;

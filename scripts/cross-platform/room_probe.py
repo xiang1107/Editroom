@@ -1040,6 +1040,74 @@ def close_all_gaps_copy(room, destination, selected_clip):
     return write_project_copy(saved, room, destination)
 
 
+def ripple_trim_copy(room, destination, position, selected_clip, head):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    if not 0 <= position < timeline["frames"]:
+        raise ValueError("Put the playhead inside a clip")
+    fps = Fraction(timeline["fps"])
+    cut = Fraction(position, 1) / fps
+    project = saved["project"]
+    locked = locked_tracks(project)
+    tracks = {track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]} - locked
+
+    under = []
+    for clip in project["clips"]:
+        if clip["trackID"].lower() in tracks:
+            start = Fraction(str(clip["start"]))
+            end = start + Fraction(str(clip["duration"]))
+            if frame(start, fps) < position < frame(end, fps):
+                under.append((clip, start, end))
+    if selected_clip is not None:
+        key = selected_clip.lower()
+        if not any(clip["id"].lower() == key for clip in project["clips"]):
+            raise ValueError("The selected clip is no longer in the project")
+        if any(clip["id"].lower() == key for clip, _, _ in under):
+            tracks = {clip["trackID"].lower() for clip in selected_group(project, selected_clip)}
+    edges = [(start, end) for clip, start, end in under if clip["trackID"].lower() in tracks]
+    if not edges:
+        raise ValueError("Put the playhead inside an unlocked clip")
+    first = max(start for start, _ in edges) if head else cut
+    last = cut if head else min(end for _, end in edges)
+    if last - first < Fraction(1, 2) / fps:
+        raise ValueError("The ripple trim must remove at least half a timeline frame")
+
+    original_links = {clip["linkID"].lower(): clip["linkID"] for clip in project["clips"] if clip.get("linkID")}
+    split_links = {}
+    for edge in (first, last):
+        crossing = [clip for clip in project["clips"]
+                    if clip["trackID"].lower() in tracks and crosses_cut(clip, edge, fps)]
+        for old, new in edit_clips(project, crossing, edge, fps, "split").items():
+            split_links[new.lower()] = split_links.get(old, old)
+
+    kept, shifted = [], []
+    tolerance = Fraction(1, 2) / fps
+    for clip in project["clips"]:
+        if clip["trackID"].lower() in tracks:
+            start = Fraction(str(clip["start"]))
+            end = start + Fraction(str(clip["duration"]))
+            if start >= first - tolerance and end <= last + tolerance:
+                continue
+            if start >= last - tolerance:
+                clip["start"] = float(max(0, start - (last - first)))
+                shifted.append(clip)
+                continue
+        kept.append(clip)
+
+    # Reconnect surviving audio and video across staggered original boundaries.
+    split_groups = set(split_links.values())
+    earlier_links = {(clip.get("linkID") or "").lower() for clip in kept}
+    replacement = {key: new_id() if key in earlier_links else original_links[key] for key in split_groups}
+    for clip in shifted:
+        link = (clip.get("linkID") or "").lower()
+        original = split_links.get(link, link)
+        if original in replacement:
+            clip["linkID"] = replacement[original]
+    project["clips"] = [*kept, *shifted]
+    return dict(write_project_copy(saved, room, destination), focusFrame=frame(first, fps))
+
+
 def unlink_copy(room, destination, selected_clip):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -1766,6 +1834,8 @@ def main():
                        help="Slide later clips and unlocked links into a gap on the selected track")
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
+    edits.add_argument("--ripple-trim-head", type=int, metavar="FRAME", help="Ripple trim to the playhead from the nearest earlier edit")
+    edits.add_argument("--ripple-trim-tail", type=int, metavar="FRAME", help="Ripple trim from the playhead to the nearest later edit")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--match-first-video", action="store_true",
                         help="Use the first imported video's dimensions and rate when sequence settings are unlocked")
@@ -1782,7 +1852,8 @@ def main():
     if (args.frame is not None or args.export_range is not None or args.playback_preview) and args.render is None:
         parser.error("Frame, range and playback preview options require --render")
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"),
-             (args.trim_tail, "trim-tail"), (args.move_to, "move"))
+             (args.trim_tail, "trim-tail"), (args.move_to, "move"),
+             (args.ripple_trim_head, "ripple-head"), (args.ripple_trim_tail, "ripple-tail"))
     frame_number, operation = next(((position, name) for position, name in edits if position is not None),
                                    (None, None))
     deleting = args.delete or args.ripple_delete
@@ -1927,6 +1998,9 @@ def main():
             timeline = close_gap_copy(room, args.save_copy.resolve(), track, int(position))
         elif args.detach_audio:
             timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif operation in ("ripple-head", "ripple-tail"):
+            timeline = ripple_trim_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip,
+                                        head=operation == "ripple-head")
         elif deleting:
             timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:

@@ -61,6 +61,7 @@ public:
     QString selectedClip() const { return selected_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
     bool canCloseAllGaps() const;
+    bool canRippleTrim(int frame) const;
     const TimelineClip *selectedClipOfKind(bool video, bool includeLocked = false) const;
     void clearSelection();
     void selectClip(const QString &id);
