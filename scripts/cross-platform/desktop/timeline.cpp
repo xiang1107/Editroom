@@ -64,6 +64,19 @@ void TimelineView::clearSelection() {
     if (selectionChanged) selectionChanged();
 }
 
+void TimelineView::selectClip(const QString &id) {
+    for (const auto &track : tracks_) {
+        const auto found = std::find_if(track.clips.begin(), track.clips.end(),
+                                        [&](const auto &clip) { return clip.id == id; });
+        if (found == track.clips.end()) continue;
+        selected_ = id;
+        selectionLocked_ = track.locked;
+        update();
+        if (selectionChanged) selectionChanged();
+        return;
+    }
+}
+
 double TimelineView::frameX(int frame) const {
     return TrackLabelWidth + double(frame) * std::max(1, width() - TrackLabelWidth - RightMargin)
         / frameCount_;

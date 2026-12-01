@@ -410,10 +410,12 @@ def edit_gain(value):
     return round(gain, 1)
 
 
-def editable_clip(project, clip_id, kind):
+def editable_clip(project, clip_id, kind=None):
     selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
-    if selected is None or (selected["kind"] != kind and not
-                            (kind == "video" and selected["kind"] in ("solid", "image", "text"))):
+    if selected is None:
+        raise ValueError("The selected clip is no longer in the project")
+    if kind is not None and selected["kind"] != kind and not (
+            kind == "video" and selected["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Select a {kind} clip to edit")
     if selected["trackID"].lower() in locked_tracks(project):
         raise ValueError("The selected clip is on a locked track")
@@ -514,6 +516,84 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         if any(end > next_start + epsilon for (_, end), (next_start, _) in zip(track, track[1:])):
             raise ValueError("The move would overlap another clip on the same track")
     return write_project_copy(saved, room, destination)
+
+
+def overwrite_clips(project, inserted):
+    """Trim, split or remove old clips that intersect an inserted clip on the same track."""
+    remaining = project["clips"]
+    right_pieces = {}
+    epsilon = Fraction(1, 1_000_000)
+    for new_clip in inserted:
+        track = new_clip["trackID"].lower()
+        first = Fraction(str(new_clip["start"]))
+        last = first + Fraction(str(new_clip["duration"]))
+        updated = []
+        for clip in remaining:
+            if clip["trackID"].lower() != track:
+                updated.append(clip)
+                continue
+            start = Fraction(str(clip["start"]))
+            end = start + Fraction(str(clip["duration"]))
+            if end <= first + epsilon or start >= last - epsilon:
+                updated.append(clip)
+                continue
+            keep_head = start < first - epsilon
+            keep_tail = end > last + epsilon
+            if keep_head:
+                head = dict(clip, duration=float(first - start))
+                if keep_tail and head.get("fadeOut"):
+                    head["fadeOut"] = 0
+                limit_fades(head)
+                updated.append(head)
+            if keep_tail:
+                tail = dict(clip, start=float(last), duration=float(end - last))
+                if tail["kind"] in ("video", "audio") and not tail.get("freeze"):
+                    tail["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + last - start)
+                if keep_head:
+                    tail["id"] = new_id()
+                    if tail.get("fadeIn"):
+                        tail["fadeIn"] = 0
+                    link = tail.pop("linkID", None)
+                    if link:
+                        key = (link.lower(), frame(first, 1000), frame(last, 1000))
+                        right_pieces.setdefault(key, []).append(tail["id"])
+                limit_fades(tail)
+                updated.append(tail)
+        remaining = updated
+
+    by_id = {clip["id"]: clip for clip in remaining}
+    for group in right_pieces.values():
+        pieces = [by_id[clip_id] for clip_id in group if clip_id in by_id]
+        if len({clip["kind"] == "audio" for clip in pieces}) == 2:
+            link = new_id()
+            for clip in pieces:
+                clip["linkID"] = link
+    project["clips"] = [*remaining, *inserted]
+
+
+def duplicate_copy(room, destination, selected_clip):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    selected = editable_clip(project, selected_clip)
+    locked = locked_tracks(project)
+    link = selected.get("linkID")
+    originals = [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
+                 and (clip is selected or same_link(clip, link))]
+    first = min(Fraction(str(clip["start"])) for clip in originals)
+    last = max(Fraction(str(clip["start"])) + Fraction(str(clip["duration"])) for clip in originals)
+    offset = last - first
+    new_link = new_id() if link else None
+    copies = []
+    for clip in originals:
+        duplicate = dict(clip, id=new_id(), start=float(Fraction(str(clip["start"])) + offset))
+        if link:
+            duplicate["linkID"] = new_link
+        if clip is selected:
+            focus = duplicate["id"]
+        copies.append(duplicate)
+    overwrite_clips(project, copies)
+    return dict(write_project_copy(saved, room, destination), focusClip=focus)
 
 
 def unlink_copy(room, destination, selected_clip):
@@ -1139,6 +1219,7 @@ def main():
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
+    edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
@@ -1161,6 +1242,8 @@ def main():
         operation = "delete"
     if args.detach_audio:
         operation = "detach-audio"
+    if args.duplicate:
+        operation = "duplicate"
     if args.append_media:
         operation = "append"
     if args.track_setting or args.add_track or args.remove_track:
@@ -1196,7 +1279,7 @@ def main():
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1245,6 +1328,8 @@ def main():
                                        kind="video")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
+        elif args.duplicate:
+            timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif args.detach_audio:
             timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif deleting:

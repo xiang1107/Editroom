@@ -328,6 +328,69 @@ def verify_audio(tool, output, seconds=3, expected_tones=None):
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
 
+def verify_duplicate(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    project = json.loads(before)["project"]
+    originals = project["clips"]
+    duplicated = room.with_name("duplicated.room")
+    duplicate = ["--duplicate", "--selected-clip"]
+    result = json.loads(subprocess.check_output(
+        [*invocation, *duplicate, originals[1]["id"], "--save-copy", str(duplicated)], encoding="utf-8"))
+    clips = json.loads(duplicated.read_text(encoding="utf-8"))["project"]["clips"]
+    require(len(clips) == 6 and clips[:4] == originals and room.read_bytes() == before,
+            "Duplicating changed the source clips or the input project")
+    copies = clips[4:]
+    require(copies[0]["linkID"] == copies[1]["linkID"] != originals[1]["linkID"]
+            and result["focusClip"] == copies[0]["id"], "Duplicated pair was not linked and selected")
+    for source, copy in zip(originals[1:3], copies):
+        require(copy["id"] != source["id"] and copy == dict(source, id=copy["id"], linkID=copy["linkID"],
+                                                           start=source["start"] + 1.5),
+                "Duplicating changed source trims, track, relative timing or clip settings")
+
+    overwrite = room.with_name("duplicate-overwrite-source.room")
+    group_end = dict(originals[3], start=1.8, duration=0.2, linkID=originals[1]["linkID"])
+    short_video = dict(originals[1], start=0.5, duration=0.5)
+    short_audio = dict(originals[2], start=0.5, duration=0.5)
+    video = dict(originals[0], id=uid("overwritten video"), trackID=short_video["trackID"],
+                 start=1.5, duration=1.5, fadeIn=0.3, fadeOut=0.25, linkID=uid("overwritten pair"))
+    audio = dict(originals[2], id=uid("overwritten audio"), start=1.5, duration=1.5,
+                 fadeIn=0.3, fadeOut=0.25, linkID=video["linkID"])
+    project["audioTracks"][1]["locked"] = False
+    project["clips"] = [short_video, short_audio, group_end, video, audio]
+    overwrite.write_text(json.dumps(dict(version=1, project=project)), encoding="utf-8")
+    output = room.with_name("duplicate-overwrite.room")
+    subprocess.run([*invocation[:-1], str(overwrite), *duplicate, short_video["id"], "--save-copy", str(output)],
+                   capture_output=True, check=True)
+    clips = json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+    require(len(clips) == 10 and clips[:3] == project["clips"][:3],
+            "Overwriting changed the source group or failed to split both existing clips")
+    heads = clips[3:7:2]
+    tails = clips[4:7:2]
+    for head, tail, original in zip(heads, tails, (video, audio)):
+        require(head == dict(original, duration=0.5, fadeOut=0)
+                and tail["id"] != original["id"]
+                and tail == dict(original, id=tail["id"], start=2.5, duration=0.5,
+                                 sourceStart=1, fadeIn=0, linkID=tail["linkID"]),
+                "Overwriting did not preserve source offsets, outer fades and unaffected portions")
+    require(tails[0]["linkID"] == tails[1]["linkID"] != video["linkID"],
+            "Right-hand audio and video lost their distinct link")
+
+    invalid = room.with_name("locked-duplicate.room")
+    result = subprocess.run([*invocation, *duplicate, originals[3]["id"], "--save-copy", str(invalid)],
+                            capture_output=True)
+    require(result.returncode != 0 and not invalid.exists(), "Duplicating a locked selection succeeded")
+    if melt is not None:
+        rendered = duplicated.with_suffix(".mp4")
+        subprocess.run([*invocation[:-1], str(duplicated), "--render", str(rendered), "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(rendered), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 105 * 3, "Duplicated video has the wrong duration")
+        for index in range(105):
+            verify_pixel(45 if index >= 75 else index, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, rendered, seconds=3.5,
+                     expected_tones=((0.70, (True, False)), (2.75, (True, True)), (3.2, (True, False))))
+
+
 def verify_detach(room, invocation, tool, probe, melt=None):
     before = room.read_bytes()
     clips = json.loads(before)["project"]["clips"]
@@ -1119,6 +1182,8 @@ def main():
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
+        verify_duplicate(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: linked duplicate and overwrite trims, source offsets and rendered tracks", flush=True)
         verify_detach(room, invocation, tool, None if args.prepare_only else probe,
                       None if args.prepare_only else melt)
         print("PASS: detach audio preserves rendered timing and allows independent clip editing", flush=True)

@@ -105,6 +105,7 @@ struct ProjectView {
     int outPoint = -1;
     int focusFrame = -1;
     QString documentHash;
+    QString focusClip;
     std::vector<TimelineTrack> tracks;
     std::vector<MediaEntry> media;
 };
@@ -125,6 +126,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.outPoint = root.value("outPoint").toInt(-1);
     project.documentHash = root.value("documentHash").toString();
     project.focusFrame = root.value("focusFrame").toInt(-1);
+    project.focusClip = root.value("focusClip").toString();
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
@@ -323,6 +325,11 @@ private:
             editTimeline("--move-to", position_);
         });
         moveAction_->setObjectName("moveClipToPlayhead");
+        duplicateAction_ = edit->addAction(tr("Duplicate clip"), this, [this] {
+            applyTimelineEdit({"--duplicate", "--selected-clip", timeline_->selectedClip()});
+        });
+        duplicateAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_D));
+        duplicateAction_->setObjectName("duplicateClip");
         clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
         clipGainAction_->setObjectName("setAudioClipGain");
         detachAudioAction_ = edit->addAction(tr("Detach audio"), this, [this] {
@@ -976,6 +983,7 @@ private:
             item->setData(AssetOfflineRole, asset.offline);
         }
         timeline_->setProject(frames_, fps_, project.tracks);
+        if (!project.focusClip.isEmpty()) timeline_->selectClip(project.focusClip);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
         out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
         if (opening) saved_ = {room_, revision.frame, in_, out_};
@@ -1246,6 +1254,7 @@ private:
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
+        duplicateAction_->setEnabled(deleteButton_->isEnabled());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
         addSolidAction_->setEnabled(saveAsAction_->isEnabled());
         addTitleAction_->setEnabled(saveAsAction_->isEnabled());
@@ -1321,6 +1330,7 @@ private:
     QAction *undoAction_;
     QAction *redoAction_;
     QAction *moveAction_;
+    QAction *duplicateAction_;
     QAction *clipGainAction_;
     QAction *detachAudioAction_;
     QAction *addSolidAction_;

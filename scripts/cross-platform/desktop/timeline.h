@@ -50,6 +50,7 @@ public:
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
     const TimelineClip *selectedClipOfKind(bool video) const;
     void clearSelection();
+    void selectClip(const QString &id);
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;
     std::function<void(int, const QString &)> moveSelection;
