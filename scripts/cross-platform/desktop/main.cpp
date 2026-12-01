@@ -21,6 +21,7 @@
 #include <QMainWindow>
 #include <QMediaPlayer>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
@@ -133,6 +134,15 @@ QString backendError(QProcess &process) {
     return lines.constLast();
 }
 
+enum class LoadMode { Open, New, Edit, Import, Undo, Redo };
+
+struct Revision {
+    QString filename;
+    int frame = 0;
+    int inPoint = -1;
+    int outPoint = -1;
+};
+
 class EditorWindow : public QMainWindow {
 public:
     EditorWindow(QString python, QString melt, QString ffprobe = "ffprobe")
@@ -173,36 +183,26 @@ public:
 
     void openRoom(const QString &filename, bool create = false) {
         if (closing_ || load_.state() != QProcess::NotRunning || filename.isEmpty()) return;
-        opening_ = QFileInfo(filename).absoluteFilePath();
-        openingFrame_ = 0;
-        openingEdit_ = false;
-        importing_ = false;
-        creating_ = create;
+        const auto target = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage((create ? tr("Creating %1...") : tr("Opening %1..."))
-                                 .arg(QFileInfo(opening_).fileName()));
-        QStringList arguments{opening_};
+                                 .arg(QFileInfo(target).fileName()));
+        QStringList arguments{target};
         if (create) arguments << "--new";
-        run(load_, arguments);
-        updateActions();
+        loadProject(create ? LoadMode::New : LoadMode::Open, target, 0, arguments);
     }
 
     void editTo(const QString &filename, const QString &operation) {
         if (filename.isEmpty()) return;
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         if (deleting ? !deleteButton_->isEnabled() : !splitButton_->isEnabled()) return;
-        opening_ = QFileInfo(filename).absoluteFilePath();
-        openingFrame_ = position_;
-        openingEdit_ = true;
-        creating_ = false;
-        importing_ = false;
-        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(opening_).fileName()));
+        const auto target = QFileInfo(filename).absoluteFilePath();
+        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(target).fileName()));
         QStringList arguments{room_, operation};
-        if (!deleting) arguments << QString::number(openingFrame_);
-        arguments << "--save-copy" << opening_;
+        if (!deleting) arguments << QString::number(position_);
+        arguments << "--save-copy" << target;
         const auto selected = timeline_->selectedClip();
         if (!selected.isEmpty()) arguments << "--selected-clip" << selected;
-        run(load_, arguments);
-        updateActions();
+        loadProject(LoadMode::Edit, target, position_, arguments);
     }
 
     void exportTo(const QString &filename, bool rangeOnly = false) {
@@ -235,6 +235,14 @@ protected:
 
 private:
     void buildUi() {
+        auto *edit = menuBar()->addMenu(tr("&Edit"));
+        undoAction_ = edit->addAction(tr("&Undo"), this, [this] { restoreRevision(LoadMode::Undo); });
+        redoAction_ = edit->addAction(tr("&Redo"), this, [this] { restoreRevision(LoadMode::Redo); });
+        undoAction_->setShortcuts(QKeySequence::Undo);
+        redoAction_->setShortcuts(QKeySequence::Redo);
+        undoAction_->setObjectName("undoEdit");
+        redoAction_->setObjectName("redoEdit");
+
         auto *central = new QWidget;
         auto *layout = new QVBoxLayout(central);
         layout->setContentsMargins(14, 12, 14, 8);
@@ -444,16 +452,11 @@ private:
         if (files.isEmpty()) return;
         auto filename = chooseRoomCopy("-imported.room", tr("Save project with imported media"));
         if (filename.isEmpty()) return;
-        opening_ = QFileInfo(filename).absoluteFilePath();
-        openingFrame_ = frames_;
-        openingEdit_ = true;
-        importing_ = true;
-        creating_ = false;
+        const auto target = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Importing media..."));
-        QStringList arguments{room_, "--save-copy", opening_, "--ffprobe", ffprobe_};
+        QStringList arguments{room_, "--save-copy", target, "--ffprobe", ffprobe_};
         for (const auto &file : files) arguments << "--append-media" << file;
-        run(load_, arguments);
-        updateActions();
+        loadProject(LoadMode::Import, target, frames_, arguments);
     }
 
     void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
@@ -483,6 +486,72 @@ private:
         });
     }
 
+    void loadProject(LoadMode mode, const QString &target, int frame, const QStringList &arguments) {
+        loadMode_ = mode;
+        previous_ = {room_, position_, in_, out_};
+        opening_ = target;
+        openingFrame_ = frame;
+        run(load_, arguments);
+        updateActions();
+    }
+
+    void restoreRevision(LoadMode mode) {
+        const auto *action = mode == LoadMode::Undo ? undoAction_ : redoAction_;
+        if (!action->isEnabled()) return;
+        const auto &revision = (mode == LoadMode::Undo ? undo_ : redo_).back();
+        statusBar()->showMessage(mode == LoadMode::Undo ? tr("Undoing edit...") : tr("Redoing edit..."));
+        loadProject(mode, revision.filename, revision.frame, {revision.filename});
+    }
+
+    Revision applyRevision(const ProjectView &project) {
+        switch (loadMode_) {
+        case LoadMode::Open:
+        case LoadMode::New:
+            undo_.clear();
+            redo_.clear();
+            return {opening_, openingFrame_, project.inPoint, project.outPoint};
+        case LoadMode::Edit:
+        case LoadMode::Import:
+            undo_.push_back(previous_);
+            redo_.clear();
+            return {opening_, openingFrame_, previous_.inPoint, previous_.outPoint};
+        case LoadMode::Undo:
+        case LoadMode::Redo: {
+            auto &source = loadMode_ == LoadMode::Undo ? undo_ : redo_;
+            auto &destination = loadMode_ == LoadMode::Undo ? redo_ : undo_;
+            const auto revision = source.back();
+            destination.push_back(previous_);
+            source.pop_back();
+            return revision;
+        }
+        }
+        return {};
+    }
+
+    QString projectErrorTitle() const {
+        switch (loadMode_) {
+        case LoadMode::Open: return tr("Could not open project");
+        case LoadMode::New: return tr("Could not create project");
+        case LoadMode::Edit: return tr("Could not save project edit");
+        case LoadMode::Import: return tr("Could not import media");
+        case LoadMode::Undo: return tr("Could not undo edit");
+        case LoadMode::Redo: return tr("Could not redo edit");
+        }
+        return {};
+    }
+
+    QString projectStatus(const QString &name) const {
+        switch (loadMode_) {
+        case LoadMode::Open: return tr("Opened %1").arg(name);
+        case LoadMode::New:
+        case LoadMode::Edit:
+        case LoadMode::Import: return tr("Saved %1").arg(name);
+        case LoadMode::Undo: return tr("Undid edit");
+        case LoadMode::Redo: return tr("Redid edit");
+        }
+        return {};
+    }
+
     void finishOpen(bool ok) {
         if (closing_) { operationFinished(); return; }
         const auto project = ok ? decodeTimeline(load_.readAllStandardOutput()) : ProjectView{};
@@ -490,15 +559,13 @@ private:
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
             operationFinished();
-            const auto title = importing_ ? tr("Could not import media")
-                : openingEdit_ ? tr("Could not save project edit")
-                : creating_ ? tr("Could not create project") : tr("Could not open project");
-            QMessageBox::warning(this, title, details);
+            QMessageBox::warning(this, projectErrorTitle(), details);
             return;
         }
 
         resetPlayback();
-        room_ = opening_;
+        const auto revision = applyRevision(project);
+        room_ = revision.filename;
         frames_ = project.frames;
         fps_ = project.fps;
         projectName_->setText(QFileInfo(room_).fileName());
@@ -515,18 +582,13 @@ private:
             }
         }
         timeline_->setProject(frames_, fps_, project.tracks);
-        if (!openingEdit_) {
-            in_ = project.inPoint;
-            out_ = project.outPoint;
-        } else {
-            if (in_ > frames_) in_ = -1;
-            if (out_ > frames_) out_ = -1;
-        }
+        in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
+        out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
         showRange();
         position_ = -1;
         if (frames_) {
             preview_->showFrame({}, tr("Loading frame..."));
-            seek(std::min(openingFrame_, frames_ - 1));
+            seek(std::min(revision.frame, frames_ - 1));
         } else {
             ++requested_;
             seekTimer_.stop();
@@ -535,8 +597,7 @@ private:
             preview_->showFrame({}, tr("The timeline is empty"));
         }
         const auto name = QFileInfo(room_).fileName();
-        statusBar()->showMessage(openingEdit_ || creating_ ? tr("Saved %1").arg(name)
-                                               : tr("Opened %1").arg(name), 4000);
+        statusBar()->showMessage(projectStatus(name), 4000);
         operationFinished();
     }
 
@@ -774,6 +835,8 @@ private:
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         newButton_->setEnabled(openButton_->isEnabled());
+        undoAction_->setEnabled(openButton_->isEnabled() && !undo_.empty());
+        redoAction_->setEnabled(openButton_->isEnabled() && !redo_.empty());
         playButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
         playButton_->setText(playingVideo_ ? tr("Pause") : playbackWanted_ ? tr("Cancel") : tr("Play"));
         importButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
@@ -823,9 +886,12 @@ private:
     quint64 requested_ = 0;
     quint64 rendering_ = 0;
     bool closing_ = false;
-    bool openingEdit_ = false;
-    bool creating_ = false;
-    bool importing_ = false;
+    LoadMode loadMode_ = LoadMode::Open;
+    Revision previous_;
+    std::vector<Revision> undo_;
+    std::vector<Revision> redo_;
+    QAction *undoAction_;
+    QAction *redoAction_;
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;
