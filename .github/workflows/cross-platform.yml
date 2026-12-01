@@ -1,0 +1,71 @@
+name: Cross-platform desktop
+
+on:
+  push:
+    paths:
+      - scripts/cross-platform/**
+      - .github/workflows/cross-platform.yml
+  pull_request:
+    paths:
+      - scripts/cross-platform/**
+      - .github/workflows/cross-platform.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: Ubuntu 24.04 x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt and media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg melt
+      - name: Build the desktop app
+        run: |
+          cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/ci-desktop
+      - name: Run the timeline and media suite
+        run: python3 -B scripts/cross-platform/smoke_test.py build/ci-media
+      - name: Start the Qt app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: build/ci-desktop/bin/editroom-desktop --help
+
+  windows:
+    name: Windows x64 (UCRT64)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt and media tools
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p
+            cmake:p
+            ninja:p
+            qt6-base:p
+            qt6-multimedia:p
+            python:p
+            ffmpeg:p
+            mlt:p
+      - name: Build the desktop app
+        run: |
+          cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/ci-desktop
+      - name: Run the timeline and media suite
+        run: python -B scripts/cross-platform/smoke_test.py build/ci-media
+      - name: Start the Qt app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: build/ci-desktop/bin/editroom-desktop.exe --help

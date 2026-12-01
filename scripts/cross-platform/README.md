@@ -97,6 +97,8 @@ Press **Space** or click **Play** for continuous audio/video playback. The first
 
 CMake prefers Qt 6 and can also build with Qt 5. Both require Qt Multimedia and an H.264/AAC playback backend. On Ubuntu with Qt 5, install `qtmultimedia5-dev libqt5multimedia5-plugins gstreamer1.0-libav`. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`. Media import also needs FFprobe, which you can override with `--ffprobe`.
 
+The [cross-platform workflow](../../.github/workflows/cross-platform.yml) compiles and starts the Qt application and runs the same media suite on Ubuntu and a native Windows runner when the branch is pushed or reviewed.
+
 ### Ubuntu x64
 
 Install the media dependencies above and the desktop build dependencies.
