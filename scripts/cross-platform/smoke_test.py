@@ -328,6 +328,48 @@ def verify_audio(tool, output, seconds=3, expected_tones=None):
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
 
+def verify_detach(room, invocation, tool, probe, melt=None):
+    before = room.read_bytes()
+    clips = json.loads(before)["project"]["clips"]
+    output = room.with_name("detached.room")
+    detach = ["--detach-audio", "--selected-clip"]
+    plan = json.loads(subprocess.check_output(
+        [*invocation, *detach, clips[1]["id"], "--save-copy", str(output)], encoding="utf-8"))
+    detached = json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+    expected = [dict(clip) for clip in clips]
+    for index in (1, 2):
+        expected[index].pop("linkID")
+    require(detached == expected and room.read_bytes() == before,
+            "Detaching changed clip timing, media or the original project")
+    require(not any(clip["linked"] for track in plan["displayTracks"] for clip in track["clips"]),
+            "Timeline still shows detached clips as linked")
+
+    removed = room.with_name("detached-delete.room")
+    subprocess.run([*invocation[:-1], str(output), "--delete", "--selected-clip", clips[1]["id"],
+                    "--save-copy", str(removed)], capture_output=True, check=True)
+    surviving = json.loads(removed.read_text(encoding="utf-8"))["project"]["clips"]
+    require(surviving == [expected[0], expected[2], expected[3]],
+            "Deleting detached video also changed the original audio")
+
+    invalid = room.with_name("rejected-detach.room")
+    result = subprocess.run([*invocation, *detach, clips[0]["id"], "--save-copy", str(invalid)],
+                            capture_output=True)
+    require(result.returncode != 0 and not invalid.exists(), "Detaching an unlinked clip succeeded")
+    locked = room.with_name("locked-detach-source.room")
+    saved = json.loads(before)
+    saved["project"]["clips"][3]["linkID"] = clips[1]["linkID"]
+    locked.write_text(json.dumps(saved), encoding="utf-8")
+    result = subprocess.run([*invocation[:-1], str(locked), *detach, clips[3]["id"],
+                             "--save-copy", str(invalid)], capture_output=True)
+    require(result.returncode != 0 and not invalid.exists(), "Detaching from a locked track succeeded")
+
+    if melt is not None:
+        video = output.with_suffix(".mp4")
+        subprocess.run([*invocation[:-1], str(output), "--render", str(video), "--melt", melt], check=True)
+        verify_video(tool, probe, video)
+        verify_audio(tool, video)
+
+
 def verify_delete(room, invocation, tool, melt=None):
     before = room.read_bytes()
     original = json.loads(before)
@@ -1077,6 +1119,9 @@ def main():
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
+        verify_detach(room, invocation, tool, None if args.prepare_only else probe,
+                      None if args.prepare_only else melt)
+        print("PASS: detach audio preserves rendered timing and allows independent clip editing", flush=True)
         verify_delete(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
         verify_ripple_delete(room, tool, None if args.prepare_only else melt)

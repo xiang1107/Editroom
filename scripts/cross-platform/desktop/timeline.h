@@ -22,6 +22,7 @@ struct TimelineClip {
     QString fadeOutCurve;
     QString kind;
     QJsonObject titleStyle;
+    bool linked;
 };
 
 struct TimelineTrack {

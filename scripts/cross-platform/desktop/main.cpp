@@ -149,7 +149,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("gainDB").toDouble(), clip.value("duration").toDouble(),
                                    clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
-                                   clip.value("kind").toString(), clip.value("textStyle").toObject()});
+                                   clip.value("kind").toString(), clip.value("textStyle").toObject(),
+                                   clip.value("linked").toBool()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -324,6 +325,10 @@ private:
         moveAction_->setObjectName("moveClipToPlayhead");
         clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
         clipGainAction_->setObjectName("setAudioClipGain");
+        detachAudioAction_ = edit->addAction(tr("Detach audio"), this, [this] {
+            applyTimelineEdit({"--detach-audio", "--selected-clip", timeline_->selectedClip()});
+        });
+        detachAudioAction_->setObjectName("detachAudio");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -1246,6 +1251,9 @@ private:
         addTitleAction_->setEnabled(saveAsAction_->isEnabled());
         const auto *visual = timeline_->selectedClipOfKind(true);
         editTitleAction_->setEnabled(deleteButton_->isEnabled() && visual && visual->kind == "text");
+        const auto *audio = timeline_->selectedClipOfKind(false);
+        detachAudioAction_->setEnabled(deleteButton_->isEnabled()
+                                       && ((audio && audio->linked) || (visual && visual->linked)));
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
@@ -1314,6 +1322,7 @@ private:
     QAction *redoAction_;
     QAction *moveAction_;
     QAction *clipGainAction_;
+    QAction *detachAudioAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

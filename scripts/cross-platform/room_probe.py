@@ -189,7 +189,7 @@ def load_timeline(room, saved=None):
             name = "Solid" if clip["kind"] == "solid" else (clip.get("text") or {}).get("string", clip["kind"])
             shown = dict(name=name, path="", offline=False)
         shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
-                     gainDB=clip.get("gainDB", 0),
+                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")),
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
@@ -513,6 +513,23 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         track.sort()
         if any(end > next_start + epsilon for (_, end), (next_start, _) in zip(track, track[1:])):
             raise ValueError("The move would overlap another clip on the same track")
+    return write_project_copy(saved, room, destination)
+
+
+def unlink_copy(room, destination, selected_clip):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    selected = next((clip for clip in project["clips"]
+                     if clip["id"].lower() == selected_clip.lower()), None)
+    if selected is None or not selected.get("linkID"):
+        raise ValueError("Select a linked clip")
+    if selected["trackID"].lower() in locked_tracks(project):
+        raise ValueError("The selected clip is on a locked track")
+    link = selected["linkID"]
+    for clip in project["clips"]:
+        if same_link(clip, link):
+            clip.pop("linkID")
     return write_project_copy(saved, room, destination)
 
 
@@ -1122,6 +1139,7 @@ def main():
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
+    edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
@@ -1141,6 +1159,8 @@ def main():
     deleting = args.delete or args.ripple_delete
     if deleting:
         operation = "delete"
+    if args.detach_audio:
+        operation = "detach-audio"
     if args.append_media:
         operation = "append"
     if args.track_setting or args.add_track or args.remove_track:
@@ -1176,7 +1196,7 @@ def main():
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1225,6 +1245,8 @@ def main():
                                        kind="video")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
+        elif args.detach_audio:
+            timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif deleting:
             timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:
