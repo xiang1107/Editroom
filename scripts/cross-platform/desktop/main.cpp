@@ -321,6 +321,17 @@ private:
         undoAction_->setObjectName("undoEdit");
         redoAction_->setObjectName("redoEdit");
         edit->addSeparator();
+        copyAction_ = edit->addAction(tr("&Copy"), this, [this] { copySelection(); });
+        copyAction_->setShortcuts(QKeySequence::Copy);
+        copyAction_->setObjectName("copyClip");
+        pasteAction_ = edit->addAction(tr("&Paste"), this, [this] {
+            applyTimelineEdit({"--paste-clips", QString::number(std::max(position_, 0)),
+                               clipboard_.room, clipboard_.clip,
+                               clipboard_.document == documentSerial_ ? "same" : "other"});
+        });
+        pasteAction_->setShortcuts(QKeySequence::Paste);
+        pasteAction_->setObjectName("pasteClip");
+        edit->addSeparator();
         moveAction_ = edit->addAction(tr("Move clip to playhead"), this, [this] {
             editTimeline("--move-to", position_);
         });
@@ -784,6 +795,14 @@ private:
         applyTimelineEdit({"--add-track", kind});
     }
 
+    void copySelection() {
+        if (!timeline_->canEditSelection() || room_.isEmpty()) return;
+        // Workspace revisions are immutable and remain available across project opens.
+        clipboard_ = {room_, timeline_->selectedClip(), documentSerial_};
+        statusBar()->showMessage(tr("Copied timeline selection"), 2000);
+        updateActions();
+    }
+
     void applyTimelineEdit(const QStringList &edit) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         const auto target = nextWorkingCopy();
@@ -966,6 +985,7 @@ private:
         }
 
         resetPlayback();
+        if (opening) ++documentSerial_;
         const auto revision = applyRevision(project);
         room_ = revision.filename;
         frames_ = project.frames;
@@ -1255,6 +1275,8 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(deleteButton_->isEnabled());
+        copyAction_->setEnabled(deleteButton_->isEnabled());
+        pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clip.isEmpty());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
         addSolidAction_->setEnabled(saveAsAction_->isEnabled());
         addTitleAction_->setEnabled(saveAsAction_->isEnabled());
@@ -1329,6 +1351,15 @@ private:
     QAction *saveAsAction_;
     QAction *undoAction_;
     QAction *redoAction_;
+    struct Clipboard {
+        QString room;
+        QString clip;
+        quint64 document = 0;
+    };
+    Clipboard clipboard_;
+    quint64 documentSerial_ = 0;
+    QAction *copyAction_;
+    QAction *pasteAction_;
     QAction *moveAction_;
     QAction *duplicateAction_;
     QAction *clipGainAction_;

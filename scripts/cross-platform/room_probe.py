@@ -571,29 +571,123 @@ def overwrite_clips(project, inserted):
     project["clips"] = [*remaining, *inserted]
 
 
+def selected_group(project, selected_clip):
+    selected = editable_clip(project, selected_clip)
+    locked = locked_tracks(project)
+    link = selected.get("linkID")
+    return [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
+            and (clip is selected or same_link(clip, link))]
+
+
+def placed_clips(clips, offset):
+    links = {}
+    copies = []
+    for clip in clips:
+        copy = dict(clip, id=new_id(), start=float(Fraction(str(clip["start"])) + offset))
+        if clip.get("linkID"):
+            link = clip["linkID"].lower()
+            if link not in links:
+                links[link] = new_id()
+            copy["linkID"] = links[link]
+        copies.append(copy)
+    return copies
+
+
 def duplicate_copy(room, destination, selected_clip):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
-    selected = editable_clip(project, selected_clip)
-    locked = locked_tracks(project)
-    link = selected.get("linkID")
-    originals = [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
-                 and (clip is selected or same_link(clip, link))]
+    originals = selected_group(project, selected_clip)
     first = min(Fraction(str(clip["start"])) for clip in originals)
     last = max(Fraction(str(clip["start"])) + Fraction(str(clip["duration"])) for clip in originals)
-    offset = last - first
-    new_link = new_id() if link else None
-    copies = []
-    for clip in originals:
-        duplicate = dict(clip, id=new_id(), start=float(Fraction(str(clip["start"])) + offset))
-        if link:
-            duplicate["linkID"] = new_link
-        if clip is selected:
-            focus = duplicate["id"]
-        copies.append(duplicate)
+    copies = placed_clips(originals, last - first)
+    focus = next(copy["id"] for clip, copy in zip(originals, copies) if clip["id"].lower() == selected_clip.lower())
     overwrite_clips(project, copies)
     return dict(write_project_copy(saved, room, destination), focusClip=focus)
+
+
+def clipboard_tracks(project, source, clips, same_project):
+    track_ids = {}
+    used = set()
+    required = {clip["trackID"].lower() for clip in clips}
+    for kind in ("video", "audio"):
+        tracks = project[kind + "Tracks"]
+        original_tracks = source[kind + "Tracks"]
+        for index, original in enumerate(original_tracks):
+            key = original["id"].lower()
+            if key not in required:
+                continue
+            if same_project:
+                preferred = next((track for track in tracks if track["id"].lower() == key), None)
+            else:
+                preferred = tracks[index] if index < len(tracks) else None
+            if preferred and not preferred.get("locked") and preferred["id"] not in used:
+                track_ids[key] = preferred["id"]
+                used.add(preferred["id"])
+
+        for original in original_tracks:
+            key = original["id"].lower()
+            if key in track_ids or key not in required:
+                continue
+            free = next((track for track in tracks if not track.get("locked") and track["id"] not in used),
+                        None) if same_project else None
+            if free is None:
+                free = new_track(kind)
+                tracks.append(free)
+            track_ids[key] = free["id"]
+            used.add(free["id"])
+    return track_ids
+
+
+def clipboard_assets(project, source, clips, folder):
+    required = {clip["assetID"].lower() for clip in clips if clip.get("assetID")}
+    required.update(clip["reversedFrom"]["assetID"].lower() for clip in clips if clip.get("reversedFrom"))
+    assets = {asset["id"].lower(): asset["id"] for asset in project["assets"]}
+    by_path = {media_location(asset, folder): asset["id"] for asset in project["assets"]}
+    by_path.pop(None, None)
+    for asset in source["assets"]:
+        key = asset["id"].lower()
+        if key not in required or key in assets:
+            continue
+        location = media_location(asset, folder)
+        if location not in by_path:
+            project["assets"].append(asset)
+            if location is not None:
+                by_path[location] = asset["id"]
+        assets[key] = by_path.get(location, asset["id"])
+    return assets
+
+
+def paste_copy(room, destination, source_room, selected_clip, position, same_project):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    if not 0 <= position <= timeline["frames"]:
+        raise ValueError("Place the playhead within the timeline")
+    fps = Fraction(timeline["fps"])
+    source_saved = read_room(source_room)
+    if source_saved["version"] != 1:
+        raise ValueError("The clipboard requires a version 1 project")
+    source = source_saved["project"]
+    project = saved["project"]
+    originals = selected_group(source, selected_clip)
+    first = min(Fraction(str(clip["start"])) for clip in originals)
+    copies = placed_clips(originals, position / fps - first)
+    tracks = clipboard_tracks(project, source, copies, same_project)
+    rebase_media(source, source_room.parent, room.parent)
+    assets = clipboard_assets(project, source, copies, room.parent)
+    for clip in copies:
+        clip["trackID"] = tracks[clip["trackID"].lower()]
+        if clip.get("assetID"):
+            clip["assetID"] = assets[clip["assetID"].lower()]
+        if clip.get("reversedFrom"):
+            previous = clip["reversedFrom"]
+            clip["reversedFrom"] = dict(previous, assetID=assets[previous["assetID"].lower()])
+    overwrite_clips(project, copies)
+    project["settingsLocked"] = True
+    focus = next(copy["id"] for clip, copy in zip(originals, copies) if clip["id"].lower() == selected_clip.lower())
+    end = max(frame(Fraction(str(clip["start"])) + Fraction(str(clip["duration"])), fps) for clip in copies)
+    return dict(write_project_copy(saved, room, destination), focusClip=focus, focusFrame=end)
 
 
 def unlink_copy(room, destination, selected_clip):
@@ -1219,6 +1313,8 @@ def main():
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
+    edits.add_argument("--paste-clips", nargs=4, metavar=("FRAME", "SOURCE_ROOM", "CLIP", "SAME_OR_OTHER"),
+                       help="Paste a clip and its links from the source project snapshot")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
@@ -1244,6 +1340,8 @@ def main():
         operation = "detach-audio"
     if args.duplicate:
         operation = "duplicate"
+    if args.paste_clips:
+        operation = "paste"
     if args.append_media:
         operation = "append"
     if args.track_setting or args.add_track or args.remove_track:
@@ -1275,7 +1373,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste"):
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
@@ -1328,6 +1426,12 @@ def main():
                                        kind="video")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
+        elif args.paste_clips:
+            position, source, clip, scope = args.paste_clips
+            if scope not in ("same", "other"):
+                raise ValueError("Clipboard scope must be same or other")
+            timeline = paste_copy(room, args.save_copy.resolve(), Path(source).resolve(), clip,
+                                  int(position), same_project=scope == "same")
         elif args.duplicate:
             timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif args.detach_audio:

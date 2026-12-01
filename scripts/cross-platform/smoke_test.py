@@ -328,6 +328,72 @@ def verify_audio(tool, output, seconds=3, expected_tones=None):
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
 
+def verify_paste(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    original = json.loads(before)["project"]
+    clips = original["clips"]
+    same = room.with_name("paste-same.room")
+    source = [str(room), clips[1]["id"]]
+    plan = json.loads(subprocess.check_output(
+        [*invocation, "--paste-clips", "45", *source, "same", "--save-copy", str(same)], encoding="utf-8"))
+    pasted = json.loads(same.read_text(encoding="utf-8"))["project"]
+    audio = pasted["clips"][2]
+    copies = pasted["clips"][-2:]
+    require(audio == dict(clips[2], duration=1) and pasted["clips"][3] == clips[3],
+            "Paste changed a different track or did not trim the earlier audio")
+    require([(clip["trackID"], clip["start"]) for clip in copies]
+            == [(clips[1]["trackID"], 2), (clips[2]["trackID"], 1.5)]
+            and copies[0]["linkID"] == copies[1]["linkID"] != clips[1]["linkID"],
+            "Paste lost linked offsets or track identity")
+    require((plan["focusClip"], plan["focusFrame"]) == (copies[0]["id"], 90),
+            "The pasted selection or playhead was not updated")
+
+    target_folder = room.parent / "paste destination"
+    target_folder.mkdir()
+    blank = target_folder / "another.room"
+    target = dict(original, assets=[], clips=[], settingsLocked=False,
+                  audioTracks=[dict(track, id=uid(f"target audio {index}"), locked=True)
+                               for index, track in enumerate(original["audioTracks"])],
+                  videoTracks=[dict(track, id=uid(f"target video {index}"))
+                               for index, track in enumerate(original["videoTracks"])])
+    tone = original["assets"][2]
+    target["assets"].append(dict(tone, id=uid("tone already in target"),
+                                 relativePath=(Path("..") / tone["relativePath"]).as_posix()))
+    blank.write_text(json.dumps(dict(version=1, project=target)), encoding="utf-8")
+    target_before = blank.read_bytes()
+    cross = target_folder / "pasted.room"
+    plan = json.loads(subprocess.check_output(
+        [*invocation[:-1], str(blank), "--paste-clips", "0", *source, "other",
+         "--save-copy", str(cross)], encoding="utf-8"))
+    saved = json.loads(cross.read_text(encoding="utf-8"))["project"]
+    copies = saved["clips"]
+    require(len(saved["assets"]) == 2 and copies[1]["assetID"] == target["assets"][0]["id"]
+            and copies[0]["assetID"] == clips[1]["assetID"], "Paste did not reuse or transfer the right source media")
+    require(len(saved["audioTracks"]) == 3 and copies[1]["trackID"] == saved["audioTracks"][2]["id"]
+            and copies[0]["trackID"] == target["videoTracks"][1]["id"],
+            "Cross-project paste used the wrong track positions or a locked track")
+    require((copies[0]["start"], copies[1]["start"], plan["focusFrame"]) == (0.5, 0, 45)
+            and plan["frames"] == 45 and saved["settingsLocked"],
+            "Cross-project paste did not preserve alignment or establish project settings")
+    require(not any(asset["offline"] for asset in plan["mediaAssets"])
+            and blank.read_bytes() == target_before and room.read_bytes() == before,
+            "Paste altered the sources or did not rebase their media")
+    rejected = target_folder / "rejected.room"
+    result = subprocess.run([*invocation[:-1], str(blank), "--paste-clips", "1", *source, "other",
+                             "--save-copy", str(rejected)], capture_output=True)
+    require(result.returncode != 0 and not rejected.exists(), "Paste accepted a frame past the timeline end")
+
+    if melt is not None:
+        rendered = cross.with_suffix(".mp4")
+        subprocess.run([*invocation[:-1], str(cross), "--render", str(rendered), "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(rendered), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 45 * 3, "Pasted media has the wrong duration")
+        for index in range(45):
+            verify_pixel(0 if index < 15 else 45, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, rendered, seconds=1.5, expected_tones=((0.1, (True, False)), (1.1, (True, False))))
+
+
 def verify_duplicate(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -1182,6 +1248,8 @@ def main():
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
+        verify_paste(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: clipboard paste within and between projects, locked tracks and reused media", flush=True)
         verify_duplicate(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked duplicate and overwrite trims, source offsets and rendered tracks", flush=True)
         verify_detach(room, invocation, tool, None if args.prepare_only else probe,
