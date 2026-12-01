@@ -71,6 +71,7 @@ def load_timeline(room, saved=None):
         raise ValueError("Expected a positive frame rate and even, positive dimensions")
     assets = {asset["id"].lower(): asset for asset in project["assets"]}
     tracks = {}
+    display_tracks = {}
     solo = any(track.get("solo") for track in project["audioTracks"])
     for kind, entries in (("audio", project["audioTracks"]), ("video", project["videoTracks"])):
         for number, track in enumerate(entries, 1):
@@ -78,28 +79,39 @@ def load_timeline(room, saved=None):
                 enabled = not track.get("muted") and (not solo or track.get("solo"))
             else:
                 enabled = not track.get("hidden")
-            tracks[track["id"].lower()] = (kind, number, enabled, track, [])
+            track_id = track["id"].lower()
+            tracks[track_id] = (kind, number, enabled, track, [])
+            display_tracks[track_id] = dict(id=track["id"], kind=kind, number=number, enabled=bool(enabled),
+                                            locked=bool(track.get("locked")), hidden=bool(track.get("hidden")),
+                                            muted=bool(track.get("muted")), solo=bool(track.get("solo")), clips=[])
 
     length = 0
     for clip in project["clips"]:
-        kind, _, enabled, track, entries = tracks[clip["trackID"].lower()]
+        track_id = clip["trackID"].lower()
+        kind, _, enabled, track, entries = tracks[track_id]
         start_time = Fraction(str(clip["start"]))
         start = frame(start_time, fps)
         end = frame(start_time + Fraction(str(clip["duration"])), fps)
         if end <= start:
             raise ValueError(f"Clip {clip['id']} occupies fewer than one frame")
         length = max(length, end)
+        asset = assets.get((clip.get("assetID") or "").lower())
+        shown = dict(id=clip["id"], start=start, end=end,
+                     name=asset["name"] if asset else (clip.get("text") or {}).get("string", clip["kind"]),
+                     path=asset["path"] if asset else "")
+        display_tracks[track_id]["clips"].append(shown)
         if not enabled:
             continue
         validate_clip(clip, kind)
         if kind == "audio" and (track.get("gainDB", 0) or track.get("duckUnder")):
             raise ValueError(f"Audio track {track['id']} uses gain or ducking")
-        asset = assets[(clip.get("assetID") or "").lower()]
+        if asset is None:
+            raise ValueError(f"Clip {clip['id']} references a missing asset")
         source = frame(clip["sourceStart"], fps)
         if source + end - start > frame(asset["duration"], fps):
             raise ValueError(f"Clip {clip['id']} extends past its source")
-        entries.append(dict(id=clip["id"], start=start, end=end, source=source,
-                            path=resolve_media(asset, room.parent).as_posix()))
+        shown["path"] = resolve_media(asset, room.parent).as_posix()
+        entries.append(dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"]))
 
     active_tracks = []
     for kind, number, _, track, entries in tracks.values():
@@ -113,7 +125,10 @@ def load_timeline(room, saved=None):
               if project.get(key) is not None}
     if len(points) == 2 and points["inPoint"] > points["outPoint"]:
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
-    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks, **points)
+    for track in display_tracks.values():
+        track["clips"].sort(key=lambda clip: clip["start"])
+    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks,
+                displayTracks=list(display_tracks.values()), **points)
 
 
 def rebase_media(project, original_dir, destination_dir):
@@ -225,6 +240,21 @@ def locked_tracks(project):
 
 def same_link(clip, link):
     return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
+
+
+def track_setting_copy(room, destination, track_id, setting, enabled):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    for kind, choices in (("video", ("hidden",)), ("audio", ("muted", "solo"))):
+        for track in project[kind + "Tracks"]:
+            if track["id"].lower() != track_id.lower():
+                continue
+            if setting not in choices:
+                raise ValueError(f"The {setting} setting is unavailable on a {kind} track")
+            track[setting] = enabled
+            return write_project_copy(saved, room, destination)
+    raise ValueError(f"Track does not exist: {track_id}")
 
 
 def move_copy(room, destination, selected_clip, destination_frame):
@@ -643,6 +673,8 @@ def main():
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
+    edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
+                       help="Set hidden, muted or solo to on or off for a track")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
@@ -663,6 +695,8 @@ def main():
         operation = "delete"
     if args.append_media:
         operation = "append"
+    if args.track_setting:
+        operation = "track"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
@@ -676,7 +710,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append"):
+    if args.selected_clip is not None and operation in (None, "append", "track"):
         parser.error("--selected-clip requires a clip edit")
     if operation in ("trim-head", "trim-tail", "delete", "move") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
@@ -695,6 +729,11 @@ def main():
             timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
+        elif args.track_setting:
+            track_id, setting, state = args.track_setting
+            if state not in ("on", "off"):
+                raise ValueError("Track state must be on or off")
+            timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, state == "on")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number)
         elif deleting:

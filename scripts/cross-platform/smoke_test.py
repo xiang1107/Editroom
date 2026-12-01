@@ -511,6 +511,53 @@ def verify_move(room, invocation, tool, melt=None):
                                                   (1.6, (True, True)), (2.75, (True, True))))
 
 
+def verify_track_settings(room, tool, melt=None):
+    original = room.read_bytes()
+    project = json.loads(original)["project"]
+    args = [sys.executable, str(PROBE)]
+
+    def change(source, target, track_id, setting, state):
+        return json.loads(subprocess.check_output([*args, str(source), "--track-setting", track_id,
+                                                   setting, state, "--save-copy", str(target)],
+                                                  encoding="utf-8"))
+
+    hidden, muted, solo = (room.with_name(f"track-{state}.room") for state in ("hidden", "muted", "solo"))
+    video = project["videoTracks"][1]["id"]
+    audio = project["audioTracks"][0]["id"]
+    hidden_plan = change(room, hidden, video, "hidden", "on")
+    muted_plan = change(room, muted, audio, "muted", "on")
+    solo_plan = change(room, solo, audio, "solo", "on")
+    for plan, track_id in ((hidden_plan, video), (muted_plan, audio)):
+        track = next(track for track in plan["displayTracks"] if track["id"] == track_id)
+        require(not track["enabled"] and track["clips"], "Disabled track vanished from the timeline")
+        require(len(plan["displayTracks"]) == 4 and plan["frames"] == 90,
+                "Changing track state removed tracks or shortened the timeline")
+    require([track["number"] for track in solo_plan["tracks"] if track["kind"] == "audio"] == [1],
+            "Solo did not isolate the selected track")
+    reversed_hide = room.with_name("track-unhidden.room")
+    visible_plan = change(hidden, reversed_hide, video.lower(), "hidden", "off")
+    require(any(track["id"] == video and track["enabled"] for track in visible_plan["displayTracks"]),
+            "Could not show a hidden video track")
+    invalid = room.with_name("track-invalid.room")
+    rejected = subprocess.run([*args, str(room), "--track-setting", audio, "hidden", "on",
+                               "--save-copy", str(invalid)], capture_output=True)
+    require(rejected.returncode != 0 and not invalid.exists(), "Invalid track setting was accepted")
+    require(room.read_bytes() == original, "Changing track state overwrote the input project")
+
+    if melt is not None:
+        out = hidden.with_suffix(".png")
+        subprocess.run([*args, str(hidden), "--frame", "45", "--render", str(out), "--melt", melt], check=True)
+        pixel = ffmpeg(tool, "-i", str(out), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                       "-f", "rawvideo", "-threads", "1", "-")
+        verify_pixel(15, pixel)
+        for source, expected in ((muted, ((0.75, (False, False)), (1.2, (False, True)))),
+                                 (solo, ((0.75, (True, False)), (1.2, (True, False)),
+                                         (2.2, (False, False))))):
+            out = source.with_suffix(".wav")
+            subprocess.run([*args, str(source), "--render", str(out), "--melt", melt], check=True)
+            verify_audio(tool, out, expected_tones=expected)
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -595,6 +642,8 @@ def main():
         print("PASS: ripple deletion moves following clips on the affected tracks", flush=True)
         verify_move(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked moves, overlaps, locks and timeline boundaries", flush=True)
+        verify_track_settings(room, tool, None if args.prepare_only else melt)
+        print("PASS: video visibility, audio mute and solo, and inactive tracks remain visible", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):

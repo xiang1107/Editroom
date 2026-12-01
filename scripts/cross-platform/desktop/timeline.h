@@ -11,6 +11,7 @@ struct TimelineClip {
     int start;
     int end;
     QString id;
+    QString name;
     QString path;
 };
 
@@ -18,6 +19,11 @@ struct TimelineTrack {
     bool video;
     int number;
     bool locked;
+    bool enabled;
+    bool hidden;
+    bool muted;
+    bool solo;
+    QString id;
     std::vector<TimelineClip> clips;
 };
 
@@ -34,12 +40,14 @@ public:
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;
     std::function<void(int)> moveSelection;
+    std::function<void(const TimelineTrack &, const QPoint &)> trackMenu;
 
 protected:
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
     struct ClipDrag {
@@ -54,6 +62,7 @@ private:
 
     double frameX(int frame) const;
     int horizontalFrames(int distance) const;
+    int rowAt(int y) const;
     void seekAt(int x);
     void updateDrag(int x);
 

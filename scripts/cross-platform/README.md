@@ -89,6 +89,8 @@ Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in 
 
 Select a clip and use the ruler to move the playhead without clearing the selection. **Split** cuts the selected clip and its links, or all unlocked clips at the playhead when nothing is selected. **Trim** shortens the selected clip without shifting later clips. **Delete** removes the selected clip and its unlocked links. **Shift+Delete** performs a ripple delete. Use **Edit → Undo** and **Redo** to revisit earlier edits, including the playhead position and marked range. Opening a project starts a new history.
 
+Click a track label to hide or show a video track, or to mute or solo an audio track. Disabled tracks remain visible in the timeline. These settings affect preview and export.
+
 Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.
 
 Press **Space** or click **Play** for continuous audio/video playback. The first play after opening or editing a project renders a temporary H.264 preview up to 960×540. Play and pause reuse that cache until the project changes. Timeline clicks and frame stepping pause playback and display the exact selected frame. Set in and out points with **I** and **O**, then choose the marked range in the Export menu for MP4 or WAV. Exports use the project settings and include unsaved edits.

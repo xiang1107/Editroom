@@ -104,16 +104,20 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.inPoint = root.value("inPoint").toInt(-1);
     project.outPoint = root.value("outPoint").toInt(-1);
     project.documentHash = root.value("documentHash").toString();
-    const auto tracks = root.value("tracks").toArray();
+    const auto tracks = root.value("displayTracks").toArray();
     for (const auto &value : tracks) {
         const auto source = value.toObject();
         TimelineTrack track{source.value("kind").toString() == "video",
-                            source.value("number").toInt(), source.value("locked").toBool(), {}};
+                            source.value("number").toInt(), source.value("locked").toBool(),
+                            source.value("enabled").toBool(), source.value("hidden").toBool(),
+                            source.value("muted").toBool(), source.value("solo").toBool(),
+                            source.value("id").toString(), {}};
         const auto clips = source.value("clips").toArray();
         for (const auto &value : clips) {
             const auto clip = value.toObject();
             track.clips.push_back({clip.value("start").toInt(), clip.value("end").toInt(),
-                                   clip.value("id").toString(), clip.value("path").toString()});
+                                   clip.value("id").toString(), clip.value("name").toString(),
+                                   clip.value("path").toString()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -160,6 +164,9 @@ public:
         timeline_->seek = [this](int frame) { seek(frame); };
         timeline_->selectionChanged = [this] { updateActions(); };
         timeline_->moveSelection = [this](int frame) { editTimeline("--move-to", frame); };
+        timeline_->trackMenu = [this](const TimelineTrack &track, const QPoint &position) {
+            showTrackMenu(track, position);
+        };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
@@ -529,6 +536,31 @@ private:
         loadProject(LoadMode::Import, target, frames_, arguments);
     }
 
+    void showTrackMenu(const TimelineTrack &track, const QPoint &position) {
+        if (!openButton_->isEnabled() || room_.isEmpty()) return;
+        QMenu controls(this);
+        const auto addToggle = [&](const QString &label, const char *field, bool value) {
+            auto *action = controls.addAction(label);
+            action->setCheckable(true);
+            action->setChecked(value);
+            action->setData(QString::fromLatin1(field));
+        };
+        const auto trackId = track.id;
+        if (track.video) {
+            addToggle(tr("Hide video track"), "hidden", track.hidden);
+        } else {
+            addToggle(tr("Mute audio track"), "muted", track.muted);
+            addToggle(tr("Solo audio track"), "solo", track.solo);
+        }
+        const auto *action = controls.exec(position);
+        if (!action || !openButton_->isEnabled()) return;
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) return;
+        const QStringList arguments{room_, "--track-setting", trackId, action->data().toString(),
+                                    action->isChecked() ? "on" : "off", "--save-copy", target};
+        loadProject(LoadMode::Edit, target, position_, arguments);
+    }
+
     void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
         const QFileInfo project(document_);
         const auto suggested = project.dir().filePath(project.completeBaseName()
@@ -664,8 +696,9 @@ private:
         mediaList_->clear();
         QSet<QString> added;
         for (const auto &track : project.tracks) {
+            if (!track.enabled) continue;
             for (const auto &clip : track.clips) {
-                if (added.contains(clip.path)) continue;
+                if (clip.path.isEmpty() || added.contains(clip.path)) continue;
                 added.insert(clip.path);
                 auto *item = new QListWidgetItem(QFileInfo(clip.path).fileName(), mediaList_);
                 item->setToolTip(QDir::toNativeSeparators(clip.path));

@@ -1,7 +1,7 @@
 #include "timeline.h"
 
 #include <QApplication>
-#include <QFileInfo>
+#include <QContextMenuEvent>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -19,7 +19,7 @@ constexpr int TrackHeight = 37;
 TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
     setObjectName("timelineView");
     setAccessibleName(tr("Timeline"));
-    setToolTip(tr("Drag to seek. Shift-drag an unlocked clip to move it."));
+    setToolTip(tr("Click a track label for controls. Drag to seek or Shift-drag a clip to move it."));
     setMinimumHeight(130);
 }
 
@@ -61,45 +61,51 @@ double TimelineView::frameX(int frame) const {
 void TimelineView::paintEvent(QPaintEvent *) {
     QPainter painter(this);
     painter.fillRect(rect(), QColor("#171d28"));
-    if (!frameCount_) {
+    if (!hasProject_) {
         painter.setPen(QColor("#8591a5"));
-        painter.drawText(rect(), Qt::AlignCenter,
-                         hasProject_ ? tr("No clips on the timeline") : tr("No timeline open"));
+        painter.drawText(rect(), Qt::AlignCenter, tr("No timeline open"));
         return;
     }
 
     painter.fillRect(QRect(0, 0, width(), RulerHeight), QColor("#202838"));
-    const int laneWidth = std::max(1, width() - TrackLabelWidth - RightMargin);
-    const int labelCount = std::max(1, laneWidth / 100);
-    const int framesPerLabel = std::max(1, int(std::ceil(double(frameCount_) / labelCount)));
-    const int wholeSecond = std::max(1, int(std::lround(fps_)));
-    const int tick = framesPerLabel <= wholeSecond ? wholeSecond
-        : ((framesPerLabel + wholeSecond - 1) / wholeSecond) * wholeSecond;
-    for (int frame = 0; frame < frameCount_; frame += tick) {
-        const int x = int(frameX(frame));
-        painter.setPen(QColor("#a6b2c5"));
-        painter.drawText(QRect(x + 5, 0, 90, RulerHeight - 4), Qt::AlignVCenter,
-                         tr("%1 s").arg(frame / fps_, 0, 'f', 2));
-        painter.setPen(QColor("#303b4e"));
-        painter.drawLine(x, RulerHeight - 5, x, height());
+    if (frameCount_) {
+        const int laneWidth = std::max(1, width() - TrackLabelWidth - RightMargin);
+        const int labelCount = std::max(1, laneWidth / 100);
+        const int framesPerLabel = std::max(1, int(std::ceil(double(frameCount_) / labelCount)));
+        const int wholeSecond = std::max(1, int(std::lround(fps_)));
+        const int tick = framesPerLabel <= wholeSecond ? wholeSecond
+            : ((framesPerLabel + wholeSecond - 1) / wholeSecond) * wholeSecond;
+        for (int frame = 0; frame < frameCount_; frame += tick) {
+            const int x = int(frameX(frame));
+            painter.setPen(QColor("#a6b2c5"));
+            painter.drawText(QRect(x + 5, 0, 90, RulerHeight - 4), Qt::AlignVCenter,
+                             tr("%1 s").arg(frame / fps_, 0, 'f', 2));
+            painter.setPen(QColor("#303b4e"));
+            painter.drawLine(x, RulerHeight - 5, x, height());
+        }
     }
 
     const QFontMetrics metrics = painter.fontMetrics();
     int y = RulerHeight;
     for (const auto &track : tracks_) {
         painter.fillRect(QRect(0, y, TrackLabelWidth - 1, TrackHeight - 1), QColor("#202838"));
-        painter.setPen(QColor("#c1cada"));
+        painter.setPen(QColor(track.solo ? "#aee8ce" : track.enabled ? "#c1cada" : "#8792a4"));
         const auto name = QString("%1%2").arg(track.video ? "V" : "A").arg(track.number);
         painter.drawText(QRect(0, y, TrackLabelWidth, TrackHeight), Qt::AlignCenter, name);
+        if (track.locked) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor("#e6c486"));
+            painter.drawEllipse(QPoint(TrackLabelWidth - 7, y + TrackHeight / 2), 2, 2);
+        }
         for (const auto &clip : track.clips) {
             const double x = frameX(clip.start);
             const QRectF block(x, y + 4, std::max(1.0, frameX(clip.end) - x - 2), TrackHeight - 8);
             painter.setPen(clip.id == selected_ ? QPen(QColor("#c8d9ff"), 2) : Qt::NoPen);
-            painter.setBrush(QColor(track.video ? "#354e86" : "#205647"));
+            painter.setBrush(QColor(!track.enabled ? "#303a4a" : track.video ? "#354e86" : "#205647"));
             painter.drawRoundedRect(block, 4, 4);
             if (block.width() > 17) {
                 painter.setPen(QColor("#e6edf8"));
-                const auto label = metrics.elidedText(QFileInfo(clip.path).fileName(),
+                const auto label = metrics.elidedText(clip.name,
                                                        Qt::ElideRight, int(block.width()) - 14);
                 painter.drawText(block.adjusted(7, 0, -7, 0), Qt::AlignVCenter, label);
             }
@@ -107,6 +113,13 @@ void TimelineView::paintEvent(QPaintEvent *) {
         painter.setPen(QColor("#293446"));
         painter.drawLine(0, y + TrackHeight - 1, width(), y + TrackHeight - 1);
         y += TrackHeight;
+    }
+
+    if (!frameCount_) {
+        painter.setPen(QColor("#8591a5"));
+        painter.drawText(rect().adjusted(TrackLabelWidth, RulerHeight, 0, 0), Qt::AlignCenter,
+                         tr("No clips on the timeline"));
+        return;
     }
 
     if (in_ >= 0) {
@@ -158,13 +171,28 @@ void TimelineView::updateDrag(int x) {
     update();
 }
 
+int TimelineView::rowAt(int y) const {
+    if (y < RulerHeight) return -1;
+    const int row = (y - RulerHeight) / TrackHeight;
+    return row < int(tracks_.size()) ? row : -1;
+}
+
+void TimelineView::contextMenuEvent(QContextMenuEvent *event) {
+    const int row = rowAt(event->pos().y());
+    if (row >= 0 && trackMenu) trackMenu(tracks_[row], event->globalPos());
+}
+
 void TimelineView::mousePressEvent(QMouseEvent *event) {
-    if (!frameCount_ || event->button() != Qt::LeftButton || event->pos().x() < TrackLabelWidth)
+    if (event->button() != Qt::LeftButton) return;
+    const int row = rowAt(event->pos().y());
+    if (event->pos().x() < TrackLabelWidth) {
+        if (row >= 0 && trackMenu) trackMenu(tracks_[row], mapToGlobal(event->pos()));
         return;
+    }
+    if (!frameCount_) return;
     if (event->pos().y() >= RulerHeight) {
-        const auto row = (event->pos().y() - RulerHeight) / TrackHeight;
         selected_.clear();
-        if (row < int(tracks_.size())) {
+        if (row >= 0) {
             for (const auto &clip : tracks_[row].clips) {
                 if (event->pos().x() >= frameX(clip.start) && event->pos().x() < frameX(clip.end)) {
                     selected_ = clip.id;
