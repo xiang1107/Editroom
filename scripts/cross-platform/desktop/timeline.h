@@ -24,6 +24,7 @@ struct TimelineClip {
     QJsonObject titleStyle;
     bool linked;
     bool canMatchSequence;
+    bool frozen;
 };
 
 struct TimelineTrack {

@@ -168,7 +168,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
-                                   clip.value("linked").toBool(), clip.value("canMatchSequence").toBool()});
+                                   clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
+                                   clip.value("freeze").toBool()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -383,6 +384,11 @@ private:
             applyTimelineEdit({"--detach-audio", "--selected-clip", timeline_->selectedClip()});
         });
         detachAudioAction_->setObjectName("detachAudio");
+        freezeAction_ = edit->addAction(tr("Insert freeze frame"), this, [this] {
+            applyTimelineEdit({"--freeze-frame", QString::number(position_), "2",
+                               "--selected-clip", timeline_->selectedClip()});
+        });
+        freezeAction_->setObjectName("freezeFrame");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -1350,6 +1356,7 @@ private:
         position_ = frame;
         timeline_->setPosition(position_);
         positionLabel_->setText(tr("%1 s  /  Frame %2").arg(position_ / fps_, 0, 'f', 3).arg(position_));
+        updateFreezeAction();
     }
 
     void requestStill() {
@@ -1613,6 +1620,12 @@ private:
             || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning;
     }
 
+    void updateFreezeAction() {
+        const auto *video = timeline_->selectedClipOfKind(true);
+        freezeAction_->setEnabled(openButton_->isEnabled() && video && video->kind == "video" && !video->frozen
+                                  && position_ >= video->start && position_ < video->end);
+    }
+
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         newButton_->setEnabled(openButton_->isEnabled());
@@ -1633,6 +1646,7 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(deleteButton_->isEnabled());
+        updateFreezeAction();
         cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
         pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clip.isEmpty());
@@ -1735,6 +1749,7 @@ private:
     QAction *duplicateAction_;
     QAction *clipGainAction_;
     QAction *detachAudioAction_;
+    QAction *freezeAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

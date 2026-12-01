@@ -456,6 +456,93 @@ def verify_sequence_rounding(room, invocation, tool, melt):
             "A clip shorter than one new output frame was erased or moved")
 
 
+def verify_freeze(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    original = json.loads(before)
+    project = original["project"]
+    clips = project["clips"]
+    video, audio = clips[1:3]
+    video["sourceStart"] = 0.1
+    source = room.with_name("freeze-source.room")
+    source.write_text(json.dumps(original), encoding="utf-8")
+    command = invocation[:-1]
+    result = room.with_name("freeze.room")
+    plan = json.loads(subprocess.check_output(
+        [*command, str(source), "--freeze-frame", "39", "2", "--selected-clip", video["id"],
+         "--save-copy", str(result)], encoding="utf-8"))
+    edited = json.loads(result.read_text(encoding="utf-8"))["project"]["clips"]
+    frozen = edited[-1]
+    require(frozen["freeze"] and (frozen["start"], frozen["duration"], frozen["sourceStart"]) == (1.3, 2, 0.4)
+            and frozen["assetID"] == video["assetID"] and not frozen.get("linkID"), "Freeze captured the wrong frame")
+    require(plan["focusClip"] == frozen["id"] and plan["focusFrame"] == 39 and plan["frames"] == 120,
+            "Freeze was not selected or did not extend the affected tracks")
+    tails = [clip for clip in edited if clip["start"] == 3.3]
+    require(len(tails) == 2 and tails[0]["linkID"] == tails[1]["linkID"] != video["linkID"]
+            and {clip["sourceStart"] for clip in tails} == {0.4, 0.8}
+            and clips[0] in edited and clips[3] in edited, "Freeze lost sync or moved unrelated clips")
+
+    split = room.with_name("freeze-split.room")
+    subprocess.run([*command, str(result), "--split-frame", "60", "--selected-clip", frozen["id"],
+                    "--save-copy", str(split)], capture_output=True, check=True)
+    halves = [clip for clip in json.loads(split.read_text(encoding="utf-8"))["project"]["clips"] if clip.get("freeze")]
+    require(len(halves) == 2 and all(clip["sourceStart"] == 0.4 for clip in halves),
+            "Splitting changed the sampled frame")
+    trim = room.with_name("freeze-trimmed.room")
+    subprocess.run([*command, str(result), "--trim-head", "48", "--selected-clip", frozen["id"],
+                    "--save-copy", str(trim)], capture_output=True, check=True)
+    shortened = json.loads(trim.read_text(encoding="utf-8"))["project"]["clips"][-1]
+    require(shortened["sourceStart"] == 0.4 and shortened["start"] == 1.6, "Trim changed the sampled source frame")
+
+    rejected = room.with_name("freeze-invalid.room")
+    for selected, position in ((audio["id"], 39), (video["id"], 20)):
+        error = subprocess.run([*command, str(source), "--freeze-frame", str(position), "2",
+                                "--selected-clip", selected, "--save-copy", str(rejected)], capture_output=True)
+        require(error.returncode != 0 and not rejected.exists(), "Freeze accepted an invalid selection or playhead")
+
+    boundary = room.with_name("freeze-clip-start.room")
+    subprocess.run([*command, str(source), "--freeze-frame", "30", "2", "--selected-clip", video["id"],
+                    "--save-copy", str(boundary)], capture_output=True, check=True)
+    at_start = json.loads(boundary.read_text(encoding="utf-8"))["project"]["clips"]
+    early = next(clip for clip in at_start if clip["id"] == audio["id"])
+    require(early["start"] == 0.5 and early["duration"] == 0.5,
+            "Freeze at a video boundary moved the earlier linked audio")
+    require(room.read_bytes() == before, "Freezing changed the input project")
+
+    if melt is None:
+        return
+
+    def render(target, name, *options):
+        output = room.with_name(name)
+        subprocess.run([*command, str(target), "--render", str(output), "--melt", melt, *options], check=True)
+        colors = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        return output, colors
+
+    def is_green(color):
+        red, green, blue = color
+        return green > 82 and max(red, blue) < 55
+
+    output, pixels = render(result, "freeze.mp4")
+    require(len(pixels) == 120 * 3 and all(is_green(pixels[i * 3:i * 3 + 3]) for i in range(39, 99)),
+            "Hold contains changing frames or the wrong source frame")
+    verify_pixel(45, pixels[105 * 3:106 * 3])
+    verify_audio(tool, output, seconds=4, expected_tones=((1.1, (True, True)), (2.0, (False, True)),
+                                                          (3.05, (False, False)), (3.5, (True, False))))
+    _, cropped = render(split, "freeze-range.mp4", "--export-range", "68", "80")
+    require(len(cropped) == 12 * 3 and all(is_green(cropped[i:i + 3]) for i in range(0, len(cropped), 3)),
+            "Marked export lost the frozen frame after a split")
+    _, direct = render(trim, "freeze-trim.png", "--frame", "75")
+    require(len(direct) == 3 and is_green(direct), "Direct seek changed the trimmed freeze frame")
+
+    faded = room.with_name("freeze-faded.room")
+    subprocess.run([*command, str(result), "--selected-clip", frozen["id"], "--video-fades",
+                    "0.4", "linear", "0", "linear", "--save-copy", str(faded)], capture_output=True, check=True)
+    _, first = render(faded, "freeze-fade-start.png", "--frame", "39")
+    _, later = render(faded, "freeze-fade-full.png", "--frame", "55")
+    verify_pixel(15, first)
+    require(is_green(later), "Video fade did not advance across the freeze clip")
+
+
 def verify_markers(room, invocation):
     original = json.loads(room.read_text(encoding="utf-8"))
     original["project"]["markers"] = [
@@ -1538,6 +1625,8 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        verify_freeze(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: freeze frame ripple, trimmed source, linked audio, fades and marked export", flush=True)
         verify_markers(room, invocation)
         print("PASS: marker import, add, rename, move, recolor, delete and clear", flush=True)
         verify_paste(room, invocation, tool, None if args.prepare_only else melt)

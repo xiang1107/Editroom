@@ -134,7 +134,9 @@ def validate_clip(clip, kind):
     defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
                               "voiceIsolation"))
-    defaults.update(freeze=False, reversed=False, speed=1)
+    if clip.get("freeze") and clip["kind"] != "video":
+        raise ValueError(f"Only video clips can freeze a source frame: {clip['id']}")
+    defaults.update(reversed=False, speed=1)
     if kind != "audio":
         defaults["gainDB"] = 0
     for key, default in defaults.items():
@@ -207,7 +209,7 @@ def load_timeline(room, saved=None):
             name = "Solid" if clip["kind"] == "solid" else (clip.get("text") or {}).get("string", clip["kind"])
             shown = dict(name=name, path="", offline=False)
         shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
-                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")),
+                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")), freeze=bool(clip.get("freeze")),
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
@@ -228,13 +230,17 @@ def load_timeline(room, saved=None):
             raise ValueError(f"Clip {clip['id']} references a missing asset")
         if still and asset["kind"] != "image":
             raise ValueError(f"Image clip {clip['id']} does not reference an image")
-        source, source_limit = 0, None
+        source, source_limit, frozen_frame = 0, None, None
         if not (solid or still or title):
             source_time = Fraction(str(clip["sourceStart"]))
             asset_duration = Fraction(str(asset["duration"]))
             source = frame(source_time, fps)
             available = max(1, frame(asset_duration, fps))
-            if source + end - start > available:
+            if shown["freeze"]:
+                if source_time > asset_duration:
+                    raise ValueError(f"Freeze clip {clip['id']} is past its source")
+                frozen_frame, source = min(source, available - 1), 0
+            elif source + end - start > available:
                 # Timeline boundaries and source times snap independently when changing frame rate.
                 # Retain the intended edit and fill a single rounded tail frame when necessary.
                 if source + end - start != available + 1 or source_time + clip_duration > asset_duration + Fraction(1, 1_000_000):
@@ -246,6 +252,8 @@ def load_timeline(room, saved=None):
             entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
             if source_limit is not None:
                 entry["sourceLimit"] = source_limit
+            if frozen_frame is not None:
+                entry.update(frozenFrame=frozen_frame, generatorLength=end - start)
             fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
             if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade duration")
@@ -346,16 +354,9 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     project = saved["project"]
     fps = Fraction(timeline["fps"])
     cut = Fraction(frame_number, 1) / fps
-    minimum = Fraction(1, 2) / fps
     locked = locked_tracks(project)
-
-    def crosses_cut(clip):
-        start = Fraction(str(clip["start"]))
-        end = start + Fraction(str(clip["duration"]))
-        return start + minimum < cut < end - minimum
-
     targets = [clip for clip in project["clips"]
-               if clip["trackID"].lower() not in locked and crosses_cut(clip)]
+               if clip["trackID"].lower() not in locked and crosses_cut(clip, cut, fps)]
     if selected_clip is not None:
         selected = next((clip for clip in targets if clip["id"].lower() == selected_clip.lower()), None)
         if selected is None:
@@ -367,6 +368,19 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     if not targets:
         raise ValueError("No unlocked clips cross the edit frame")
 
+    edit_clips(project, targets, cut, fps, operation)
+    return write_project_copy(saved, room, destination)
+
+
+def crosses_cut(clip, cut, fps):
+    minimum = Fraction(1, 2) / fps
+    start = Fraction(str(clip["start"]))
+    end = start + Fraction(str(clip["duration"]))
+    return start + minimum < cut < end - minimum
+
+
+def edit_clips(project, targets, cut, fps, operation):
+    frame_number = frame(cut, fps)
     new_links = {}
     right_clips = []
     for clip in targets:
@@ -380,7 +394,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
             limit_fades(clip)
             continue
         right_edge = dict(start=float(cut), duration=float(end - cut))
-        if clip["kind"] in ("video", "audio"):
+        if clip["kind"] in ("video", "audio") and not clip.get("freeze"):
             source_frame = frame(clip["sourceStart"], fps)
             right_edge["sourceStart"] = float((source_frame + frame_number - frame(start, fps)) / fps)
         if operation == "trim-head":
@@ -404,7 +418,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
         right_clips.append(right)
 
     project["clips"].extend(right_clips)
-    return write_project_copy(saved, room, destination)
+    return new_links
 
 
 def locked_tracks(project):
@@ -693,6 +707,56 @@ def placed_clips(clips, offset):
             copy["linkID"] = links[link]
         copies.append(copy)
     return copies
+
+
+def freeze_copy(room, destination, selected_clip, position, seconds):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    timeline = load_timeline(room, saved)
+    fps = Fraction(timeline["fps"])
+    if not 0 <= position < timeline["frames"]:
+        raise ValueError("Place the playhead on a video clip")
+    length = frame(seconds, fps)
+    if length < 1:
+        raise ValueError("A freeze frame must last at least one timeline frame")
+    cut, hold = Fraction(position, 1) / fps, Fraction(length, 1) / fps
+
+    group = selected_group(project, selected_clip)
+    selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
+    start = Fraction(str(selected["start"]))
+    finish = start + Fraction(str(selected["duration"]))
+    if selected["kind"] != "video" or selected.get("freeze") or not frame(start, fps) <= position < frame(finish, fps):
+        raise ValueError("Select a moving video clip at the playhead")
+    source = frame(selected["sourceStart"], fps) + position - frame(start, fps)
+    frozen = dict(make_clip("video", selected["trackID"], float(cut), float(hold)),
+                  assetID=selected["assetID"], sourceStart=float(source / fps), freeze=True)
+    for key in ("grade", "transform"):
+        if key in selected:
+            frozen[key] = selected[key]
+
+    tracks = {clip["trackID"].lower() for clip in group}
+    targets = [clip for clip in group if crosses_cut(clip, cut, fps)]
+    new_links = edit_clips(project, targets, cut, fps, "split")
+    boundary = [clip for clip in group if frame(clip["start"], fps) >= position]
+    for clip in boundary:
+        old_link = (clip.get("linkID") or "").lower()
+        if old_link in new_links:
+            clip["linkID"] = new_links[old_link]
+    locked = locked_tracks(project)
+    candidates = [clip for clip in project["clips"] if clip["trackID"].lower() not in locked]
+    shifting = [clip for clip in candidates
+                if clip["trackID"].lower() in tracks and frame(clip["start"], fps) >= position]
+    moving_ids = {clip["id"] for clip in shifting}
+    moving_links = {clip["linkID"].lower() for clip in shifting if clip.get("linkID")}
+    moving = [clip for clip in candidates if clip["id"] in moving_ids
+              or (clip.get("linkID") or "").lower() in moving_links]
+    moving_ids = {clip["id"] for clip in moving}
+    for clip in moving:
+        clip["start"] = float(Fraction(str(clip["start"])) + hold)
+    project["clips"] = [clip for clip in project["clips"] if clip["id"] not in moving_ids]
+    overwrite_clips(project, [*moving, frozen])
+    return dict(write_project_copy(saved, room, destination), focusClip=frozen["id"], focusFrame=position)
 
 
 def duplicate_copy(room, destination, selected_clip):
@@ -1320,6 +1384,14 @@ def write_mlt(timeline, destination):
                            eof="pause")
             elif "title" in clip:
                 chain = title_producer(root, identifier, clip["title"], clip["generatorLength"], width, height)
+            elif "frozenFrame" in clip:
+                media_id = identifier + "_media"
+                media = ET.SubElement(root, "chain", id=media_id)
+                properties(media, mlt_service="avformat", resource=clip["path"], audio_index=-1)
+                chain = ET.SubElement(root, "playlist", id=identifier)
+                sample = str(clip["frozenFrame"])
+                ET.SubElement(chain, "entry", producer=media_id, repeat=str(clip["generatorLength"]),
+                              **{"in": sample, "out": sample})
             elif clip.get("still"):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 resource = image_resource(clip["path"], destination.parent, identifier)
@@ -1493,6 +1565,8 @@ def main():
     edits.add_argument("--clear-markers", action="store_true", help="Remove all markers")
     edits.add_argument("--paste-clips", nargs=4, metavar=("FRAME", "SOURCE_ROOM", "CLIP", "SAME_OR_OTHER"),
                        help="Paste a clip and its links from the source project snapshot")
+    edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
+                       help="Insert a hold from a selected video at the playhead")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
@@ -1522,6 +1596,8 @@ def main():
         operation = "detach-audio"
     if args.duplicate:
         operation = "duplicate"
+    if args.freeze_frame:
+        operation = "freeze"
     if args.paste_clips:
         operation = "paste"
     if args.sequence:
@@ -1567,7 +1643,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1631,6 +1707,9 @@ def main():
                 raise ValueError("Clipboard scope must be same or other")
             timeline = paste_copy(room, args.save_copy.resolve(), Path(source).resolve(), clip,
                                   int(position), same_project=scope == "same")
+        elif args.freeze_frame:
+            position, seconds = args.freeze_frame
+            timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
         elif args.duplicate:
             timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif args.detach_audio:
