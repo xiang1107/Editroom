@@ -1,6 +1,11 @@
 #include "timeline.h"
 
 #include <QApplication>
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#include <QAudioDevice>
+#include <QAudioOutput>
+#include <QMediaDevices>
+#endif
 #include <QCloseEvent>
 #include <QCommandLineParser>
 #include <QDir>
@@ -14,6 +19,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QMediaPlayer>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
@@ -24,13 +30,16 @@
 #include <QSet>
 #include <QShortcut>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QVideoWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace {
@@ -141,6 +150,10 @@ public:
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
+        connectJob(playbackJob_, [this](bool ok) { finishPlaybackPreview(ok); });
+        connectPlayback();
+        connect(new QShortcut(QKeySequence(Qt::Key_Space), this), &QShortcut::activated, this,
+                [this] { togglePlayback(); });
         connect(new QShortcut(QKeySequence(Qt::Key_Left), this), &QShortcut::activated, this,
                 [this] { seek(position_ - 1); });
         connect(new QShortcut(QKeySequence(Qt::Key_Right), this), &QShortcut::activated, this,
@@ -208,10 +221,12 @@ public:
 protected:
     void closeEvent(QCloseEvent *event) override {
         if (!busy()) {
+            pausePlayback(false);
             QMainWindow::closeEvent(event);
             return;
         }
         closing_ = true;
+        pausePlayback(false);
         seekTimer_.stop();
         updateActions();
         statusBar()->showMessage(tr("Closing when the current operation finishes..."));
@@ -325,10 +340,21 @@ private:
         previewState_->setProperty("section", true);
         viewerBar->addWidget(previewState_);
         viewerBar->addWidget(positionLabel_);
+        playButton_ = new QPushButton(tr("Play"));
+        playButton_->setObjectName("playTimeline");
+        playButton_->setToolTip(tr("Play or pause the timeline (Space)"));
+        viewerBar->addWidget(playButton_);
+        connect(playButton_, &QPushButton::clicked, this, [this] { togglePlayback(); });
         viewerLayout->addLayout(viewerBar);
         preview_ = new Preview;
         preview_->showFrame({}, tr("Open a .room project to preview its timeline"));
-        viewerLayout->addWidget(preview_, 1);
+        previewStack_ = new QStackedWidget;
+        auto *video = new QVideoWidget;
+        video->setAspectRatioMode(Qt::KeepAspectRatio);
+        previewStack_->addWidget(preview_);
+        previewStack_->addWidget(video);
+        player_.setVideoOutput(video);
+        viewerLayout->addWidget(previewStack_, 1);
         panels->addWidget(viewer);
         panels->setStretchFactor(1, 1);
         panels->setSizes({220, 810});
@@ -471,6 +497,7 @@ private:
             return;
         }
 
+        resetPlayback();
         room_ = opening_;
         frames_ = project.frames;
         fps_ = project.fps;
@@ -516,10 +543,20 @@ private:
     void seek(int frame) {
         if (closing_ || !frames_) return;
         const auto next = std::clamp(frame, 0, frames_ - 1);
-        if (next == position_) return;
-        position_ = next;
+        const bool wasPlaying = playbackWanted_;
+        if (wasPlaying) pausePlayback(false);
+        if (next == position_ && !wasPlaying) return;
+        setPosition(next);
+        requestStill();
+    }
+
+    void setPosition(int frame) {
+        position_ = frame;
         timeline_->setPosition(position_);
         positionLabel_->setText(tr("%1 s  /  Frame %2").arg(position_ / fps_, 0, 'f', 3).arg(position_));
+    }
+
+    void requestStill() {
         ++requested_;
         previewState_->setText(tr("Rendering..."));
         seekTimer_.start();
@@ -529,7 +566,7 @@ private:
     QString previewFile() const { return previewDir_.filePath("preview.png"); }
 
     void renderFrame() {
-        if (closing_ || !frames_ || previewJob_.state() != QProcess::NotRunning) return;
+        if (closing_ || playbackWanted_ || !frames_ || previewJob_.state() != QProcess::NotRunning) return;
         if (!previewDir_.isValid()) {
             previewState_->clear();
             preview_->showFrame({}, tr("Could not create a temporary directory for previews."));
@@ -542,7 +579,7 @@ private:
     }
 
     void finishPreview(bool ok) {
-        if (!closing_) {
+        if (!closing_ && !playbackWanted_ && frames_) {
             if (rendering_ == requested_) {
                 previewState_->clear();
                 QPixmap pixmap;
@@ -569,6 +606,136 @@ private:
                 QMessageBox::warning(this, tr("Could not export"), details);
                 return;
             }
+        }
+        operationFinished();
+    }
+
+    void connectPlayback() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        // Leave the video clock independent of audio when no output device is available.
+        player_.setAudioOutput(QMediaDevices::defaultAudioOutput().isNull() ? nullptr : &audioOutput_);
+        connect(&player_, &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error, const QString &error) {
+            if (playbackWanted_) playbackFailed(error);
+        });
+#else
+        player_.setNotifyInterval(33);
+        connect(&player_, qOverload<QMediaPlayer::Error>(&QMediaPlayer::error), this,
+                [this](QMediaPlayer::Error) {
+            if (playbackWanted_) playbackFailed(player_.errorString());
+        });
+#endif
+        connect(&player_, &QMediaPlayer::positionChanged, this, [this](qint64 milliseconds) {
+            if (playingVideo_) {
+                setPosition(std::clamp(int(milliseconds * fps_ / 1000), 0, frames_ - 1));
+            }
+        });
+        connect(&player_, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
+            if (!playbackWanted_) return;
+            if (status == QMediaPlayer::EndOfMedia && playingVideo_) {
+                setPosition(frames_ - 1);
+                pausePlayback();
+            } else {
+                startVideoIfReady();
+            }
+        });
+    }
+
+    void togglePlayback() {
+        if (!playButton_->isEnabled()) return;
+        if (playbackWanted_) {
+            pausePlayback();
+            return;
+        }
+        if (position_ >= frames_ - 1) setPosition(0);
+        seekTimer_.stop();
+        playbackWanted_ = true;
+        previewState_->setText(tr("Preparing playback…"));
+        updateActions();
+        preparePlayback();
+    }
+
+    QString playbackFile() const {
+        return previewDir_.filePath(QString("playback-%1.mp4").arg(projectGeneration_));
+    }
+
+    void preparePlayback() {
+        if (!previewDir_.isValid()) {
+            playbackFailed(tr("Could not create a temporary directory for playback."));
+            return;
+        }
+        const auto file = playbackFile();
+        if (QFile::exists(file)) {
+            if (playbackSource_ != file) {
+                playbackSource_ = file;
+                setPlaybackSource(QUrl::fromLocalFile(file));
+            }
+            startVideoIfReady();
+        } else if (playbackJob_.state() == QProcess::NotRunning) {
+            renderingPlaybackFile_ = file;
+            run(playbackJob_, {room_, "--playback-preview", "--render", file, "--melt", melt_});
+        }
+    }
+
+    void setPlaybackSource(const QUrl &url) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        player_.setSource(url);
+#else
+        player_.setMedia(url);
+#endif
+    }
+
+    void startVideoIfReady() {
+        if (!playbackWanted_ || playingVideo_ || playbackSource_.isEmpty()) return;
+        const auto status = player_.mediaStatus();
+        if (status != QMediaPlayer::LoadedMedia && status != QMediaPlayer::BufferedMedia
+            && status != QMediaPlayer::EndOfMedia) return;
+        playingVideo_ = true;
+        previewStack_->setCurrentIndex(1);
+        previewState_->clear();
+        updateActions();
+        // Round up to the first millisecond in the selected frame.
+        player_.setPosition(qint64(std::ceil(position_ * 1000.0 / fps_)));
+        if (playbackWanted_) player_.play();
+    }
+
+    void pausePlayback(bool showStill = true) {
+        if (!playbackWanted_) return;
+        playbackWanted_ = false;
+        playingVideo_ = false;
+        player_.pause();
+        previewStack_->setCurrentWidget(preview_);
+        previewState_->clear();
+        if (showStill && frames_) requestStill();
+        else updateActions();
+    }
+
+    void resetPlayback() {
+        pausePlayback(false);
+        player_.stop();
+        const auto oldFile = playbackFile();
+        ++projectGeneration_;
+        playbackSource_.clear();
+        setPlaybackSource(QUrl{});
+        if (oldFile != renderingPlaybackFile_) QFile::remove(oldFile);
+    }
+
+    void playbackFailed(const QString &error) {
+        pausePlayback();
+        playbackSource_.clear();
+        QTimer::singleShot(0, this, [this] {
+            if (!playbackWanted_ && playbackSource_.isEmpty()) setPlaybackSource(QUrl{});
+        });
+        statusBar()->showMessage(tr("Could not play timeline: %1").arg(error), 7000);
+    }
+
+    void finishPlaybackPreview(bool ok) {
+        const auto file = std::exchange(renderingPlaybackFile_, {});
+        if (file != playbackFile()) {
+            QFile::remove(file);
+            if (playbackWanted_ && !closing_) preparePlayback();
+        } else if (!closing_ && playbackWanted_) {
+            if (ok) preparePlayback();
+            else playbackFailed(backendError(playbackJob_));
         }
         operationFinished();
     }
@@ -601,12 +768,14 @@ private:
 
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
-            || exportJob_.state() != QProcess::NotRunning;
+            || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning;
     }
 
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         newButton_->setEnabled(openButton_->isEnabled());
+        playButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
+        playButton_->setText(playingVideo_ ? tr("Pause") : playbackWanted_ ? tr("Cancel") : tr("Play"));
         importButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
@@ -634,6 +803,16 @@ private:
     QProcess load_;
     QProcess previewJob_;
     QProcess exportJob_;
+    QProcess playbackJob_;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QAudioOutput audioOutput_;
+#endif
+    QMediaPlayer player_;
+    QString playbackSource_;
+    QString renderingPlaybackFile_;
+    quint64 projectGeneration_ = 0;
+    bool playbackWanted_ = false;
+    bool playingVideo_ = false;
     QTimer seekTimer_;
     int in_ = -1;
     int out_ = -1;
@@ -664,6 +843,8 @@ private:
     QPushButton *exportButton_;
     QListWidget *mediaList_;
     Preview *preview_;
+    QStackedWidget *previewStack_;
+    QPushButton *playButton_;
     TimelineView *timeline_;
 };
 

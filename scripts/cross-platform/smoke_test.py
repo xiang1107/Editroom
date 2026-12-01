@@ -412,6 +412,31 @@ def verify_range(room, invocation, tool, melt):
     require(result.returncode != 0 and not invalid.exists(), "Empty export range created a file")
 
 
+def verify_playback_preview(room, tool, probe, melt):
+    project = room.with_name("large preview.room")
+    document = json.loads(room.read_text(encoding="utf-8"))
+    document["project"].update(width=1920, height=1080)
+    project.write_text(json.dumps(document), encoding="utf-8")
+    before = project.read_bytes()
+    output = room.with_name("preview-cache.mp4")
+    arguments = [sys.executable, str(PROBE), str(project), "--melt", melt, "--playback-preview", "--render"]
+    subprocess.run([*arguments, str(output)], check=True)
+    details = json.loads(subprocess.check_output(
+        [probe, "-v", "error", "-show_streams", "-of", "json", str(output)]))
+    streams = {stream["codec_type"]: stream for stream in details["streams"]}
+    require((streams["video"]["width"], streams["video"]["height"]) == (960, 540),
+            "Playback preview was not scaled to fit 960 by 540")
+    require(streams["video"]["codec_name"] == "h264" and streams["audio"]["codec_name"] == "aac",
+            "Playback cache lacks standard video or audio")
+    pixels = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-threads", "1", "-")
+    require(len(pixels) == 90 * 3, "Playback cache changed the timeline duration")
+    for index in range(90):
+        verify_pixel(index, pixels[index * 3:index * 3 + 3])
+    verify_audio(tool, output)
+    require(project.read_bytes() == before, "Playback modified the project settings")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="A new directory for the fixture and exports")
@@ -472,6 +497,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_playback_preview(room, tool, probe, melt)
+            print("PASS: 960x540 playback cache, all cut frames and rendered audio")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

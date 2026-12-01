@@ -492,10 +492,19 @@ def timeline_range(timeline, start, end):
     return dict(timeline, frames=end - start, tracks=tracks)
 
 
-def render(timeline, output, melt="melt", seek_frame=None):
+def playback_profile(timeline):
+    width, height = timeline["width"], timeline["height"]
+    scale = min(1, Fraction(960, width), Fraction(540, height))
+    return dict(timeline, width=max(2, 2 * int(width * scale / 2)),
+                height=max(2, 2 * int(height * scale / 2)))
+
+
+def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False):
     if timeline["frames"] == 0:
         raise ValueError("The timeline is empty")
     output = output.resolve()
+    if playback_preview and output.suffix.lower() != ".mp4":
+        raise ValueError("A playback preview requires an MP4 output")
     if seek_frame is not None:
         if not 0 <= seek_frame < timeline["frames"] or output.suffix.lower() != ".png":
             raise ValueError("--frame requires a frame on the timeline and a .png output")
@@ -506,6 +515,9 @@ def render(timeline, output, melt="melt", seek_frame=None):
         encoding = ["f=wav", "vn=1", "acodec=pcm_s16le"]
     else:
         raise ValueError("Output must use the .mp4 or .wav extension")
+    if playback_preview:
+        timeline = playback_profile(timeline)
+        encoding += ["preset=ultrafast", "crf=23", "movflags=+faststart"]
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
     melt = find_tool(melt)
@@ -528,6 +540,8 @@ def main():
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    selection.add_argument("--playback-preview", action="store_true",
+                           help="Render a smaller MP4 for desktop timeline playback")
     selection.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
                            help="Export timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
@@ -544,8 +558,8 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
-    if (args.frame is not None or args.export_range is not None) and args.render is None:
-        parser.error("--frame and --export-range require --render")
+    if (args.frame is not None or args.export_range is not None or args.playback_preview) and args.render is None:
+        parser.error("Frame, range and playback preview options require --render")
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"), (args.trim_tail, "trim-tail"))
     frame_number, operation = next(((position, name) for position, name in edits if position is not None),
                                    (None, None))
@@ -577,7 +591,7 @@ def main():
         if args.render:
             if args.export_range is not None:
                 timeline = timeline_range(timeline, *args.export_range)
-            render(timeline, args.render, args.melt, args.frame)
+            render(timeline, args.render, args.melt, args.frame, args.playback_preview)
             print(args.render)
         else:
             print(json.dumps(timeline, indent=2))
