@@ -80,6 +80,7 @@ private:
 };
 
 struct MediaEntry {
+    QString id;
     QString name;
     QString path;
     int firstFrame;
@@ -113,7 +114,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.documentHash = root.value("documentHash").toString();
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
-        project.media.push_back({asset.value("name").toString(),
+        project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
                                  asset.value("path").toString(), asset.value("firstFrame").toInt(-1),
                                  asset.value("offline").toBool()});
     }
@@ -153,7 +154,8 @@ QString backendError(QProcess &process) {
     return lines.constLast();
 }
 
-enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Undo, Redo };
+enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Relink, Undo, Redo };
+enum MediaItemRole { FirstFrameRole = Qt::UserRole, AssetIdRole, AssetPathRole, AssetOfflineRole };
 
 struct Revision {
     QString filename;
@@ -387,8 +389,22 @@ private:
         connect(importButton_, &QPushButton::clicked, this, [this] { chooseImport(); });
         mediaLayout->addWidget(mediaList_, 1);
         connect(mediaList_, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
-            const int frame = item->data(Qt::UserRole).toInt();
-            if (frame >= 0) seek(frame);
+            if (item->data(AssetOfflineRole).toBool()) {
+                chooseRelink(item);
+            } else {
+                const int frame = item->data(FirstFrameRole).toInt();
+                if (frame >= 0) seek(frame);
+            }
+        });
+        mediaList_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(mediaList_, &QListWidget::customContextMenuRequested, this, [this](const QPoint &point) {
+            auto *item = mediaList_->itemAt(point);
+            if (!item || !openButton_->isEnabled()) return;
+            const auto id = item->data(AssetIdRole).toString();
+            const auto path = item->data(AssetPathRole).toString();
+            QMenu menu(this);
+            auto *relink = menu.addAction(tr("Relink media..."));
+            if (menu.exec(mediaList_->viewport()->mapToGlobal(point)) == relink) chooseRelink(id, path);
         });
         panels->addWidget(media);
 
@@ -550,6 +566,24 @@ private:
         loadProject(LoadMode::Import, target, frames_, arguments);
     }
 
+    void chooseRelink(QListWidgetItem *item) {
+        chooseRelink(item->data(AssetIdRole).toString(), item->data(AssetPathRole).toString());
+    }
+
+    void chooseRelink(const QString &assetId, const QString &oldPath) {
+        if (!openButton_->isEnabled() || assetId.isEmpty()) return;
+        const auto folder = QFileInfo(oldPath).absoluteDir();
+        const auto filename = QFileDialog::getOpenFileName(this, tr("Locate media"),
+            folder.exists() ? folder.absolutePath() : QFileInfo(document_).absolutePath());
+        if (filename.isEmpty()) return;
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) return;
+        statusBar()->showMessage(tr("Relinking media..."));
+        const QStringList arguments{room_, "--relink-media", assetId, filename,
+                                    "--ffprobe", ffprobe_, "--save-copy", target};
+        loadProject(LoadMode::Relink, target, position_, arguments);
+    }
+
     void showTrackMenu(const TimelineTrack &track, const QPoint &position) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         QMenu controls(this);
@@ -630,6 +664,7 @@ private:
             return {opening_, openingFrame_, project.inPoint, project.outPoint};
         case LoadMode::Edit:
         case LoadMode::Import:
+        case LoadMode::Relink:
             undo_.push_back(previous_);
             redo_.clear();
             return {opening_, openingFrame_, previous_.inPoint, previous_.outPoint};
@@ -657,6 +692,7 @@ private:
         case LoadMode::SaveAs: return tr("Could not save project copy");
         case LoadMode::Edit: return tr("Could not save project edit");
         case LoadMode::Import: return tr("Could not import media");
+        case LoadMode::Relink: return tr("Could not relink media");
         case LoadMode::Undo: return tr("Could not undo edit");
         case LoadMode::Redo: return tr("Could not redo edit");
         }
@@ -671,6 +707,7 @@ private:
         case LoadMode::SaveAs: return tr("Saved %1").arg(name);
         case LoadMode::Edit: return tr("Edit applied");
         case LoadMode::Import: return tr("Media imported");
+        case LoadMode::Relink: return tr("Media relinked");
         case LoadMode::Undo: return tr("Undid edit");
         case LoadMode::Redo: return tr("Redid edit");
         }
@@ -714,8 +751,12 @@ private:
             auto *item = new QListWidgetItem(asset.offline ? tr("%1 (offline)").arg(asset.name) : asset.name,
                                              mediaList_);
             if (asset.offline) item->setForeground(QColor("#ebba92"));
-            item->setToolTip(QDir::toNativeSeparators(asset.path));
-            item->setData(Qt::UserRole, asset.firstFrame);
+            const auto path = QDir::toNativeSeparators(asset.path);
+            item->setToolTip(asset.offline ? tr("Double-click to locate this file\n%1").arg(path) : path);
+            item->setData(FirstFrameRole, asset.firstFrame);
+            item->setData(AssetIdRole, asset.id);
+            item->setData(AssetPathRole, asset.path);
+            item->setData(AssetOfflineRole, asset.offline);
         }
         timeline_->setProject(frames_, fps_, project.tracks);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;

@@ -2,7 +2,7 @@
 
 This command-line prototype reads a version 1 `.room` project and renders a basic SDR timeline with MLT. Inspection and rendering read from the project and its media. It supports video and audio cuts, source trims, track ordering, gaps, video track visibility, audio mute and solo, and audio mixing. It reports unsupported active effects such as titles, transitions, speed changes, and custom gain. It exports H.264/AAC MP4, 48 kHz stereo PCM WAV, or a PNG of an individual timeline frame.
 
-Media resolves relative to the project first, then by its original absolute path. Copy the project and media with their relative layout intact. The prototype ignores macOS bookmarks and cached transcodes. Missing source files stay in the library and on the timeline as offline clips. Previews omit their picture and sound. An export that includes offline clips on enabled tracks reports the missing media.
+Media resolves relative to the project first, then by its original absolute path. Copy the project and media with their relative layout intact. The prototype ignores macOS bookmarks and cached transcodes. Missing source files stay in the library and on the timeline as offline clips. Previews omit their picture and sound. An export that includes offline clips on enabled tracks reports the missing media. Double-click an offline item in the Media panel or choose **Relink media** from its context menu. Relinking preserves the asset identity and all clip edits, and requires a replacement that covers the existing clips.
 
 ## Run the smoke test
 

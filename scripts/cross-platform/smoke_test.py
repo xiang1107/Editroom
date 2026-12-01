@@ -611,6 +611,47 @@ def verify_offline_media(room, tool, melt=None):
         verify_audio(tool, safe_range, 1, ((0.15, (False, False)), (0.75, (True, False))))
 
 
+def verify_relink(room, tool, probe, melt):
+    original = room.with_name("offline.room")
+    before = original.read_bytes()
+    saved = json.loads(before)
+    asset = saved["project"]["assets"][1]
+    media = room.parent / "media & clips"
+    replacement = media / "green then blue.mp4"
+    destination = room.parent / "project backups" / "relinked.room"
+    args = [sys.executable, str(PROBE)]
+    operation = [*args, str(original), "--ffprobe", probe, "--relink-media", asset["id"].lower()]
+    plan = json.loads(subprocess.check_output([*operation, str(replacement), "--save-copy", str(destination)],
+                                              encoding="utf-8"))
+    updated = json.loads(destination.read_text(encoding="utf-8"))["project"]
+    linked = updated["assets"][1]
+    require(linked["id"] == asset["id"] and linked["name"] == asset["name"]
+            and linked["relativePath"] == "../media & clips/green then blue.mp4"
+            and "playablePath" not in linked, "Relink did not preserve identity or update source metadata")
+    require(updated["clips"] == saved["project"]["clips"] and not plan["offlineClips"]
+            and original.read_bytes() == before, "Relink changed the timeline or input")
+    output = destination.with_suffix(".mp4")
+    subprocess.run([*args, str(destination), "--render", str(output), "--melt", melt], check=True)
+    verify_video(tool, probe, output)
+    verify_audio(tool, output)
+
+    short = media / "short relink.mp4"
+    ffmpeg(tool, "-i", str(replacement), "-t", "0.5", "-c:v", "copy", str(short))
+    invalid = room.with_name("invalid-relink.room")
+    for source, expected in ((media / "high.wav", b"must be video"), (short, b"too short")):
+        failure = subprocess.run([*operation, str(source), "--save-copy", str(invalid)], capture_output=True)
+        require(failure.returncode != 0 and expected in failure.stderr and not invalid.exists(),
+                "An incompatible relink published a project")
+    audio_source = room.with_name("missing-linked-audio.room")
+    saved["project"]["clips"][2]["assetID"] = asset["id"]
+    asset["hasAudio"] = True
+    audio_source.write_text(json.dumps(saved), encoding="utf-8")
+    failure = subprocess.run([*args, str(audio_source), "--ffprobe", probe, "--relink-media", asset["id"],
+                              str(replacement), "--save-copy", str(invalid)], capture_output=True)
+    require(failure.returncode != 0 and b"needs an audio stream" in failure.stderr and not invalid.exists(),
+            "Relink accepted a video with a missing linked audio stream")
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -727,6 +768,8 @@ def main():
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
             verify_playback_preview(room, tool, probe, melt)
             print("PASS: 960x540 playback cache, all cut frames and rendered audio")
+            verify_relink(room, tool, probe, melt)
+            print("PASS: relink restores export and rejects incompatible or too-short sources")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

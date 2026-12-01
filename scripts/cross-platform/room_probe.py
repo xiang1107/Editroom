@@ -423,6 +423,42 @@ def make_media_clip(asset, kind, track_id, start, duration):
                           color=dict(r=1, g=1, b=1, a=1), x=0.5, y=0.5))
 
 
+def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    key = asset_id.lower()
+    asset = next((entry for entry in project["assets"] if entry["id"].lower() == key), None)
+    if asset is None:
+        raise ValueError("The selected asset is no longer in the project")
+    replacement = replacement.resolve()
+    if not replacement.is_file():
+        raise ValueError(f"Media file does not exist: {replacement}")
+    fresh = probe_source(find_tool(ffprobe), replacement)
+    if fresh["kind"] != asset["kind"]:
+        raise ValueError(f"The replacement must be {asset['kind']} media")
+    clips = [clip for clip in project["clips"] if (clip.get("assetID") or "").lower() == key]
+    if any(clip["kind"] == "audio" for clip in clips) and not fresh["hasAudio"]:
+        raise ValueError("The replacement needs an audio stream for existing clips")
+    duration = Fraction(str(fresh["duration"]))
+    tolerance = Fraction(1, 1_000_000)
+    for clip in clips:
+        if clip.get("ramp") or clip.get("reversed") or clip.get("reversedFrom"):
+            required = Fraction(str(asset["duration"]))
+        else:
+            required = Fraction(str(clip.get("sourceStart", 0)))
+            if not clip.get("freeze"):
+                required += Fraction(str(clip["duration"])) * Fraction(str(clip.get("speed", 1)))
+        if required > duration + tolerance:
+            raise ValueError("The replacement is too short for an existing timeline clip")
+
+    for key in ("path", "duration", "width", "height", "fps", "hasAudio"):
+        asset[key] = fresh[key]
+    for key in ("relativePath", "playablePath", "bookmark"):
+        asset.pop(key, None)
+    return write_project_copy(saved, room, destination)
+
+
 def append_media_copy(room, destination, files, ffprobe):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -685,6 +721,8 @@ def main():
                         help="Open into a working copy and report the original file hash")
     parser.add_argument("--expected-hash", help="Original file hash required for --replace-project")
     parser.add_argument("--report-document-hash", action="store_true", help=argparse.SUPPRESS)
+    edits.add_argument("--relink-media", nargs=2, metavar=("ASSET", "FILE"),
+                       help="Relink an existing media asset to a local file")
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
                        help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
@@ -715,6 +753,8 @@ def main():
         operation = "append"
     if args.track_setting:
         operation = "track"
+    if args.relink_media:
+        operation = "relink"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
@@ -728,7 +768,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink"):
         parser.error("--selected-clip requires a clip edit")
     if operation in ("trim-head", "trim-tail", "delete", "move") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
@@ -747,6 +787,9 @@ def main():
             timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
+        elif args.relink_media:
+            asset_id, replacement = args.relink_media
+            timeline = relink_media_copy(room, args.save_copy.resolve(), asset_id, Path(replacement), args.ffprobe)
         elif args.track_setting:
             track_id, setting, state = args.track_setting
             if state not in ("on", "off"):
