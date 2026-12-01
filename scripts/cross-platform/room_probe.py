@@ -40,15 +40,55 @@ def frame(seconds, fps):
     return int(time * fps + Fraction(1, 2))
 
 
+FADE_CURVES = ("linear", "easeIn", "easeOut", "smooth")
+
+
+def fade_factor(progress, curve):
+    x = f"clip({progress},0,1)"
+    if curve == "easeIn":
+        return f"pow({x},3)"
+    if curve == "easeOut":
+        return f"1-pow(1-{x},3)"
+    if curve == "smooth":
+        return f"pow({x},2)*(3-2*{x})"
+    return x
+
+
+def audio_volume_options(clip):
+    gain = clip.get("gainDB", 0)
+    fades = clip.get("audioFades")
+    if not fades:
+        return {"av.volume": f"{gain}dB"} if gain else {}
+    start, end, fade_in, in_curve, fade_out, out_curve = fades
+    factors = []
+    if fade_in:
+        factors.append(fade_factor(f"(t-{start})/{fade_in}", in_curve))
+    if fade_out:
+        factors.append(fade_factor(f"({end}-t)/{fade_out}", out_curve))
+    envelope = f"min({factors[0]},{factors[1]})" if len(factors) == 2 else factors[0]
+    return {"position": "source", "av.eval": "frame",
+            "av.volume": f"pow(10,{gain}/20)*({envelope})"}
+
+
+def limit_fades(clip):
+    duration = clip["duration"]
+    fade_in = min(max(0, clip.get("fadeIn", 0)), duration)
+    fade_out = min(max(0, clip.get("fadeOut", 0)), duration - fade_in)
+    if "fadeIn" in clip or fade_in:
+        clip["fadeIn"] = fade_in
+    if "fadeOut" in clip or fade_out:
+        clip["fadeOut"] = fade_out
+
+
 def validate_clip(clip, kind):
     if clip["kind"] != kind:
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
                               "voiceIsolation"))
-    defaults.update(freeze=False, reversed=False, speed=1, fadeIn=0, fadeOut=0)
+    defaults.update(freeze=False, reversed=False, speed=1)
     if kind != "audio":
-        defaults["gainDB"] = 0
+        defaults.update(gainDB=0, fadeIn=0, fadeOut=0)
     for key, default in defaults.items():
         value = clip.get(key)
         if value is not None and value != default:
@@ -116,7 +156,11 @@ def load_timeline(room, saved=None):
             shown = dict(name=media["name"], path=media["path"], offline=media["offline"])
         else:
             shown = dict(name=(clip.get("text") or {}).get("string", clip["kind"]), path="", offline=False)
-        shown.update(id=clip["id"], start=start, end=end, gainDB=clip.get("gainDB", 0))
+        shown.update(id=clip["id"], start=start, end=end, duration=clip["duration"],
+                     gainDB=clip.get("gainDB", 0),
+                     fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
+                     fadeInCurve=clip.get("fadeInCurve") or "linear",
+                     fadeOutCurve=clip.get("fadeOutCurve") or "linear")
         display_tracks[track_id]["clips"].append(shown)
         if not enabled:
             continue
@@ -138,6 +182,12 @@ def load_timeline(room, saved=None):
                     raise ValueError(f"Audio clip {clip['id']} or its track has invalid gain")
                 if gain:
                     entry["gainDB"] = gain
+                fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
+                if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
+                    raise ValueError(f"Audio clip {clip['id']} uses an invalid fade duration")
+                if fade_in or fade_out:
+                    entry["audioFades"] = (float(source / fps), float((source + end - start) / fps),
+                                           fade_in, shown["fadeInCurve"], fade_out, shown["fadeOutCurve"])
             entries.append(entry)
 
     active_tracks = []
@@ -240,12 +290,14 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
         validate_clip(clip, clip["kind"])
         if operation == "trim-tail":
             clip["duration"] = float(cut - start)
+            limit_fades(clip)
             continue
         source_frame = frame(clip["sourceStart"], fps)
         right_edge = dict(start=float(cut), duration=float(end - cut),
                           sourceStart=float((source_frame + frame_number - frame(start, fps)) / fps))
         if operation == "trim-head":
             clip.update(right_edge)
+            limit_fades(clip)
             continue
         right = dict(clip, id=new_id(), **right_edge)
         link = clip.get("linkID")
@@ -255,6 +307,12 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
                 new_links[key] = new_id()
             right["linkID"] = new_links[key]
         clip["duration"] = float(cut - start)
+        if clip.get("fadeOut"):
+            clip["fadeOut"] = 0
+        if right.get("fadeIn"):
+            right["fadeIn"] = 0
+        limit_fades(clip)
+        limit_fades(right)
         right_clips.append(right)
 
     project["clips"].extend(right_clips)
@@ -300,16 +358,36 @@ def edit_gain(value):
     return round(gain, 1)
 
 
+def editable_audio_clip(project, clip_id):
+    selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
+    if selected is None or selected["kind"] != "audio":
+        raise ValueError("Select an audio clip to edit")
+    if selected["trackID"].lower() in locked_tracks(project):
+        raise ValueError("The selected clip is on a locked track")
+    return selected
+
+
 def clip_gain_copy(room, destination, clip_id, gain):
     validate_copy_path(destination)
     saved = read_room(room)
-    project = saved["project"]
-    selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
-    if selected is None or selected["kind"] != "audio":
-        raise ValueError("Select an audio clip to change its gain")
-    if selected["trackID"].lower() in locked_tracks(project):
-        raise ValueError("The selected clip is on a locked track")
-    selected["gainDB"] = gain
+    editable_audio_clip(saved["project"], clip_id)["gainDB"] = gain
+    return write_project_copy(saved, room, destination)
+
+
+def clip_fades_copy(room, destination, clip_id, fade_options):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    selected = editable_audio_clip(saved["project"], clip_id)
+    fade_in, in_curve, fade_out, out_curve = fade_options
+    values = [float(fade_in), float(fade_out)]
+    if any(not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError("Fade durations must be finite and nonnegative")
+    if sum(values) > selected["duration"] + 1e-6:
+        raise ValueError("The fades are longer than the selected clip")
+    if in_curve not in FADE_CURVES or out_curve not in FADE_CURVES:
+        raise ValueError("Unknown fade curve")
+    selected.update(fadeIn=values[0], fadeInCurve=in_curve, fadeOut=values[1], fadeOutCurve=out_curve)
+    limit_fades(selected)
     return write_project_copy(saved, room, destination)
 
 
@@ -682,9 +760,10 @@ def write_mlt(timeline, destination):
         for index, clip in enumerate(track["clips"]):
             chain = ET.SubElement(root, "chain", id=f"source{number}_{index}")
             properties(chain, mlt_service="avformat", resource=clip["path"])
-            if clip.get("gainDB"):
+            options = audio_volume_options(clip)
+            if options:
                 volume = ET.SubElement(chain, "filter")
-                properties(volume, mlt_service="avfilter.volume", **{"av.volume": f"{clip['gainDB']}dB"})
+                properties(volume, mlt_service="avfilter.volume", **options)
         playlist = ET.SubElement(root, "playlist", id=f"track{number}")
         position = 0
         for index, clip in enumerate(track["clips"]):
@@ -803,6 +882,8 @@ def main():
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
+    edits.add_argument("--audio-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
+                       help="Set both fades for the selected audio clip")
     edits.add_argument("--add-track", choices=("video", "audio"), help="Add a blank track")
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
@@ -834,6 +915,8 @@ def main():
         operation = "relink"
     if args.clip_gain is not None:
         operation = "clip-gain"
+    if args.audio_fades is not None:
+        operation = "audio-fades"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
@@ -851,7 +934,7 @@ def main():
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -885,6 +968,8 @@ def main():
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
         elif operation == "clip-gain":
             timeline = clip_gain_copy(room, args.save_copy.resolve(), args.selected_clip, edit_gain(args.clip_gain))
+        elif operation == "audio-fades":
+            timeline = clip_fades_copy(room, args.save_copy.resolve(), args.selected_clip, args.audio_fades)
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
         elif deleting:

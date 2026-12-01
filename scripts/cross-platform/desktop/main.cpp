@@ -7,11 +7,16 @@
 #include <QMediaDevices>
 #endif
 #include <QCloseEvent>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -135,7 +140,9 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
             track.clips.push_back({clip.value("start").toInt(), clip.value("end").toInt(),
                                    clip.value("id").toString(), clip.value("name").toString(),
                                    clip.value("offline").toBool(),
-                                   clip.value("gainDB").toDouble()});
+                                   clip.value("gainDB").toDouble(), clip.value("duration").toDouble(),
+                                   clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
+                                   clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -310,6 +317,8 @@ private:
         moveAction_->setObjectName("moveClipToPlayhead");
         clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
         clipGainAction_->setObjectName("setAudioClipGain");
+        audioFadesAction_ = edit->addAction(tr("Set audio fades..."), this, [this] { setAudioFades(); });
+        audioFadesAction_->setObjectName("setAudioFades");
 
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
@@ -606,6 +615,56 @@ private:
         const auto previousGain = clip->gain;
         const auto value = askGain(tr("Audio clip gain"), previousGain);
         if (value) applyTimelineEdit({"--clip-gain", *value, "--selected-clip", clipId});
+    }
+
+    void setAudioFades() {
+        const auto *clip = timeline_->selectedAudioClip();
+        if (!audioFadesAction_->isEnabled() || !clip) return;
+        const auto selected = *clip;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Audio fades"));
+        auto *layout = new QFormLayout(&dialog);
+        auto addFade = [&](const QString &label, double seconds, const QString &curve, const char *name) {
+            auto *length = new QDoubleSpinBox;
+            length->setObjectName(name);
+            length->setDecimals(3);
+            length->setRange(0, std::floor(selected.duration * 1000) / 1000);
+            length->setSingleStep(0.1);
+            length->setSuffix(tr(" s"));
+            length->setValue(seconds);
+            auto *shape = new QComboBox;
+            shape->addItem(tr("Linear"), "linear");
+            shape->addItem(tr("Exponential"), "easeIn");
+            shape->addItem(tr("Logarithmic"), "easeOut");
+            shape->addItem(tr("S-Curve"), "smooth");
+            shape->setCurrentIndex(std::max(0, shape->findData(curve)));
+            auto *row = new QHBoxLayout;
+            row->addWidget(length);
+            row->addWidget(shape, 1);
+            layout->addRow(label, row);
+            return std::make_pair(length, shape);
+        };
+        const auto [in, inCurve] = addFade(tr("Fade in"), selected.fadeIn, selected.fadeInCurve, "fadeInSeconds");
+        const auto [out, outCurve] = addFade(tr("Fade out"), selected.fadeOut, selected.fadeOutCurve, "fadeOutSeconds");
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto *message = new QLabel(tr("The two fades must fit within the clip."));
+        auto update = [&] {
+            const bool fits = in->value() + out->value() <= selected.duration + 1e-6;
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(fits);
+            message->setVisible(!fits);
+        };
+        connect(in, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, update);
+        connect(out, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, update);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addRow(message);
+        layout->addRow(buttons);
+        update();
+        if (dialog.exec() != QDialog::Accepted) return;
+        const auto decimal = [](double seconds) { return QString::number(seconds, 'f', 3); };
+        applyTimelineEdit({"--audio-fades", decimal(in->value()), inCurve->currentData().toString(),
+                           decimal(out->value()), outCurve->currentData().toString(),
+                           "--selected-clip", selected.id});
     }
 
     std::optional<QString> askGain(const QString &title, double previousGain) {
@@ -1088,6 +1147,7 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedAudioClip());
+        audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
         addAudioTrack_->setEnabled(saveAsAction_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
@@ -1154,6 +1214,7 @@ private:
     QAction *redoAction_;
     QAction *moveAction_;
     QAction *clipGainAction_;
+    QAction *audioFadesAction_;
     QAction *addVideoTrack_;
     QAction *addAudioTrack_;
     QLabel *projectName_;

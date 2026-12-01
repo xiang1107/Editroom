@@ -639,6 +639,53 @@ def verify_clip_gain(room, tool, melt):
             "Clip gain changed the other track")
 
 
+def verify_audio_fades(room, tool, melt):
+    document = json.loads(room.read_text(encoding="utf-8"))
+    clip = document["project"]["clips"][2]
+    clip["sourceStart"] = 0.3
+    source = room.with_name("fades-source.room")
+    source.write_text(json.dumps(document), encoding="utf-8")
+    destination = room.with_name("audio-fades.room")
+    args = [sys.executable, str(PROBE)]
+    edit = [*args, str(source), "--selected-clip", clip["id"]]
+    subprocess.run([*edit, "--audio-fades", "0.5", "linear", "0.5", "smooth",
+                    "--save-copy", str(destination)], check=True, capture_output=True)
+    saved = json.loads(destination.read_text(encoding="utf-8"))["project"]["clips"]
+    require(saved[2] == dict(clip, fadeIn=0.5, fadeInCurve="linear", fadeOut=0.5, fadeOutCurve="smooth"),
+            "Fade edit did not preserve the clip or curves")
+    rejected = room.with_name("bad-audio-fades.room")
+    result = subprocess.run([*edit, "--audio-fades", "1", "linear", "1", "smooth",
+                             "--save-copy", str(rejected)], capture_output=True)
+    require(result.returncode != 0 and not rejected.exists(), "An oversized fade was accepted")
+
+    split = room.with_name("split-audio-fades.room")
+    subprocess.run([*args, str(destination), "--selected-clip", clip["id"], "--split-frame", "39",
+                    "--save-copy", str(split)], check=True, capture_output=True)
+    changes = json.loads(split.read_text(encoding="utf-8"))["project"]["clips"]
+    require(changes[2]["fadeIn"] == 0.5 and changes[2]["fadeOut"] == 0
+            and changes[-1]["fadeIn"] == 0 and changes[-1]["fadeOut"] == 0.5,
+            "Splitting did not keep fades at the original outer edges")
+
+    for project in (source, destination):
+        subprocess.run([*args, str(project), "--render", str(project.with_suffix(".wav")), "--melt", melt],
+                       check=True)
+    reference = mono_samples(tool, source.with_suffix(".wav"))
+    faded = mono_samples(tool, destination.with_suffix(".wav"))
+    for seconds, expected in ((0.6, 0.27), (1.15, 1), (1.7, 0.55), (1.88, 0.05)):
+        ratio = tone_amplitude(faded, seconds, 440) / tone_amplitude(reference, seconds, 440)
+        require(abs(ratio - expected) < 0.09, f"Unexpected fade ratio {ratio:.3f} at {seconds}s")
+    ratio = tone_amplitude(faded, 1.7, 880) / tone_amplitude(reference, 1.7, 880)
+    require(abs(ratio - 1) < 0.02, "Fade on one clip changed a different track")
+    marked = room.with_name("cropped-audio-fades.wav")
+    subprocess.run([*args, str(destination), "--render", str(marked), "--export-range", "18", "57",
+                    "--melt", melt], check=True)
+    middle = mono_samples(tool, marked)
+    for seconds in (0, 0.55, 1.1):
+        require(abs(tone_amplitude(middle, seconds, 440) -
+                    tone_amplitude(faded, seconds + 0.6, 440)) < 35,
+                "Export range restarted a fade at its crop boundary")
+
+
 def verify_track_structure(room):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -887,6 +934,8 @@ def main():
             print("PASS: per-track dB gain measured against an unchanged track")
             verify_clip_gain(room, tool, melt)
             print("PASS: selected clip dB gain combines with track gain without changing other clips")
+            verify_audio_fades(room, tool, melt)
+            print("PASS: audio fade curves, nonzero source trims, splits and marked ranges")
             for index in (29, 30, 60, 75):
                 still = room.with_name(f"frame-{index}.png")
                 subprocess.run([*invocation, "--render", str(still), "--frame", str(index),

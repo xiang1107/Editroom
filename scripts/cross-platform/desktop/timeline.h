@@ -14,6 +14,11 @@ struct TimelineClip {
     QString name;
     bool offline;
     double gain;
+    double duration;
+    double fadeIn;
+    double fadeOut;
+    QString fadeInCurve;
+    QString fadeOutCurve;
 };
 
 struct TimelineTrack {
