@@ -1,9 +1,11 @@
 """Read and render a basic Editroom timeline with MLT's melt command."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from fractions import Fraction
@@ -439,8 +441,20 @@ def new_project(destination):
     return write_room(dict(version=1, project=project), destination)
 
 
-def save_project_as(room, destination, in_frame=None, out_frame=None):
+def working_copy(room, destination):
     validate_copy_path(destination)
+    data = room.read_bytes()
+    saved = json.loads(data.decode("utf-8-sig"))
+    result = write_project_copy(saved, room, destination)
+    return dict(result, documentHash=sha256(data).hexdigest())
+
+
+def save_project_as(room, destination, in_frame=None, out_frame=None, *,
+                    expected_hash=None, report_hash=False):
+    if expected_hash is None:
+        validate_copy_path(destination)
+    elif destination.suffix.lower() not in (".room", ".cutplay"):
+        raise ValueError("The project must have a .room or .cutplay extension")
     saved = read_room(room)
     timeline = load_timeline(room, saved)
     project = saved["project"]
@@ -452,20 +466,33 @@ def save_project_as(room, destination, in_frame=None, out_frame=None):
             if not 0 <= position <= timeline["frames"]:
                 raise ValueError(f"{key} must be within the timeline")
             project[key] = float(position / fps)
-    return write_project_copy(saved, room, destination)
+    return write_project_copy(saved, room, destination, expected_hash=expected_hash,
+                              report_hash=report_hash)
 
 
-def write_project_copy(saved, room, destination):
+def write_project_copy(saved, room, destination, *, expected_hash=None, report_hash=False):
     rebase_media(saved["project"], room.parent, destination.parent)
-    return write_room(saved, destination)
+    return write_room(saved, destination, expected_hash=expected_hash, report_hash=report_hash)
 
 
-def write_room(saved, destination):
+def write_room(saved, destination, *, expected_hash=None, report_hash=False):
     result = load_timeline(destination, saved)
+    data = (json.dumps(saved, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     with TemporaryDirectory(prefix="editroom-", dir=destination.parent) as working:
         temporary = Path(working) / "project.room"
-        temporary.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        publish_new_file(temporary, destination)
+        temporary.write_bytes(data)
+        if expected_hash is None:
+            publish_new_file(temporary, destination)
+        else:
+            # Check the file immediately before replacing it. Changes made by another editor are
+            # left in place so the working edit can be saved under a different name.
+            mode = stat.S_IMODE(destination.stat().st_mode)
+            temporary.chmod(mode)
+            if sha256(destination.read_bytes()).hexdigest() != expected_hash:
+                raise ValueError(f"Project changed on disk: {destination}. Use Save As to keep your edits.")
+            os.replace(temporary, destination)
+    if report_hash:
+        result["documentHash"] = sha256(data).hexdigest()
     return result
 
 
@@ -605,6 +632,11 @@ def main():
     edits = parser.add_mutually_exclusive_group()
     edits.add_argument("--new", action="store_true", help="Create a blank project at the given .room path")
     edits.add_argument("--copy-project", type=Path, metavar="FILE", help="Save the project as a new .room file")
+    edits.add_argument("--replace-project", type=Path, metavar="FILE", help="Save over an unchanged project")
+    parser.add_argument("--workspace-copy", type=Path, metavar="FILE",
+                        help="Open into a working copy and report the original file hash")
+    parser.add_argument("--expected-hash", help="Original file hash required for --replace-project")
+    parser.add_argument("--report-document-hash", action="store_true", help=argparse.SUPPRESS)
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
                        help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
@@ -633,10 +665,15 @@ def main():
         operation = "append"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
-    if args.copy_project is not None and args.render is not None:
-        parser.error("--copy-project cannot be combined with --render")
-    if (args.in_frame is not None or args.out_frame is not None) and args.copy_project is None:
-        parser.error("--in-frame and --out-frame require --copy-project")
+    saving = args.copy_project is not None or args.replace_project is not None
+    if saving and (args.render is not None or args.workspace_copy is not None):
+        parser.error("Project saving cannot be combined with rendering or opening a working copy")
+    if (args.replace_project is None) != (args.expected_hash is None):
+        parser.error("--replace-project and --expected-hash must be supplied together")
+    if (args.in_frame is not None or args.out_frame is not None) and not saving:
+        parser.error("--in-frame and --out-frame require project saving")
+    if args.workspace_copy is not None and (operation is not None or args.render is not None):
+        parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "append"):
@@ -647,8 +684,15 @@ def main():
         room = args.room.resolve()
         if args.new:
             timeline = new_project(room)
-        elif args.copy_project is not None:
-            timeline = save_project_as(room, args.copy_project.resolve(), args.in_frame, args.out_frame)
+            if args.workspace_copy is not None:
+                timeline = working_copy(room, args.workspace_copy.resolve())
+        elif saving:
+            destination = (args.copy_project if args.copy_project is not None else args.replace_project).resolve()
+            timeline = save_project_as(room, destination, args.in_frame, args.out_frame,
+                                       expected_hash=args.expected_hash,
+                                       report_hash=args.report_document_hash or args.replace_project is not None)
+        elif args.workspace_copy is not None:
+            timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
         elif operation == "move":

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from hashlib import sha256
 import math
 import struct
 import subprocess
@@ -137,6 +138,45 @@ def verify_save_as(room, invocation):
     rejected = subprocess.run([*invocation, "--copy-project", str(invalid), "--out-frame", "91"],
                               capture_output=True)
     require(rejected.returncode != 0 and not invalid.exists(), "Save As stored a point outside the timeline")
+
+
+def verify_workspace_save(room):
+    document = room.with_name("session.cutplay")
+    original = room.read_bytes()
+    document.write_bytes(original)
+    work_dir = room.parent / "workspace"
+    work_dir.mkdir()
+    working = work_dir / "revision.room"
+    args = [sys.executable, str(PROBE)]
+    opened = json.loads(subprocess.check_output([*args, str(document), "--workspace-copy", str(working)],
+                                                encoding="utf-8"))
+    require(opened["documentHash"] == sha256(original).hexdigest(), "Workspace hash differs from original")
+    require(document.read_bytes() == original, "Opening a working copy modified the original project")
+    temp = working.read_bytes()
+    require(json.loads(temp)["project"]["assets"][0]["relativePath"] == "../media & clips/red.mp4",
+            "The workspace could not resolve the media")
+    save = [*args, str(working), "--replace-project", str(document),
+            "--expected-hash", opened["documentHash"], "--in-frame", "36", "--out-frame", "-1"]
+    info = json.loads(subprocess.check_output(save, encoding="utf-8"))
+    after = document.read_bytes()
+    require(after != original and working.read_bytes() == temp and room.read_bytes() == original,
+            "Saving did not isolate the working revision from the documents")
+    require(info["documentHash"] == sha256(after).hexdigest() and info["inPoint"] == 36,
+            "Saved data or its hash is incorrect")
+    require(json.loads(after)["project"]["assets"][0]["relativePath"] == "media & clips/red.mp4",
+            "Saving to the original directory broke relative media links")
+    require(json.loads(subprocess.check_output([*args, str(document)], encoding="utf-8"))["inPoint"] == 36,
+            "Saved legacy .cutplay could not be opened")
+
+    external = after + b"\n"
+    document.write_bytes(external)
+    save[save.index("--expected-hash") + 1] = info["documentHash"]
+    blocked = subprocess.run(save, capture_output=True)
+    require(blocked.returncode != 0 and b"changed on disk" in blocked.stderr and document.read_bytes() == external,
+            "Save overwrote external changes")
+    document.unlink()
+    blocked = subprocess.run(save, capture_output=True)
+    require(blocked.returncode != 0 and not document.exists(), "Save unexpectedly recreated a removed project")
 
 
 def verify_split(room, invocation):
@@ -543,6 +583,8 @@ def main():
         print(f"PASS: project parsing, source trim and relative media links ({room})", flush=True)
         verify_save_as(room, invocation)
         print("PASS: Save As retains mark positions, media relinking and source project", flush=True)
+        verify_workspace_save(room)
+        print("PASS: isolated working copy and atomic save with external change protection", flush=True)
         split = verify_split(room, invocation)
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
