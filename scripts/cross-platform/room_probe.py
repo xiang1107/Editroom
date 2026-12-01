@@ -3,6 +3,7 @@
 import argparse
 from hashlib import sha256
 import json
+import math
 import os
 import shutil
 import stat
@@ -91,7 +92,8 @@ def load_timeline(room, saved=None):
             display_tracks[track_id] = dict(id=track["id"], kind=kind, number=number, enabled=bool(enabled),
                                             removable=len(entries) > 1 and not track.get("locked"),
                                             locked=bool(track.get("locked")), hidden=bool(track.get("hidden")),
-                                            muted=bool(track.get("muted")), solo=bool(track.get("solo")), clips=[])
+                                            muted=bool(track.get("muted")), solo=bool(track.get("solo")),
+                                            gainDB=track.get("gainDB", 0), clips=[])
 
     length = 0
     for clip in project["clips"]:
@@ -117,8 +119,8 @@ def load_timeline(room, saved=None):
         if not enabled:
             continue
         validate_clip(clip, kind)
-        if kind == "audio" and (track.get("gainDB", 0) or track.get("duckUnder")):
-            raise ValueError(f"Audio track {track['id']} uses gain or ducking")
+        if kind == "audio" and track.get("duckUnder"):
+            raise ValueError(f"Audio track {track['id']} uses ducking")
         if asset is None:
             raise ValueError(f"Clip {clip['id']} references a missing asset")
         source = frame(clip["sourceStart"], fps)
@@ -127,7 +129,14 @@ def load_timeline(room, saved=None):
         if shown["offline"]:
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
         else:
-            entries.append(dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"]))
+            entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
+            if kind == "audio":
+                gain = float(track.get("gainDB", 0))
+                if not math.isfinite(gain):
+                    raise ValueError(f"Audio track {track['id']} uses invalid gain")
+                if gain:
+                    entry["gainDB"] = gain
+            entries.append(entry)
 
     active_tracks = []
     for kind, number, _, track, entries in tracks.values():
@@ -282,17 +291,24 @@ def track_structure_copy(room, destination, *, kind=None, track_to_remove=None):
     raise ValueError(f"Track does not exist: {track_to_remove}")
 
 
-def track_setting_copy(room, destination, track_id, setting, enabled):
+def edit_gain(value):
+    gain = float(value)
+    if not -60 <= gain <= 12:
+        raise ValueError("Audio gain must be between -60 and +12 dB")
+    return round(gain, 1)
+
+
+def track_setting_copy(room, destination, track_id, setting, value):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
-    for kind, choices in (("video", ("hidden",)), ("audio", ("muted", "solo"))):
+    for kind, choices in (("video", ("hidden",)), ("audio", ("muted", "solo", "gainDB"))):
         for track in project[kind + "Tracks"]:
             if track["id"].lower() != track_id.lower():
                 continue
             if setting != "locked" and setting not in choices:
                 raise ValueError(f"The {setting} setting is unavailable on a {kind} track")
-            track[setting] = enabled
+            track[setting] = value
             return write_project_copy(saved, room, destination)
     raise ValueError(f"Track does not exist: {track_id}")
 
@@ -446,7 +462,7 @@ def append_track(project, kind):
         if kind == "video" and not track.get("hidden"):
             return track["id"]
         if kind == "audio" and not track.get("muted") and (not solo or track.get("solo")):
-            if not track.get("gainDB", 0) and not track.get("duckUnder"):
+            if not track.get("duckUnder"):
                 return track["id"]
     track = new_track(kind)
     track["solo"] = solo
@@ -651,6 +667,9 @@ def write_mlt(timeline, destination):
         for index, clip in enumerate(track["clips"]):
             chain = ET.SubElement(root, "chain", id=f"source{number}_{index}")
             properties(chain, mlt_service="avformat", resource=clip["path"])
+            if clip.get("gainDB"):
+                volume = ET.SubElement(chain, "filter")
+                properties(volume, mlt_service="avfilter.volume", **{"av.volume": f"{clip['gainDB']}dB"})
         playlist = ET.SubElement(root, "playlist", id=f"track{number}")
         position = 0
         for index, clip in enumerate(track["clips"]):
@@ -771,7 +790,7 @@ def main():
     edits.add_argument("--add-track", choices=("video", "audio"), help="Add a blank track")
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
-                       help="Set hidden, muted, solo or locked to on or off for a track")
+                       help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
@@ -839,9 +858,13 @@ def main():
                                             track_to_remove=args.remove_track)
         elif args.track_setting:
             track_id, setting, state = args.track_setting
-            if state not in ("on", "off"):
+            if setting == "gainDB":
+                value = edit_gain(state)
+            elif state in ("on", "off"):
+                value = state == "on"
+            else:
                 raise ValueError("Track state must be on or off")
-            timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, state == "on")
+            timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
         elif deleting:

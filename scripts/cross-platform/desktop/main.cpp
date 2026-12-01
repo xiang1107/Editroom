@@ -13,6 +13,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -126,7 +127,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                             source.value("removable").toBool(),
                             source.value("enabled").toBool(), source.value("hidden").toBool(),
                             source.value("muted").toBool(), source.value("solo").toBool(),
-                            source.value("id").toString(), {}};
+                            source.value("id").toString(), source.value("gainDB").toDouble(), {}};
         const auto clips = source.value("clips").toArray();
         for (const auto &value : clips) {
             const auto clip = value.toObject();
@@ -617,11 +618,14 @@ private:
             action->setData(QString::fromLatin1(field));
         };
         const auto trackId = track.id;
+        QAction *gain = nullptr;
+        const auto currentGain = track.gain;
         if (track.video) {
             addToggle(tr("Hide video track"), "hidden", track.hidden);
         } else {
             addToggle(tr("Mute audio track"), "muted", track.muted);
             addToggle(tr("Solo audio track"), "solo", track.solo);
+            gain = controls.addAction(tr("Track gain (%1 dB)...").arg(currentGain, 0, 'f', 1));
         }
         controls.addSeparator();
         addToggle(tr("Lock track"), "locked", track.locked);
@@ -632,7 +636,13 @@ private:
         const auto name = QString("%1%2").arg(track.video ? "V" : "A").arg(track.number);
         const auto *action = controls.exec(position);
         if (!action || !openButton_->isEnabled()) return;
-        if (action == remove) {
+        if (action == gain) {
+            bool ok = false;
+            const auto value = QInputDialog::getDouble(this, tr("Track gain"), tr("Gain (dB)"),
+                                                        currentGain, -60, 12, 1, &ok);
+            if (ok && value != currentGain)
+                applyTrackEdit({"--track-setting", trackId, "gainDB", QString::number(value, 'f', 1)});
+        } else if (action == remove) {
             if (count && QMessageBox::question(this, tr("Remove track"),
                     tr("Remove %1 and its %n clip(s)?", nullptr, count).arg(name)) != QMessageBox::Yes) return;
             applyTrackEdit({"--remove-track", trackId});

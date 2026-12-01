@@ -295,27 +295,35 @@ def verify_video(ffmpeg_tool, ffprobe_tool, output):
         verify_pixel(index, pixels[index * 3:index * 3 + 3])
 
 
+def mono_samples(tool, output):
+    raw = ffmpeg(tool, "-i", str(output), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                 "-f", "s16le", "-")
+    return [sample for sample, in struct.iter_unpack("<h", raw)]
+
+
+def tone_amplitude(samples, start, frequency):
+    begin = round(start * SAMPLE_RATE)
+    window = samples[begin:begin + SAMPLE_RATE // 10]
+    phase = 2 * math.pi * frequency / SAMPLE_RATE
+    real = sum(sample * math.cos(index * phase) for index, sample in enumerate(window))
+    imag = sum(sample * math.sin(index * phase) for index, sample in enumerate(window))
+    return 2 * math.hypot(real, imag) / len(window)
+
+
 def verify_audio(tool, output, seconds=3, expected_tones=None):
     if output.suffix == ".wav":
         with wave.open(str(output), "rb") as wav:
             require((wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes())
                     == (2, 2, SAMPLE_RATE, seconds * SAMPLE_RATE), "Unexpected WAV format or duration")
-    raw = ffmpeg(tool, "-i", str(output), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-                 "-f", "s16le", "-")
-    samples = [sample for sample, in struct.iter_unpack("<h", raw)]
+    samples = mono_samples(tool, output)
     require(abs(len(samples) - seconds * SAMPLE_RATE) <= 1024, f"Unexpected audio duration in {output.name}")
     if expected_tones is None:
         expected_tones = ((0.10, (False, False)), (0.40, (False, False)), (0.50, (True, False)),
                           (0.90, (True, False)), (1.05, (True, True)), (1.85, (True, True)),
                           (2.05, (False, True)), (2.80, (False, True)))
     for start, expected in expected_tones:
-        begin = round(start * SAMPLE_RATE)
-        window = samples[begin:begin + SAMPLE_RATE // 10]
         for frequency, present in zip((440, 880), expected):
-            phase = 2 * math.pi * frequency / SAMPLE_RATE
-            real = sum(sample * math.cos(index * phase) for index, sample in enumerate(window))
-            imag = sum(sample * math.sin(index * phase) for index, sample in enumerate(window))
-            amplitude = 2 * math.hypot(real, imag) / len(window)
+            amplitude = tone_amplitude(samples, start, frequency)
             require(amplitude > 500 if present else amplitude < 100,
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
@@ -573,6 +581,29 @@ def verify_track_settings(room, tool, melt=None):
             verify_audio(tool, out, expected_tones=expected)
 
 
+def verify_track_gain(room, tool, melt=None):
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    track_id = saved["project"]["audioTracks"][0]["id"]
+    output = room.with_name("track-gain.room")
+    args = [sys.executable, str(PROBE), str(room), "--track-setting", track_id, "gainDB"]
+    plan = json.loads(subprocess.check_output([*args, "-6", "--save-copy", str(output)],
+                                              encoding="utf-8"))
+    require(plan["tracks"][0]["clips"][0]["gainDB"] == -6, "Track gain was not applied to the mix plan")
+    invalid = room.with_name("invalid-gain.room")
+    failed = subprocess.run([*args, "13", "--save-copy", str(invalid)], capture_output=True)
+    require(failed.returncode != 0 and not invalid.exists(), "Invalid gain changed the project")
+    if melt is not None:
+        gained = output.with_suffix(".wav")
+        subprocess.run([sys.executable, str(PROBE), str(output), "--render", str(gained),
+                        "--melt", melt], check=True)
+        original = mono_samples(tool, room.with_suffix(".wav"))
+        adjusted = mono_samples(tool, gained)
+        ratios = [tone_amplitude(adjusted, 1.2, hz) / tone_amplitude(original, 1.2, hz)
+                  for hz in (440, 880)]
+        require(abs(ratios[0] - 10 ** (-6 / 20)) < 0.02 and abs(ratios[1] - 1) < 0.02,
+                f"Track gain affected the wrong audio or amount: {ratios}")
+
+
 def verify_track_structure(room):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -817,6 +848,8 @@ def main():
             verify_audio(tool, mp4)
             verify_audio(tool, wav)
             print("PASS: all 90 video frames, H.264/AAC output, WAV duration and audio mixing/sync")
+            verify_track_gain(room, tool, melt)
+            print("PASS: per-track dB gain measured against an unchanged track")
             for index in (29, 30, 60, 75):
                 still = room.with_name(f"frame-{index}.png")
                 subprocess.run([*invocation, "--render", str(still), "--frame", str(index),

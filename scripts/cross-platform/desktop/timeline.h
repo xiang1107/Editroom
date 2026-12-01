@@ -25,6 +25,7 @@ struct TimelineTrack {
     bool muted;
     bool solo;
     QString id;
+    double gain;
     std::vector<TimelineClip> clips;
 };
 
