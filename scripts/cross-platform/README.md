@@ -39,7 +39,7 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 
 `--prepare-only` on the smoke test generates the project and checks the timeline and media paths with FFmpeg only. A direct frame seek checks cut boundaries independently of sequential export. Interactive scrubbing latency and Mac round-trip compatibility still need separate tests.
 
-## Split a project copy
+## Split or trim a project copy
 
 The split uses a zero-based timeline frame. Add `--selected-clip UUID` to limit it to one clip and its linked clips. It retains the original project and re-links the copy to the same media, including when you save it in a different directory.
 
@@ -47,9 +47,11 @@ The split uses a zero-based timeline frame. Add `--selected-clip UUID` to limit 
 python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic.room --split-frame 45 --save-copy build/edit.room
 ```
 
+Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, together with `--selected-clip UUID`, to shorten a clip and its linked clips at the playhead. Other clips keep their original positions.
+
 ## Build the desktop prototype
 
-The desktop app opens the same projects as the command-line prototype. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Continuous playback, trimming and in-place saving are future work.
+The desktop app opens the same projects as the command-line prototype. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Continuous playback and in-place saving are future work.
 
 CMake prefers Qt 6 and can also build with Qt 5. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`.
 

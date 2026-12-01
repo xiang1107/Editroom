@@ -139,6 +139,41 @@ def verify_split(room, invocation):
     return target
 
 
+def verify_trim(room, invocation, ffmpeg_tool, melt=None):
+    before = room.read_bytes()
+    original = json.loads(before)["project"]["clips"]
+    selected = original[1]["id"]
+    for edge, expected in (("head", [(1.5, 0.5, 1), (1.5, 0.5, 1)]),
+                           ("tail", [(1, 0.5, 0.5), (0.5, 1, 0)])):
+        target = room.with_name(f"trim {edge}.room")
+        arguments = [*invocation, f"--trim-{edge}", "45", "--save-copy", str(target)]
+        failed = subprocess.run(arguments, capture_output=True)
+        require(failed.returncode != 0 and not target.exists(), "Trim without a selection succeeded")
+        plan = json.loads(subprocess.check_output(
+            [*arguments, "--selected-clip", selected], encoding="utf-8"))
+        require(plan["frames"] == 90, "Trim moved the rest of the timeline")
+        clips = json.loads(target.read_text(encoding="utf-8"))["project"]["clips"]
+        require(len(clips) == len(original), "Trim added or removed clip records")
+        require(clips[0] == original[0] and clips[3] == original[3],
+                "Trim changed an unrelated or locked clip")
+        for index, values in zip((1, 2), expected):
+            clip = clips[index]
+            require((clip["start"], clip["duration"], clip["sourceStart"]) == values,
+                    f"Wrong timing after trimming the {edge}: {clip}")
+            require((clip["id"], clip["linkID"]) == (original[index]["id"], original[index]["linkID"]),
+                    "Trim changed clip identity or link group")
+        require(room.read_bytes() == before, "Trim changed the input project")
+        if melt is not None:
+            for index in (44, 45):
+                output = room.with_name(f"trim-{edge}-{index}.png")
+                subprocess.run([sys.executable, str(PROBE), str(target), "--render", str(output),
+                                "--frame", str(index), "--melt", melt], check=True)
+                pixel = ffmpeg(ffmpeg_tool, "-i", str(output), "-vf", "scale=1:1",
+                               "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+                expect_blue = index == (45 if edge == "head" else 44)
+                verify_pixel(30 if expect_blue else 15, pixel)
+
+
 def verify_pixel(index, pixel):
     red, green, blue = pixel
     if 30 <= index < 60:
@@ -215,6 +250,8 @@ def main():
         print(f"PASS: project parsing, source trim and relative media links ({room})", flush=True)
         split = verify_split(room, invocation)
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
+        verify_trim(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):

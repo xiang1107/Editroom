@@ -39,6 +39,7 @@ void TimelineView::setPosition(int frame) {
 void TimelineView::clearSelection() {
     selected_.clear();
     update();
+    if (selectionChanged) selectionChanged();
 }
 
 double TimelineView::frameX(int frame) const {
@@ -130,6 +131,7 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
             }
         }
         update();
+        if (selectionChanged) selectionChanged();
     }
     seekAt(event->pos().x());
 }

@@ -28,6 +28,7 @@ public:
     QString selectedClip() const { return selected_; }
     void clearSelection();
     std::function<void(int)> seek;
+    std::function<void()> selectionChanged;
 
 protected:
     void paintEvent(QPaintEvent *) override;

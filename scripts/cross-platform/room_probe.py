@@ -152,13 +152,13 @@ def rebase_media(project, original_dir, destination_dir):
         project["hiddenMedia"] = [rebase_hidden(value) for value in project["hiddenMedia"]]
 
 
-def split_copy(room, destination, frame_number, selected_clip=None):
+def edit_copy(room, destination, frame_number, selected_clip=None, operation="split"):
     saved = read_room(room)
     timeline = load_timeline(room, saved)
     if not 0 <= frame_number < timeline["frames"]:
-        raise ValueError("The split frame must be on the timeline")
+        raise ValueError("The edit frame must be on the timeline")
     if destination.suffix.lower() != ".room":
-        raise ValueError("The split copy must use the .room extension")
+        raise ValueError("The edited copy must use the .room extension")
     if destination.exists():
         raise ValueError(f"Output already exists: {destination}")
 
@@ -168,6 +168,7 @@ def split_copy(room, destination, frame_number, selected_clip=None):
     minimum = Fraction(1, 2) / fps
     locked = {track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]
               if track.get("locked")}
+
     def crosses_cut(clip):
         start = Fraction(str(clip["start"]))
         end = start + Fraction(str(clip["duration"]))
@@ -178,10 +179,13 @@ def split_copy(room, destination, frame_number, selected_clip=None):
     if selected_clip is not None:
         selected = next((clip for clip in targets if clip["id"].lower() == selected_clip.lower()), None)
         if selected is None:
-            raise ValueError("The selected clip is locked or does not cross the split frame")
+            raise ValueError("The selected clip is locked or does not cross the edit frame")
         link = selected.get("linkID")
         targets = [clip for clip in targets if clip is selected
                    or (link and (clip.get("linkID") or "").lower() == link.lower())]
+
+    if not targets:
+        raise ValueError("No unlocked clips cross the edit frame")
 
     new_links = {}
     right_clips = []
@@ -189,11 +193,18 @@ def split_copy(room, destination, frame_number, selected_clip=None):
         start = Fraction(str(clip["start"]))
         end = start + Fraction(str(clip["duration"]))
         if clip["kind"] not in ("video", "audio"):
-            raise ValueError(f"Cannot split unsupported clip kind: {clip['kind']}")
+            raise ValueError(f"Cannot edit unsupported clip kind: {clip['kind']}")
         validate_clip(clip, clip["kind"])
+        if operation == "trim-tail":
+            clip["duration"] = float(cut - start)
+            continue
         source_frame = frame(clip["sourceStart"], fps)
-        right = dict(clip, id=new_id(), start=float(cut), duration=float(end - cut),
-                     sourceStart=float((source_frame + frame_number - frame(start, fps)) / fps))
+        right_edge = dict(start=float(cut), duration=float(end - cut),
+                          sourceStart=float((source_frame + frame_number - frame(start, fps)) / fps))
+        if operation == "trim-head":
+            clip.update(right_edge)
+            continue
+        right = dict(clip, id=new_id(), **right_edge)
         link = clip.get("linkID")
         if link:
             key = link.lower()
@@ -203,8 +214,6 @@ def split_copy(room, destination, frame_number, selected_clip=None):
         clip["duration"] = float(cut - start)
         right_clips.append(right)
 
-    if not right_clips:
-        raise ValueError("No unlocked clips cross the split frame")
     project["clips"].extend(right_clips)
     rebase_media(project, room.parent, destination.parent)
     result = load_timeline(destination, saved)
@@ -313,21 +322,29 @@ def main():
     parser.add_argument("room", type=Path)
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
-    parser.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
-    parser.add_argument("--save-copy", type=Path, help="Write the split to a new .room project")
-    parser.add_argument("--selected-clip", help="Split only this clip ID and its linked clips")
+    edits = parser.add_mutually_exclusive_group()
+    edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
+    edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
+    edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
+    parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
+    parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
     if args.frame is not None and args.render is None:
         parser.error("--frame requires --render")
-    if (args.split_frame is None) != (args.save_copy is None) or (args.save_copy and args.render):
-        parser.error("--split-frame and --save-copy must be used together, without --render")
-    if args.selected_clip is not None and args.save_copy is None:
-        parser.error("--selected-clip requires --split-frame and --save-copy")
+    edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"), (args.trim_tail, "trim-tail"))
+    frame_number, operation = next(((position, name) for position, name in edits if position is not None),
+                                   (None, None))
+    if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
+        parser.error("An edit requires --save-copy and cannot be combined with --render")
+    if args.selected_clip is not None and operation is None:
+        parser.error("--selected-clip requires an edit")
+    if operation in ("trim-head", "trim-tail") and args.selected_clip is None:
+        parser.error("Trimming requires --selected-clip")
     try:
         room = args.room.resolve()
         if args.save_copy:
-            timeline = split_copy(room, args.save_copy.resolve(), args.split_frame, args.selected_clip)
+            timeline = edit_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip, operation)
         else:
             timeline = load_timeline(room)
         if args.render:
