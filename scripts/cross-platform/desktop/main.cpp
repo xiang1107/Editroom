@@ -234,8 +234,8 @@ public:
         timeline_->moveMarker = [this](const QString &id, int frame) {
             if (const auto *marker = findMarker(id)) updateMarker(*marker, frame, marker->name, marker->tint);
         };
-        timeline_->trackMenu = [this](const TimelineTrack &track, const QPoint &position) {
-            showTrackMenu(track, position);
+        timeline_->trackMenu = [this](const TimelineTrack &track, const QPoint &position, int gap) {
+            showTrackMenu(track, position, gap);
         };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
@@ -1136,9 +1136,16 @@ private:
         loadProject(LoadMode::Edit, target, position_, arguments);
     }
 
-    void showTrackMenu(const TimelineTrack &track, const QPoint &position) {
+    void showTrackMenu(const TimelineTrack &track, const QPoint &position, int gap) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         QMenu controls(this);
+        QAction *closeGap = nullptr;
+        if (gap >= 0) {
+            closeGap = controls.addAction(tr("Close gap"));
+            closeGap->setObjectName("closeTrackGap");
+            closeGap->setEnabled(!track.locked);
+            controls.addSeparator();
+        }
         const auto addToggle = [&](const QString &label, const char *field, bool value) {
             auto *action = controls.addAction(label);
             action->setCheckable(true);
@@ -1164,7 +1171,9 @@ private:
         const auto name = QString("%1%2").arg(track.video ? "V" : "A").arg(track.number);
         const auto *action = controls.exec(position);
         if (!action || !openButton_->isEnabled()) return;
-        if (action == gain) {
+        if (action == closeGap) {
+            applyTimelineEdit({"--close-gap", trackId, QString::number(gap)});
+        } else if (action == gain) {
             const auto value = askGain(tr("Track gain"), currentGain);
             if (value) applyTimelineEdit({"--track-setting", trackId, "gainDB", *value});
         } else if (action == remove) {

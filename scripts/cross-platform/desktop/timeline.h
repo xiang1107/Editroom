@@ -68,7 +68,7 @@ public:
     std::function<void(int, const QString &)> moveSelection;
     std::function<void(const QString &)> editMarker;
     std::function<void(const QString &, int)> moveMarker;
-    std::function<void(const TimelineTrack &, const QPoint &)> trackMenu;
+    std::function<void(const TimelineTrack &, const QPoint &, int)> trackMenu;
 
 protected:
     void paintEvent(QPaintEvent *) override;

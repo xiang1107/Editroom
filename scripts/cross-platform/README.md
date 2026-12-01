@@ -95,6 +95,8 @@ Use **Sequence → Sequence settings** to set the output dimensions and frame ra
 
 Press **M** to add a time marker at the playhead or edit one on that frame. Click a marker flag to jump to it, drag it to change its time, or double-click it to set its name and color. The **Markers** menu lists the project's markers and can clear them all. Marker edits support undo and are stored in the project.
 
+Right-click an empty part of a track and choose **Close gap** to pull the following clips and their unlocked links left. The move stops at the timeline start or an earlier clip on a linked track.
+
 Use the **Tracks** menu to add video or audio tracks. Click a track label to remove a track or to hide or show a video track, or to mute or solo an audio track. **Lock track** prevents clip edits while keeping the track in playback and export. Disabled tracks remain visible in the timeline. These settings affect preview and export. Use **Track gain** on an audio track to adjust its level in dB. Select an audio clip and choose **Edit → Set audio clip gain** to adjust that clip independently. Track and clip gain are added in dB. **Edit → Set audio fades** adjusts the selected audio clip’s fade durations and curves. **Edit → Set video fades** changes the opacity of a video clip so lower tracks show through. Fade shapes are retained in a marked-range export.
 
 Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.

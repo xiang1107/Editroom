@@ -266,7 +266,16 @@ void TimelineView::contextMenuEvent(QContextMenuEvent *event) {
         return;
     }
     const int row = rowAt(event->pos().y());
-    if (row >= 0 && trackMenu) trackMenu(tracks_[row], event->globalPos());
+    if (row < 0 || !trackMenu) return;
+    const auto &track = tracks_[row];
+    int gap = -1;
+    if (event->pos().x() >= TrackLabelWidth && frameCount_ > 0) {
+        const int frame = horizontalFrames(event->pos().x() - TrackLabelWidth);
+        const auto next = std::find_if(track.clips.begin(), track.clips.end(),
+                                       [=](const auto &clip) { return clip.end > frame; });
+        if (frame >= 0 && frame < frameCount_ && next != track.clips.end() && next->start > frame) gap = frame;
+    }
+    trackMenu(track, event->globalPos(), gap);
 }
 
 void TimelineView::mousePressEvent(QMouseEvent *event) {
@@ -277,7 +286,7 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
     }
     const int row = rowAt(event->pos().y());
     if (event->pos().x() < TrackLabelWidth) {
-        if (row >= 0 && trackMenu) trackMenu(tracks_[row], mapToGlobal(event->pos()));
+        if (row >= 0 && trackMenu) trackMenu(tracks_[row], mapToGlobal(event->pos()), -1);
         return;
     }
     if (!hasProject_) return;

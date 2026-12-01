@@ -1,6 +1,7 @@
 """Read and render a basic Editroom timeline with MLT's melt command."""
 
 import argparse
+from bisect import bisect_right
 from hashlib import sha256
 import json
 import math
@@ -949,6 +950,71 @@ def paste_copy(room, destination, source_room, selected_clip, position, same_pro
     return dict(write_project_copy(saved, room, destination), focusClip=focus, focusFrame=end)
 
 
+def pull_track_left(project, track, first, distance):
+    epsilon = Fraction(1, 1_000_000)
+    locked = locked_tracks(project)
+    if track in locked:
+        return 0
+    clips = project["clips"]
+    starts = {clip["id"]: Fraction(str(clip["start"])) for clip in clips}
+    following = [clip for clip in clips if clip["trackID"].lower() == track
+                 and starts[clip["id"]] >= first - epsilon]
+    ids = {clip["id"] for clip in following}
+    links = {clip["linkID"].lower() for clip in following if clip.get("linkID")}
+    moving = [clip for clip in clips if clip["trackID"].lower() not in locked
+              and (clip["id"] in ids or (clip.get("linkID") or "").lower() in links)]
+    if not moving:
+        return 0
+
+    moving_ids = {clip["id"] for clip in moving}
+    stationary_ends = {}
+    for clip in clips:
+        if clip["id"] in moving_ids:
+            continue
+        end = starts[clip["id"]] + Fraction(str(clip["duration"]))
+        stationary_ends.setdefault(clip["trackID"].lower(), []).append(end)
+    for ends in stationary_ends.values():
+        ends.sort()
+    for clip in moving:
+        start = starts[clip["id"]]
+        ends = stationary_ends.get(clip["trackID"].lower(), ())
+        previous = bisect_right(ends, start + epsilon)
+        boundary = ends[previous - 1] if previous else 0
+        distance = min(distance, start - boundary)
+    if distance <= epsilon:
+        return 0
+    for clip in moving:
+        clip["start"] = float(starts[clip["id"]] - distance)
+    return distance
+
+
+def close_gap_copy(room, destination, track_id, position):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    if not 0 <= position < timeline["frames"]:
+        raise ValueError("Choose a gap within the timeline")
+    project = saved["project"]
+    track = track_id.lower()
+    if track in locked_tracks(project):
+        raise ValueError("Unlock the track before closing its gaps")
+    fps = Fraction(timeline["fps"])
+    boundary = []
+    for clip in project["clips"]:
+        if clip["trackID"].lower() == track:
+            start = Fraction(str(clip["start"]))
+            boundary.append((start, start + Fraction(str(clip["duration"]))))
+    if any(frame(start, fps) <= position < frame(end, fps) for start, end in boundary):
+        raise ValueError("Choose an empty part of the track")
+    before = max((end for _, end in boundary if frame(end, fps) <= position), default=Fraction(0))
+    after = min((start for start, _ in boundary if frame(start, fps) > position), default=None)
+    if after is None or after <= before:
+        raise ValueError("There is no gap with a following clip on this track")
+    if not pull_track_left(project, track, after, after - before):
+        raise ValueError("A linked clip is blocked by an earlier clip or the start of the timeline")
+    return write_project_copy(saved, room, destination)
+
+
 def unlink_copy(room, destination, selected_clip):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -1669,6 +1735,8 @@ def main():
     edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
                        help="Insert a hold from a selected video at the playhead")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
+    edits.add_argument("--close-gap", nargs=2, metavar=("TRACK", "FRAME"),
+                       help="Slide later clips and unlocked links into a gap on the selected track")
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
@@ -1695,6 +1763,8 @@ def main():
         operation = "delete"
     if args.detach_audio:
         operation = "detach-audio"
+    if args.close_gap:
+        operation = "close-gap"
     if args.duplicate:
         operation = "duplicate"
     if args.freeze_frame:
@@ -1742,7 +1812,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
@@ -1821,6 +1891,9 @@ def main():
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
         elif args.duplicate:
             timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif args.close_gap:
+            track, position = args.close_gap
+            timeline = close_gap_copy(room, args.save_copy.resolve(), track, int(position))
         elif args.detach_audio:
             timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif deleting:

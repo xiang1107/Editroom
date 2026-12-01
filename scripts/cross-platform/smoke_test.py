@@ -456,6 +456,57 @@ def verify_sequence_rounding(room, invocation, tool, melt):
             "A clip shorter than one new output frame was erased or moved")
 
 
+def verify_close_gap(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    saved = json.loads(before)
+    project = saved["project"]
+    lower, upper, audio, locked = project["clips"]
+    pair = uid("clips after a gap")
+    video = dict(upper, id=uid("picture after a gap"), start=3, duration=0.5, linkID=pair)
+    sound = dict(audio, id=uid("sound after a gap"), start=3.2, duration=0.4, linkID=pair)
+    project["clips"].extend((video, sound))
+    source = room.with_name("gap-source.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    command = invocation[:-1]
+
+    def close(project, name, track, position):
+        output = room.with_name(name + ".room")
+        subprocess.run([*command, str(project), "--close-gap", track, str(position),
+                        "--save-copy", str(output)], check=True, capture_output=True)
+        return output, json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+
+    closed, clips = close(source, "gap-closed", video["trackID"], 75)
+    require(clips == [lower, upper, audio, locked, dict(video, start=2), dict(sound, start=2.2)],
+            "Closing the gap did not shift later linked clips by the same amount")
+    _, clips = close(source, "leading-gap-closed", lower["trackID"], 10)
+    require(clips == [dict(lower, start=0), upper, audio, locked, video, sound],
+            "Closing a leading gap moved other tracks")
+
+    obstacle = dict(audio, id=uid("earlier obstacle"), start=2.5, duration=0.5, linkID=None)
+    project["clips"].append(obstacle)
+    blocked = room.with_name("gap-blocked.room")
+    blocked.write_text(json.dumps(saved), encoding="utf-8")
+    _, clips = close(blocked, "gap-partial", video["trackID"], 75)
+    require(clips[-3:] == [dict(video, start=2.8), dict(sound, start=3), obstacle],
+            "Closing a gap did not stop at an earlier clip on a linked track")
+
+    invalid = room.with_name("gap-rejected.room")
+    for track, position in ((video["trackID"], 35), (lower["trackID"], 100), (locked["trackID"], 15)):
+        result = subprocess.run([*command, str(source), "--close-gap", track, str(position),
+                                 "--save-copy", str(invalid)], capture_output=True)
+        require(result.returncode != 0 and not invalid.exists(), "Occupied, trailing or locked gap was closed")
+    require(room.read_bytes() == before, "Closing the gap changed the source project")
+
+    if melt is not None:
+        rendered = closed.with_suffix(".mp4")
+        subprocess.run([*command, str(closed), "--render", str(rendered), "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(rendered), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 90 * 3, "Closing a gap changed the duration of a locked track")
+        verify_pixel(45, pixels[67 * 3:68 * 3])
+        verify_audio(tool, rendered, expected_tones=((2.05, (False, True)), (2.3, (True, True))))
+
+
 def verify_reverse(room, invocation, tool, melt=None):
     project = json.loads(room.read_text(encoding="utf-8"))["project"]
     lower, video, audio, locked = project["clips"]
@@ -1772,6 +1823,8 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: leading and linked track gaps, partial travel, locks and rendered timing", flush=True)
         verify_reverse(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: reversed linked sound and picture, legacy restore, split, marked export and freeze", flush=True)
         verify_speed(room, invocation, tool, None if args.prepare_only else melt)
