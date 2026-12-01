@@ -785,18 +785,42 @@ private:
         auto *bold = new QCheckBox(tr("Bold"));
         bold->setChecked(style.value("bold").toBool(true));
         layout->addRow(QString{}, bold);
-        const auto rgba = style.value("color").toObject();
-        auto color = QColor::fromRgbF(rgba.value("r").toDouble(1), rgba.value("g").toDouble(1),
-                                      rgba.value("b").toDouble(1), rgba.value("a").toDouble(1));
-        auto *picker = new QPushButton(color.name(QColor::HexArgb));
-        connect(picker, &QPushButton::clicked, &dialog, [&] {
-            const auto value = QColorDialog::getColor(color, &dialog, tr("Title color"),
-                                                       QColorDialog::ShowAlphaChannel);
-            if (!value.isValid()) return;
-            color = value;
-            picker->setText(color.name(QColor::HexArgb));
-        });
-        layout->addRow(tr("Color"), picker);
+        const auto readColor = [](const QJsonObject &value, double fallback) {
+            return QColor::fromRgbF(value.value("r").toDouble(fallback), value.value("g").toDouble(fallback),
+                                    value.value("b").toDouble(fallback), value.value("a").toDouble(1));
+        };
+        const auto addColor = [&](const QString &label, const QString &title, QColor &color, const char *name) {
+            auto *picker = new QPushButton(color.name(QColor::HexArgb));
+            picker->setObjectName(name);
+            connect(picker, &QPushButton::clicked, &dialog, [&dialog, &color, picker, title] {
+                const auto value = QColorDialog::getColor(color, &dialog, title, QColorDialog::ShowAlphaChannel);
+                if (!value.isValid()) return;
+                color = value;
+                picker->setText(color.name(QColor::HexArgb));
+            });
+            layout->addRow(label, picker);
+            return picker;
+        };
+        const auto colorData = [](const QColor &color) {
+            return QJsonObject{{"r", color.redF()}, {"g", color.greenF()}, {"b", color.blueF()}, {"a", color.alphaF()}};
+        };
+        auto color = readColor(style.value("color").toObject(), 1);
+        addColor(tr("Color"), tr("Title color"), color, "titleColor");
+
+        auto outline = style.value("outline").toObject();
+        auto *outlineEnabled = new QCheckBox(tr("Outline"));
+        outlineEnabled->setObjectName("titleOutlineEnabled");
+        outlineEnabled->setChecked(outline.value("on").toBool());
+        layout->addRow(QString{}, outlineEnabled);
+        auto outlineColor = readColor(outline.value("color").toObject(), 0);
+        auto *outlinePicker = addColor(tr("Outline color"), tr("Title outline color"), outlineColor, "titleOutlineColor");
+        const auto originalWidth = outline.value("width").toDouble(6);
+        auto *outlineWidth = number(tr("Outline width"), originalWidth, 0, std::max(40.0, originalWidth), tr(" px"));
+        outlineWidth->setObjectName("titleOutlineWidth");
+        outlinePicker->setEnabled(outlineEnabled->isChecked());
+        outlineWidth->setEnabled(outlineEnabled->isChecked());
+        connect(outlineEnabled, &QCheckBox::toggled, outlinePicker, &QPushButton::setEnabled);
+        connect(outlineEnabled, &QCheckBox::toggled, outlineWidth, &QDoubleSpinBox::setEnabled);
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         connect(text, &QPlainTextEdit::textChanged, &dialog, [&] {
@@ -807,11 +831,15 @@ private:
         buttons->button(QDialogButtonBox::Ok)->setEnabled(!text->toPlainText().trimmed().isEmpty());
         layout->addRow(buttons);
         if (dialog.exec() != QDialog::Accepted) return;
-        const QJsonObject newColor{{"r", color.redF()}, {"g", color.greenF()},
-                                   {"b", color.blueF()}, {"a", color.alphaF()}};
-        const QJsonObject data{{"string", text->toPlainText()}, {"fontName", family->currentFont().family()},
-                               {"bold", bold->isChecked()}, {"size", size->value()}, {"color", newColor},
-                               {"x", x->value() / 100}, {"y", y->value() / 100}};
+        QJsonObject data{{"string", text->toPlainText()}, {"fontName", family->currentFont().family()},
+                         {"bold", bold->isChecked()}, {"size", size->value()}, {"color", colorData(color)},
+                         {"x", x->value() / 100}, {"y", y->value() / 100}};
+        if (outlineEnabled->isChecked() || !outline.isEmpty()) {
+            outline["on"] = outlineEnabled->isChecked();
+            outline["width"] = outlineWidth->value();
+            outline["color"] = colorData(outlineColor);
+            data["outline"] = outline;
+        }
         const auto json = QString::fromUtf8(QJsonDocument(data).toJson(QJsonDocument::Compact));
         if (inserting) {
             applyTimelineEdit({"--insert-title", QString::number(std::max(0, position_)), "5", json});

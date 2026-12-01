@@ -1177,6 +1177,13 @@ def verify_titles(room, tool, melt=None):
     replacement = json.loads(updated.read_text(encoding="utf-8"))["project"]["clips"][-1]
     require(replacement == dict(clip, text=dict(data, string="Saved title", y=0.68)),
             "Changing title content affected its other fields")
+    outline = dict(on=True, color=dict(r=0, g=1, b=0, a=0.9), width=36)
+    outlined = title.with_name("outlined-title.room")
+    subprocess.run([*args, str(updated), "--selected-clip", clip["id"], "--update-title",
+                    json.dumps(dict(outline=outline)), "--save-copy", str(outlined)], capture_output=True, check=True)
+    restored = json.loads(outlined.read_text(encoding="utf-8"))["project"]["clips"][-1]
+    require(restored == dict(replacement, text=dict(replacement["text"], outline=outline)),
+            "Adding a title outline changed other title settings")
     if melt is None:
         return
 
@@ -1195,6 +1202,16 @@ def verify_titles(room, tool, melt=None):
     first, second = glyph_positions(title, "title-frame"), glyph_positions(updated, "updated-title-frame")
     require(first[0] > 175 and first[1] < 80 and second[1] - first[1] > 48,
             f"Title is not positioned at the selected anchor: {first}, {second}")
+    outlined_frame = room.with_name("outlined-title-frame.png")
+    subprocess.run([*args, str(outlined), "--render", str(outlined_frame), "--frame", "20",
+                    "--melt", melt], check=True)
+    pixels = ffmpeg(tool, "-i", str(outlined_frame), "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-threads", "1", "-")
+    green = sum(1 for r, g, b in zip(pixels[0::3], pixels[1::3], pixels[2::3])
+                if g > 165 and r < 95 and b < 95)
+    white = sum(1 for pixel in zip(pixels[0::3], pixels[1::3], pixels[2::3]) if min(pixel) > 175)
+    require(green > 300 and white > 300, "Title outline did not render around the glyph fill")
+    verify_pixel(15, pixels[:3])
 
 
 def verify_track_structure(room):
@@ -1503,7 +1520,7 @@ def main():
         verify_solids(room, tool, None if args.prepare_only else melt)
         print("PASS: solid insertion, splitting, transparency and marked export", flush=True)
         verify_titles(room, tool, None if args.prepare_only else melt)
-        print("PASS: multiline title insert/edit, positioning and transparent compositing", flush=True)
+        print("PASS: multiline title insert/edit, outline, positioning and transparent compositing", flush=True)
         verify_offline_media(room, tool, None if args.prepare_only else melt)
         print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:
