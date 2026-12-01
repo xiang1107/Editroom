@@ -109,7 +109,11 @@ def load_timeline(room, saved=None):
         active_tracks.append(dict(kind=kind, number=number, clips=entries))
     if not active_tracks:
         raise ValueError("The timeline has no enabled video or audio clips")
-    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks)
+    points = {key: min(length, frame(project[key], fps)) for key in ("inPoint", "outPoint")
+              if project.get(key) is not None}
+    if len(points) == 2 and points["inPoint"] > points["outPoint"]:
+        points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
+    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks, **points)
 
 
 def rebase_media(project, original_dir, destination_dir):
@@ -289,6 +293,22 @@ def find_tool(name):
     return str(Path(tool).resolve())
 
 
+def timeline_range(timeline, start, end):
+    if not 0 <= start < end <= timeline["frames"]:
+        raise ValueError("The export range must contain at least one frame within the timeline")
+    tracks = []
+    for track in timeline["tracks"]:
+        clips = []
+        for clip in track["clips"]:
+            head, tail = max(clip["start"], start), min(clip["end"], end)
+            if head < tail:
+                clips.append(dict(clip, start=head - start, end=tail - start,
+                                  source=clip["source"] + head - clip["start"]))
+        if clips:
+            tracks.append(dict(track, clips=clips))
+    return dict(timeline, frames=end - start, tracks=tracks)
+
+
 def render(timeline, output, melt="melt", seek_frame=None):
     output = output.resolve()
     if seek_frame is not None:
@@ -321,7 +341,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("room", type=Path)
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
-    parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    selection.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
+                           help="Export timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
@@ -330,8 +353,8 @@ def main():
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
-    if args.frame is not None and args.render is None:
-        parser.error("--frame requires --render")
+    if (args.frame is not None or args.export_range is not None) and args.render is None:
+        parser.error("--frame and --export-range require --render")
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"), (args.trim_tail, "trim-tail"))
     frame_number, operation = next(((position, name) for position, name in edits if position is not None),
                                    (None, None))
@@ -348,6 +371,8 @@ def main():
         else:
             timeline = load_timeline(room)
         if args.render:
+            if args.export_range is not None:
+                timeline = timeline_range(timeline, *args.export_range)
             render(timeline, args.render, args.melt, args.frame)
             print(args.render)
         else:

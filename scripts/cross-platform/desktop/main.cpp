@@ -73,6 +73,8 @@ private:
 struct ProjectView {
     int frames = 0;
     double fps = 0;
+    int inPoint = -1;
+    int outPoint = -1;
     std::vector<TimelineTrack> tracks;
 };
 
@@ -88,6 +90,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     }
     if (project.frames < 1 || project.fps <= 0)
         return {};
+    project.inPoint = root.value("inPoint").toInt(-1);
+    project.outPoint = root.value("outPoint").toInt(-1);
     const auto tracks = root.value("tracks").toArray();
     for (const auto &value : tracks) {
         const auto source = value.toObject();
@@ -141,6 +145,10 @@ public:
                 [this] { seek(position_ + 1); });
         connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this,
                 [this] { timeline_->clearSelection(); });
+        connect(new QShortcut(QKeySequence(Qt::Key_I), this), &QShortcut::activated, this,
+                [this] { markIn(); });
+        connect(new QShortcut(QKeySequence(Qt::Key_O), this), &QShortcut::activated, this,
+                [this] { markOut(); });
         updateActions();
     }
 
@@ -167,12 +175,16 @@ public:
         updateActions();
     }
 
-    void exportTo(const QString &filename) {
+    void exportTo(const QString &filename, bool rangeOnly = false) {
         if (closing_ || room_.isEmpty() || load_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || filename.isEmpty()) return;
         exporting_ = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(exporting_).fileName()));
-        run(exportJob_, {room_, "--render", exporting_, "--melt", melt_});
+        QStringList arguments{room_, "--render", exporting_, "--melt", melt_};
+        if (rangeOnly) {
+            arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
+        }
+        run(exportJob_, arguments);
         updateActions();
     }
 
@@ -222,6 +234,13 @@ private:
         auto *formats = new QMenu(exportButton_);
         formats->addAction(tr("MP4 video..."), this, [this] { chooseExport(".mp4", tr("MP4 video (*.mp4)")); });
         formats->addAction(tr("WAV audio..."), this, [this] { chooseExport(".wav", tr("WAV audio (*.wav)")); });
+        formats->addSeparator();
+        rangeVideo_ = formats->addAction(tr("Marked range as MP4..."), this, [this] {
+            chooseExport(".mp4", tr("MP4 video (*.mp4)"), true);
+        });
+        rangeAudio_ = formats->addAction(tr("Marked range as WAV..."), this, [this] {
+            chooseExport(".wav", tr("WAV audio (*.wav)"), true);
+        });
         exportButton_->setMenu(formats);
         bar->addWidget(openButton_);
         bar->addWidget(projectName_, 1);
@@ -278,12 +297,28 @@ private:
         panels->setSizes({220, 810});
 
         auto *timelinePanel = new QWidget;
-        timelinePanel->setMinimumHeight(217);
+        timelinePanel->setMinimumHeight(230);
         auto *timelineLayout = new QVBoxLayout(timelinePanel);
         timelineLayout->setContentsMargins(0, 0, 0, 0);
         auto *timelineTitle = new QLabel(tr("Timeline"));
         timelineTitle->setProperty("section", true);
-        timelineLayout->addWidget(timelineTitle);
+        auto *rangeBar = new QHBoxLayout;
+        rangeBar->addWidget(timelineTitle, 1);
+        rangeLabel_ = new QLabel;
+        rangeLabel_->setObjectName("markedRange");
+        rangeBar->addWidget(rangeLabel_);
+        rangeButton_ = new QPushButton(tr("Range"));
+        rangeButton_->setObjectName("rangeMenu");
+        auto *rangeMenu = new QMenu(rangeButton_);
+        rangeMenu->addAction(tr("Set in point (I)"), this, [this] { markIn(); });
+        rangeMenu->addAction(tr("Set out point (O)"), this, [this] { markOut(); });
+        clearRange_ = rangeMenu->addAction(tr("Clear range"), this, [this] {
+            in_ = out_ = -1;
+            showRange();
+        });
+        rangeButton_->setMenu(rangeMenu);
+        rangeBar->addWidget(rangeButton_);
+        timelineLayout->addLayout(rangeBar);
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         timeline_ = new TimelineView;
@@ -314,13 +349,14 @@ private:
         editTo(filename, operation);
     }
 
-    void chooseExport(const QString &extension, const QString &filter) {
+    void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
         const QFileInfo project(room_);
-        const auto suggested = project.dir().filePath(project.completeBaseName() + extension);
+        const auto suggested = project.dir().filePath(project.completeBaseName()
+                                                       + (rangeOnly ? "-range" : "") + extension);
         auto filename = QFileDialog::getSaveFileName(this, tr("Export"), suggested, filter,
                                                      nullptr, QFileDialog::DontConfirmOverwrite);
         if (!filename.isEmpty() && !filename.endsWith(extension, Qt::CaseInsensitive)) filename += extension;
-        exportTo(filename);
+        exportTo(filename, rangeOnly);
     }
 
     void run(QProcess &process, const QStringList &arguments) {
@@ -369,6 +405,14 @@ private:
             }
         }
         timeline_->setProject(frames_, fps_, project.tracks);
+        if (!openingEdit_) {
+            in_ = project.inPoint;
+            out_ = project.outPoint;
+        } else {
+            if (in_ > frames_) in_ = -1;
+            if (out_ > frames_) out_ = -1;
+        }
+        showRange();
         position_ = -1;
         preview_->showFrame({}, tr("Loading frame..."));
         seek(std::min(openingFrame_, frames_ - 1));
@@ -438,6 +482,32 @@ private:
         operationFinished();
     }
 
+    int rangeStart() const { return std::max(0, in_); }
+    int rangeEnd() const { return out_ < 0 ? frames_ : out_; }
+    bool hasRange() const { return (in_ >= 0 || out_ >= 0) && rangeStart() < rangeEnd(); }
+
+    void markIn() {
+        if (!rangeButton_->isEnabled()) return;
+        in_ = position_;
+        if (out_ <= in_) out_ = -1;
+        showRange();
+    }
+
+    void markOut() {
+        if (!rangeButton_->isEnabled()) return;
+        out_ = position_;
+        if (in_ >= out_) in_ = -1;
+        showRange();
+    }
+
+    void showRange() {
+        timeline_->setRange(hasRange() ? rangeStart() : -1, rangeEnd());
+        rangeLabel_->setText(hasRange() ? tr("%1 – %2 s").arg(rangeStart() / fps_, 0, 'f', 2)
+                                                        .arg(rangeEnd() / fps_, 0, 'f', 2)
+                                        : QString{});
+        updateActions();
+    }
+
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning;
@@ -449,6 +519,10 @@ private:
         trimButton_->setEnabled(splitButton_->isEnabled() && !timeline_->selectedClip().isEmpty());
         exportButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty()
                                  && exportJob_.state() == QProcess::NotRunning);
+        rangeButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
+        clearRange_->setEnabled(in_ >= 0 || out_ >= 0);
+        rangeVideo_->setEnabled(hasRange());
+        rangeAudio_->setEnabled(hasRange());
     }
 
     void operationFinished() {
@@ -466,6 +540,8 @@ private:
     QProcess previewJob_;
     QProcess exportJob_;
     QTimer seekTimer_;
+    int in_ = -1;
+    int out_ = -1;
     int openingFrame_ = 0;
     int position_ = 0;
     int frames_ = 0;
@@ -477,6 +553,11 @@ private:
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;
+    QLabel *rangeLabel_;
+    QPushButton *rangeButton_;
+    QAction *clearRange_;
+    QAction *rangeVideo_;
+    QAction *rangeAudio_;
     QPushButton *openButton_;
     QPushButton *splitButton_;
     QPushButton *trimButton_;

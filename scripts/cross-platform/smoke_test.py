@@ -201,18 +201,20 @@ def verify_video(ffmpeg_tool, ffprobe_tool, output):
         verify_pixel(index, pixels[index * 3:index * 3 + 3])
 
 
-def verify_audio(tool, output):
+def verify_audio(tool, output, seconds=3, expected_tones=None):
     if output.suffix == ".wav":
         with wave.open(str(output), "rb") as wav:
             require((wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes())
-                    == (2, 2, SAMPLE_RATE, 3 * SAMPLE_RATE), "Unexpected WAV format or duration")
+                    == (2, 2, SAMPLE_RATE, seconds * SAMPLE_RATE), "Unexpected WAV format or duration")
     raw = ffmpeg(tool, "-i", str(output), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
                  "-f", "s16le", "-")
     samples = [sample for sample, in struct.iter_unpack("<h", raw)]
-    require(abs(len(samples) - 3 * SAMPLE_RATE) <= 1024, f"Unexpected audio duration in {output.name}")
-    for start, expected in ((0.10, (False, False)), (0.40, (False, False)),
-                            (0.50, (True, False)), (0.90, (True, False)), (1.05, (True, True)),
-                            (1.85, (True, True)), (2.05, (False, True)), (2.80, (False, True))):
+    require(abs(len(samples) - seconds * SAMPLE_RATE) <= 1024, f"Unexpected audio duration in {output.name}")
+    if expected_tones is None:
+        expected_tones = ((0.10, (False, False)), (0.40, (False, False)), (0.50, (True, False)),
+                          (0.90, (True, False)), (1.05, (True, True)), (1.85, (True, True)),
+                          (2.05, (False, True)), (2.80, (False, True)))
+    for start, expected in expected_tones:
         begin = round(start * SAMPLE_RATE)
         window = samples[begin:begin + SAMPLE_RATE // 10]
         for frequency, present in zip((440, 880), expected):
@@ -222,6 +224,25 @@ def verify_audio(tool, output):
             amplitude = 2 * math.hypot(real, imag) / len(window)
             require(amplitude > 500 if present else amplitude < 100,
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
+
+
+def verify_range(room, invocation, tool, melt):
+    start, end = 36, 66
+    for extension in ("mp4", "wav"):
+        output = room.with_name(f"marked.{extension}")
+        subprocess.run([*invocation, "--export-range", str(start), str(end),
+                        "--render", str(output), "--melt", melt], check=True)
+        if extension == "mp4":
+            pixels = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                            "-f", "rawvideo", "-threads", "1", "-")
+            require(len(pixels) == (end - start) * 3, "Wrong MP4 range duration")
+            for index in range(end - start):
+                verify_pixel(start + index, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, output, 1, ((0.1, (True, True)), (0.86, (False, True))))
+    invalid = room.with_name("invalid-range.mp4")
+    result = subprocess.run([*invocation, "--export-range", str(end), str(end),
+                             "--render", str(invalid), "--melt", melt], capture_output=True)
+    require(result.returncode != 0 and not invalid.exists(), "Empty export range created a file")
 
 
 def main():
@@ -274,6 +295,8 @@ def main():
             verify_video(tool, probe, split_mp4)
             verify_audio(tool, split_mp4)
             print("PASS: split copy preserves rendered video and audio timing")
+            verify_range(room, invocation, tool, melt)
+            print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

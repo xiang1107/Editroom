@@ -36,6 +36,12 @@ void TimelineView::setPosition(int frame) {
     update();
 }
 
+void TimelineView::setRange(int start, int end) {
+    in_ = start;
+    out_ = end;
+    update();
+}
+
 void TimelineView::clearSelection() {
     selected_.clear();
     update();
@@ -97,6 +103,13 @@ void TimelineView::paintEvent(QPaintEvent *) {
         y += TrackHeight;
     }
 
+    if (in_ >= 0) {
+        const double left = frameX(in_), right = frameX(out_);
+        painter.fillRect(QRectF(left, 0, right - left, height()), QColor(153, 182, 255, 33));
+        painter.setPen(QPen(QColor("#a7bcff"), 1));
+        painter.drawLine(QPointF(left, 0), QPointF(left, height()));
+        painter.drawLine(QPointF(right, 0), QPointF(right, height()));
+    }
     const auto cursor = frameX(position_);
     painter.setPen(QPen(QColor("#a7bcff"), 1));
     painter.drawLine(QPointF(cursor, 7), QPointF(cursor, height()));
