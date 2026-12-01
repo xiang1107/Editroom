@@ -862,6 +862,51 @@ def verify_move(room, invocation, tool, melt=None):
                                                   (1.6, (True, True)), (2.75, (True, True))))
 
 
+def verify_first_video_profile(room, tool, probe, melt):
+    blank = room.with_name("new project.room")
+    audio = room.parent / "media & clips" / "low.wav"
+    video = room.parent / "media & clips" / "first video.mp4"
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=blue:s=96x64:r=25:d=1",
+           "-c:v", "mpeg4", "-pix_fmt", "yuv420p", str(video))
+    command = [sys.executable, str(PROBE)]
+
+    def add_media(source, file, output, *options):
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--ffprobe", probe, "--append-media", str(file),
+             "--save-copy", str(output), *options], encoding="utf-8"))
+        project = json.loads(output.read_text(encoding="utf-8"))["project"]
+        return plan, project
+
+    audio_only = room.with_name("sequence-audio-first.room")
+    plan, project = add_media(blank, audio, audio_only)
+    require(not project["settingsLocked"] and "sequenceSuggestion" not in plan,
+            "Importing only audio offered a match or locked the sequence profile")
+    keep = room.with_name("sequence-first-keep.room")
+    plan, project = add_media(audio_only, video, keep)
+    require(plan["sequenceSuggestion"] == dict(name=video.stem, width=96, height=64, fps="25")
+            and (plan["width"], plan["height"], plan["fps"]) == (1920, 1080, "30") and project["settingsLocked"],
+            "First video offered the wrong profile or changed the profile without acceptance")
+
+    match = room.with_name("sequence-first-match.room")
+    plan, project = add_media(audio_only, video, match, "--match-first-video")
+    require((plan["width"], plan["height"], plan["fps"], plan["frames"], plan["focusFrame"])
+            == (96, 64, "25", 75, 50) and "sequenceSuggestion" not in plan and project["settingsLocked"],
+            "First video was not appended using the matched profile and existing sequence time")
+    require([(clip["start"], clip["duration"]) for clip in project["clips"]] == [(0, 2), (2, 1)],
+            "Matching the first video moved existing audio or shortened the video")
+
+    locked = room.with_name("sequence-first-locked.room")
+    plan, _ = add_media(keep, video, locked, "--match-first-video")
+    require((plan["width"], plan["height"], plan["fps"]) == (1920, 1080, "30")
+            and "sequenceSuggestion" not in plan, "A later import overrode the chosen sequence profile")
+
+    still = match.with_suffix(".png")
+    subprocess.run([*command, str(match), "--render", str(still), "--frame", "60", "--melt", melt], check=True)
+    pixel = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                   "-f", "rawvideo", "-threads", "1", "-")
+    verify_pixel(45, pixel)
+
+
 def verify_track_settings(room, tool, melt=None):
     original = room.read_bytes()
     project = json.loads(original)["project"]
@@ -1487,6 +1532,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_first_video_profile(room, tool, probe, melt)
+            print("PASS: first-video sequence offer, keep and match choices, and audio before video")
             verify_playback_preview(room, tool, probe, melt)
             print("PASS: 960x540 playback cache, all cut frames and rendered audio")
             verify_relink(room, tool, probe, melt)

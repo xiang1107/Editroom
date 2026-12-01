@@ -1090,13 +1090,10 @@ def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
     return write_project_copy(saved, room, destination)
 
 
-def append_media_copy(room, destination, files, ffprobe):
+def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False):
     validate_copy_path(destination)
     saved = read_room(room)
-    timeline = load_timeline(room, saved)
     project = saved["project"]
-    fps = Fraction(timeline["fps"])
-    start = timeline["frames"]
     ffprobe = find_tool(ffprobe)
     known_assets = {}
     for asset in project["assets"]:
@@ -1104,6 +1101,7 @@ def append_media_copy(room, destination, files, ffprobe):
         if location is not None:
             known_assets.setdefault(location, asset)
 
+    imported = []
     for source in files:
         source = source.resolve()
         if not source.is_file():
@@ -1115,6 +1113,27 @@ def append_media_copy(room, destination, files, ffprobe):
             project["assets"].append(asset)
         if (asset["kind"], asset["hasAudio"]) != (metadata["kind"], metadata["hasAudio"]):
             raise ValueError(f"Media streams have changed since the project imported: {source}")
+        imported.append((source, asset, metadata))
+
+    suggestion = None
+    if not project.get("settingsLocked"):
+        for _, _, metadata in imported:
+            matched = sequence_for_asset(metadata)
+            if matched is None:
+                continue
+            project["settingsLocked"] = True
+            width, height, rate = matched
+            if (width, height) != (project["width"], project["height"]) or abs(float(rate) - project["fps"]) >= 0.001:
+                if match_first_video:
+                    project.update(width=width, height=height, fps=float(rate))
+                else:
+                    suggestion = dict(name=metadata["name"], width=width, height=height, fps=str(rate))
+            break
+
+    timeline = load_timeline(room, saved)
+    fps = Fraction(timeline["fps"])
+    start = first_frame = timeline["frames"]
+    for source, asset, metadata in imported:
         if asset["kind"] == "image":
             length = frame(5, fps)
         else:
@@ -1133,8 +1152,10 @@ def append_media_copy(room, destination, files, ffprobe):
         project["clips"].extend(clips)
         start += length
 
-    project["settingsLocked"] = True
-    return write_project_copy(saved, room, destination)
+    result = dict(write_project_copy(saved, room, destination), focusFrame=first_frame)
+    if suggestion is not None:
+        result["sequenceSuggestion"] = suggestion
+    return result
 
 
 def validate_copy_path(destination):
@@ -1440,6 +1461,8 @@ def main():
     edits.add_argument("--detach-audio", action="store_true", help="Separate linked audio and video clips")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
+    parser.add_argument("--match-first-video", action="store_true",
+                        help="Use the first imported video's dimensions and rate when sequence settings are unlocked")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
     parser.add_argument("--in-frame", type=int, help="Set the copy's in point, or -1 to clear it")
     parser.add_argument("--out-frame", type=int, help="Set the copy's out point, or -1 to clear it")
@@ -1502,6 +1525,8 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence"):
         parser.error("--selected-clip requires a clip edit")
+    if args.match_first_video and operation != "append":
+        parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
     if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence") and args.selected_clip is None:
@@ -1520,7 +1545,8 @@ def main():
         elif args.workspace_copy is not None:
             timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.append_media:
-            timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
+            timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe,
+                                         match_first_video=args.match_first_video)
         elif args.insert_title:
             position, seconds, style = args.insert_title
             timeline = title_copy(room, args.save_copy.resolve(), style, position=int(position), seconds=seconds)

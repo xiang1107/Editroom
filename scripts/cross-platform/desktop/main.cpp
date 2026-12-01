@@ -112,6 +112,7 @@ struct ProjectView {
     int focusFrame = -1;
     QString documentHash;
     QString focusClip;
+    QJsonObject sequenceSuggestion;
     std::vector<TimelineTrack> tracks;
     std::vector<TimelineMarker> markers;
     std::vector<MediaEntry> media;
@@ -140,6 +141,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.documentHash = root.value("documentHash").toString();
     project.focusFrame = root.value("focusFrame").toInt(-1);
     project.focusClip = root.value("focusClip").toString();
+    project.sequenceSuggestion = root.value("sequenceSuggestion").toObject();
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
@@ -667,12 +669,36 @@ private:
                                                         QFileInfo(document_).absolutePath(),
                                                         tr("All files (*)"));
         if (files.isEmpty()) return;
+        pendingImport_ = files;
+        if (!startImport(false)) pendingImport_.clear();
+    }
+
+    bool startImport(bool matchFirstVideo) {
         const auto target = nextWorkingCopy();
-        if (target.isEmpty()) return;
+        if (target.isEmpty()) return false;
         statusBar()->showMessage(tr("Importing media..."));
         QStringList arguments{room_, "--save-copy", target, "--ffprobe", ffprobe_};
-        for (const auto &file : files) arguments << "--append-media" << file;
+        if (matchFirstVideo) arguments << "--match-first-video";
+        for (const auto &file : pendingImport_) arguments << "--append-media" << file;
         loadProject(LoadMode::Import, target, frames_, arguments);
+        return true;
+    }
+
+    bool offerSequenceMatch(const QJsonObject &suggestion) {
+        QMessageBox prompt(QMessageBox::Question, tr("Match sequence to imported video"),
+            tr("Match the sequence to “%1”?").arg(suggestion.value("name").toString()), QMessageBox::NoButton, this);
+        prompt.setTextFormat(Qt::PlainText);
+        const auto rate = framesPerSecond(suggestion.value("fps").toString());
+        prompt.setInformativeText(tr("%1 × %2 at %3 fps\nCurrent sequence is %4 × %5 at %6 fps.")
+                                  .arg(suggestion.value("width").toInt()).arg(suggestion.value("height").toInt())
+                                  .arg(rate, 0, 'g', 6).arg(frameSize_.width()).arg(frameSize_.height())
+                                  .arg(fps_, 0, 'g', 6));
+        auto *match = prompt.addButton(tr("Match"), QMessageBox::AcceptRole);
+        auto *keep = prompt.addButton(tr("Keep current"), QMessageBox::RejectRole);
+        prompt.setDefaultButton(match);
+        prompt.setEscapeButton(keep);
+        prompt.exec();
+        return prompt.clickedButton() == match;
     }
 
     void chooseRelink(QListWidgetItem *item) {
@@ -1164,6 +1190,7 @@ private:
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
             afterSave_ = {};
+            if (loadMode_ == LoadMode::Import) pendingImport_.clear();
             QMessageBox::warning(this, projectErrorTitle(), details);
             operationFinished();
             return;
@@ -1182,6 +1209,16 @@ private:
             return;
         }
 
+        if (loadMode_ == LoadMode::Import) {
+            if (!project.sequenceSuggestion.isEmpty() && offerSequenceMatch(project.sequenceSuggestion)) {
+                const auto unused = opening_;
+                if (startImport(true)) {
+                    QFile::remove(unused);
+                    return;
+                }
+            }
+            pendingImport_.clear();
+        }
         resetPlayback();
         if (opening) ++documentSerial_;
         const auto revision = applyRevision(project);
@@ -1520,6 +1557,7 @@ private:
     QString document_;
     QString documentHash_;
     QString pendingDocument_;
+    QStringList pendingImport_;
     QString opening_;
     QTemporaryDir workspace_;
     quint64 revisionNumber_ = 0;
