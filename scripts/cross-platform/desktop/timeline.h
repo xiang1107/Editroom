@@ -9,6 +9,7 @@
 struct TimelineClip {
     int start;
     int end;
+    QString id;
     QString path;
 };
 
@@ -24,6 +25,8 @@ public:
 
     void setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks);
     void setPosition(int frame);
+    QString selectedClip() const { return selected_; }
+    void clearSelection();
     std::function<void(int)> seek;
 
 protected:
@@ -33,10 +36,12 @@ protected:
 
 private:
     double frameX(int frame) const;
+    int frameAt(int x) const;
     void seekAt(int x);
 
     std::vector<TimelineTrack> tracks_;
     int frameCount_ = 0;
     int position_ = 0;
     double fps_ = 30;
+    QString selected_;
 };

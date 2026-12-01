@@ -96,7 +96,7 @@ def load_timeline(room, saved=None):
         source = frame(clip["sourceStart"], fps)
         if source + end - start > frame(asset["duration"], fps):
             raise ValueError(f"Clip {clip['id']} extends past its source")
-        entries.append(dict(start=start, end=end, source=source,
+        entries.append(dict(id=clip["id"], start=start, end=end, source=source,
                             path=resolve_media(asset, room.parent).as_posix()))
 
     active_tracks = []
@@ -152,7 +152,7 @@ def rebase_media(project, original_dir, destination_dir):
         project["hiddenMedia"] = [rebase_hidden(value) for value in project["hiddenMedia"]]
 
 
-def split_copy(room, destination, frame_number):
+def split_copy(room, destination, frame_number, selected_clip=None):
     saved = read_room(room)
     timeline = load_timeline(room, saved)
     if not 0 <= frame_number < timeline["frames"]:
@@ -168,15 +168,26 @@ def split_copy(room, destination, frame_number):
     minimum = Fraction(1, 2) / fps
     locked = {track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]
               if track.get("locked")}
-    new_links = {}
-    right_clips = []
-    for clip in project["clips"]:
-        if clip["trackID"].lower() in locked:
-            continue
+    def crosses_cut(clip):
         start = Fraction(str(clip["start"]))
         end = start + Fraction(str(clip["duration"]))
-        if not start + minimum < cut < end - minimum:
-            continue
+        return start + minimum < cut < end - minimum
+
+    targets = [clip for clip in project["clips"]
+               if clip["trackID"].lower() not in locked and crosses_cut(clip)]
+    if selected_clip is not None:
+        selected = next((clip for clip in targets if clip["id"].lower() == selected_clip.lower()), None)
+        if selected is None:
+            raise ValueError("The selected clip is locked or does not cross the split frame")
+        link = selected.get("linkID")
+        targets = [clip for clip in targets if clip is selected
+                   or (link and (clip.get("linkID") or "").lower() == link.lower())]
+
+    new_links = {}
+    right_clips = []
+    for clip in targets:
+        start = Fraction(str(clip["start"]))
+        end = start + Fraction(str(clip["duration"]))
         if clip["kind"] not in ("video", "audio"):
             raise ValueError(f"Cannot split unsupported clip kind: {clip['kind']}")
         validate_clip(clip, clip["kind"])
@@ -304,16 +315,19 @@ def main():
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
     parser.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     parser.add_argument("--save-copy", type=Path, help="Write the split to a new .room project")
+    parser.add_argument("--selected-clip", help="Split only this clip ID and its linked clips")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
     if args.frame is not None and args.render is None:
         parser.error("--frame requires --render")
     if (args.split_frame is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("--split-frame and --save-copy must be used together, without --render")
+    if args.selected_clip is not None and args.save_copy is None:
+        parser.error("--selected-clip requires --split-frame and --save-copy")
     try:
         room = args.room.resolve()
         if args.save_copy:
-            timeline = split_copy(room, args.save_copy.resolve(), args.split_frame)
+            timeline = split_copy(room, args.save_copy.resolve(), args.split_frame, args.selected_clip)
         else:
             timeline = load_timeline(room)
         if args.render:

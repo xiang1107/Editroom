@@ -96,7 +96,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         for (const auto &value : clips) {
             const auto clip = value.toObject();
             track.clips.push_back({clip.value("start").toInt(), clip.value("end").toInt(),
-                                   clip.value("path").toString()});
+                                   clip.value("id").toString(), clip.value("path").toString()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -138,6 +138,8 @@ public:
                 [this] { seek(position_ - 1); });
         connect(new QShortcut(QKeySequence(Qt::Key_Right), this), &QShortcut::activated, this,
                 [this] { seek(position_ + 1); });
+        connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this,
+                [this] { timeline_->clearSelection(); });
         updateActions();
     }
 
@@ -157,7 +159,10 @@ public:
         openingFrame_ = position_;
         openingSplit_ = true;
         statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(opening_).fileName()));
-        run(load_, {room_, "--split-frame", QString::number(openingFrame_), "--save-copy", opening_});
+        QStringList arguments{room_, "--split-frame", QString::number(openingFrame_), "--save-copy", opening_};
+        const auto selected = timeline_->selectedClip();
+        if (!selected.isEmpty()) arguments << "--selected-clip" << selected;
+        run(load_, arguments);
         updateActions();
     }
 
@@ -200,7 +205,7 @@ private:
         openButton_->setObjectName("openProject");
         splitButton_ = new QPushButton(tr("Split into copy..."));
         splitButton_->setObjectName("splitProject");
-        splitButton_->setToolTip(tr("Split unlocked clips at the playhead in a new .room file"));
+        splitButton_->setToolTip(tr("Split the selected clip and its links, or all unlocked clips, at the playhead"));
         exportButton_ = new QPushButton(tr("Export"));
         exportButton_->setObjectName("exportProject");
         auto *formats = new QMenu(exportButton_);

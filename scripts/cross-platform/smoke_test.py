@@ -121,6 +121,21 @@ def verify_split(room, invocation):
     invalid = subprocess.run([*invocation, "--split-frame", "0", "--save-copy", str(rejected)],
                              capture_output=True, text=True)
     require(invalid.returncode != 0 and not rejected.exists(), "Split at an empty boundary created a file")
+    selected_target = destination / "selected split.room"
+    selected_id = original["clips"][1]["id"].lower()
+    subprocess.run([*invocation, "--split-frame", "45", "--save-copy", str(selected_target),
+                    "--selected-clip", selected_id], check=True, capture_output=True)
+    selected = json.loads(selected_target.read_text(encoding="utf-8"))["project"]["clips"]
+    require(len(selected) == 6, "Expected the selected video and linked audio to split")
+    require(selected[0] == original["clips"][0] and selected[3] == original["clips"][3],
+            "Selected split affected an unrelated clip")
+    require(selected[4]["linkID"] == selected[5]["linkID"] != selected[1]["linkID"],
+            "Selected split did not relink the right-hand pair")
+    for frame_number, clip in ((30, original["clips"][1]), (45, original["clips"][3])):
+        invalid = subprocess.run([*invocation, "--split-frame", str(frame_number), "--save-copy",
+                                  str(rejected), "--selected-clip", clip["id"]], capture_output=True)
+        require(invalid.returncode != 0 and not rejected.exists(),
+                "Locked or out-of-range selection fell through to other clips")
     return target
 
 
@@ -199,7 +214,7 @@ def main():
                 require(Path(clip["path"]).parent == room.parent / "media & clips", "Wrong media link")
         print(f"PASS: project parsing, source trim and relative media links ({room})", flush=True)
         split = verify_split(room, invocation)
-        print("PASS: split, linked clips, locked track, relocated copy and overwrite protection", flush=True)
+        print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):
