@@ -538,6 +538,21 @@ def verify_track_settings(room, tool, melt=None):
     visible_plan = change(hidden, reversed_hide, video.lower(), "hidden", "off")
     require(any(track["id"] == video and track["enabled"] for track in visible_plan["displayTracks"]),
             "Could not show a hidden video track")
+    locked = room.with_name("track-locked.room")
+    locked_plan = change(room, locked, video, "locked", "on")
+    lock = next(track for track in locked_plan["displayTracks"] if track["id"] == video)
+    require(lock["locked"] and lock["enabled"] and locked_plan["tracks"][3]["locked"],
+            "Lock was not reflected in the timeline")
+    selected = lock["clips"][0]["id"]
+    rejected_copy = room.with_name("locked-edit.room")
+    blocked = subprocess.run([*args, str(locked), "--delete", "--selected-clip", selected,
+                              "--save-copy", str(rejected_copy)], capture_output=True)
+    require(blocked.returncode != 0 and not rejected_copy.exists(), "A newly locked clip could be deleted")
+    unlocked = room.with_name("track-unlocked.room")
+    unlocked_plan = change(locked, unlocked, video, "locked", "off")
+    unlocked_track = next(track for track in unlocked_plan["displayTracks"] if track["id"] == video)
+    require(not unlocked_track["locked"] and unlocked_track["clips"] == lock["clips"],
+            "Unlock changed track content or left the track locked")
     invalid = room.with_name("track-invalid.room")
     rejected = subprocess.run([*args, str(room), "--track-setting", audio, "hidden", "on",
                                "--save-copy", str(invalid)], capture_output=True)
@@ -643,7 +658,7 @@ def main():
         verify_move(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked moves, overlaps, locks and timeline boundaries", flush=True)
         verify_track_settings(room, tool, None if args.prepare_only else melt)
-        print("PASS: video visibility, audio mute and solo, and inactive tracks remain visible", flush=True)
+        print("PASS: video visibility, audio mute and solo, track lock, and inactive tracks remain visible", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):

@@ -552,6 +552,8 @@ private:
             addToggle(tr("Mute audio track"), "muted", track.muted);
             addToggle(tr("Solo audio track"), "solo", track.solo);
         }
+        controls.addSeparator();
+        addToggle(tr("Lock track"), "locked", track.locked);
         const auto *action = controls.exec(position);
         if (!action || !openButton_->isEnabled()) return;
         const auto target = nextWorkingCopy();

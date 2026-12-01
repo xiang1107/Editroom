@@ -250,7 +250,7 @@ def track_setting_copy(room, destination, track_id, setting, enabled):
         for track in project[kind + "Tracks"]:
             if track["id"].lower() != track_id.lower():
                 continue
-            if setting not in choices:
+            if setting != "locked" and setting not in choices:
                 raise ValueError(f"The {setting} setting is unavailable on a {kind} track")
             track[setting] = enabled
             return write_project_copy(saved, room, destination)
@@ -674,7 +674,7 @@ def main():
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
-                       help="Set hidden, muted or solo to on or off for a track")
+                       help="Set hidden, muted, solo or locked to on or off for a track")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
