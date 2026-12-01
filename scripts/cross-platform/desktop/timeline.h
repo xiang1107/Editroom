@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QString>
 #include <QWidget>
 
@@ -19,6 +20,8 @@ struct TimelineClip {
     double fadeOut;
     QString fadeInCurve;
     QString fadeOutCurve;
+    QString kind;
+    QJsonObject titleStyle;
 };
 
 struct TimelineTrack {

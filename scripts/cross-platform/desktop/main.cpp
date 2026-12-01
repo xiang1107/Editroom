@@ -6,6 +6,7 @@
 #include <QAudioOutput>
 #include <QMediaDevices>
 #endif
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QColorDialog>
 #include <QComboBox>
@@ -18,6 +19,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QFontComboBox>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -32,6 +34,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
+#include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
@@ -145,7 +148,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("offline").toBool(),
                                    clip.value("gainDB").toDouble(), clip.value("duration").toDouble(),
                                    clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
-                                   clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString()});
+                                   clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
+                                   clip.value("kind").toString(), clip.value("textStyle").toObject()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -322,6 +326,10 @@ private:
         clipGainAction_->setObjectName("setAudioClipGain");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
+        addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
+        editTitleAction_ = edit->addAction(tr("Edit selected title..."), this, [this] { editTitle(false); });
+        addTitleAction_->setObjectName("insertTitle");
+        editTitleAction_->setObjectName("editTitle");
         audioFadesAction_ = edit->addAction(tr("Set audio fades..."), this, [this] { setClipFades(false); });
         audioFadesAction_->setObjectName("setAudioFades");
         videoFadesAction_ = edit->addAction(tr("Set video fades..."), this, [this] { setClipFades(true); });
@@ -631,6 +639,74 @@ private:
         if (!color.isValid()) return;
         const auto hex = color.name(QColor::HexRgb) + QString("%1").arg(color.alpha(), 2, 16, QChar('0'));
         applyTimelineEdit({"--add-solid", QString::number(std::max(0, position_)), "5", hex});
+    }
+
+    void editTitle(bool inserting) {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (inserting ? !addTitleAction_->isEnabled() : !editTitleAction_->isEnabled() || !clip) return;
+        const auto clipId = inserting ? QString{} : clip->id;
+        const auto style = inserting ? QJsonObject{} : clip->titleStyle;
+        QDialog dialog(this);
+        dialog.setWindowTitle(inserting ? tr("Insert title") : tr("Edit title"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *text = new QPlainTextEdit(style.value("string").toString());
+        text->setObjectName("titleText");
+        text->setPlaceholderText(tr("Enter the title"));
+        text->setMinimumHeight(95);
+        layout->addRow(tr("Text"), text);
+
+        auto *family = new QFontComboBox;
+        const auto initialFamily = style.value("fontName").toString();
+        if (!initialFamily.isEmpty()) family->setCurrentFont(QFont(initialFamily));
+        layout->addRow(tr("Font"), family);
+        auto number = [&](const QString &label, double value, double min, double max, const QString &suffix) {
+            auto *input = new QDoubleSpinBox;
+            input->setRange(min, max);
+            input->setDecimals(1);
+            input->setSuffix(suffix);
+            input->setValue(value);
+            layout->addRow(label, input);
+            return input;
+        };
+        auto *size = number(tr("Size"), style.value("size").toDouble(110), 1, 1080, tr(" px"));
+        auto *x = number(tr("Horizontal position"), 100 * style.value("x").toDouble(0.5), -100, 200, "%");
+        auto *y = number(tr("Vertical position"), 100 * style.value("y").toDouble(0.5), -100, 200, "%");
+        auto *bold = new QCheckBox(tr("Bold"));
+        bold->setChecked(style.value("bold").toBool(true));
+        layout->addRow(QString{}, bold);
+        const auto rgba = style.value("color").toObject();
+        auto color = QColor::fromRgbF(rgba.value("r").toDouble(1), rgba.value("g").toDouble(1),
+                                      rgba.value("b").toDouble(1), rgba.value("a").toDouble(1));
+        auto *picker = new QPushButton(color.name(QColor::HexArgb));
+        connect(picker, &QPushButton::clicked, &dialog, [&] {
+            const auto value = QColorDialog::getColor(color, &dialog, tr("Title color"),
+                                                       QColorDialog::ShowAlphaChannel);
+            if (!value.isValid()) return;
+            color = value;
+            picker->setText(color.name(QColor::HexArgb));
+        });
+        layout->addRow(tr("Color"), picker);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        connect(text, &QPlainTextEdit::textChanged, &dialog, [&] {
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!text->toPlainText().trimmed().isEmpty());
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(!text->toPlainText().trimmed().isEmpty());
+        layout->addRow(buttons);
+        if (dialog.exec() != QDialog::Accepted) return;
+        const QJsonObject newColor{{"r", color.redF()}, {"g", color.greenF()},
+                                   {"b", color.blueF()}, {"a", color.alphaF()}};
+        const QJsonObject data{{"string", text->toPlainText()}, {"fontName", family->currentFont().family()},
+                               {"bold", bold->isChecked()}, {"size", size->value()}, {"color", newColor},
+                               {"x", x->value() / 100}, {"y", y->value() / 100}};
+        const auto json = QString::fromUtf8(QJsonDocument(data).toJson(QJsonDocument::Compact));
+        if (inserting) {
+            applyTimelineEdit({"--insert-title", QString::number(std::max(0, position_)), "5", json});
+        } else {
+            applyTimelineEdit({"--update-title", json, "--selected-clip", clipId});
+        }
     }
 
     void setClipFades(bool video) {
@@ -1167,6 +1243,9 @@ private:
         moveAction_->setEnabled(deleteButton_->isEnabled());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
         addSolidAction_->setEnabled(saveAsAction_->isEnabled());
+        addTitleAction_->setEnabled(saveAsAction_->isEnabled());
+        const auto *visual = timeline_->selectedClipOfKind(true);
+        editTitleAction_->setEnabled(deleteButton_->isEnabled() && visual && visual->kind == "text");
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
@@ -1236,6 +1315,8 @@ private:
     QAction *moveAction_;
     QAction *clipGainAction_;
     QAction *addSolidAction_;
+    QAction *addTitleAction_;
+    QAction *editTitleAction_;
     QAction *audioFadesAction_;
     QAction *videoFadesAction_;
     QAction *addVideoTrack_;

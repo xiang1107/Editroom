@@ -60,6 +60,7 @@ jobs:
             ffmpeg:p
             mlt:p
             gdk-pixbuf2:p
+            pango:p
       - name: Build the desktop app
         run: |
           cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release

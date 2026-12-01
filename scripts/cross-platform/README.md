@@ -1,6 +1,6 @@
 # Editroom cross-platform media prototype
 
-This command-line prototype reads a version 1 `.room` project and renders a basic SDR timeline with MLT. Inspection and rendering read from the project and its media. It supports video and audio cuts, source trims, track ordering, gaps, video track visibility, audio mute and solo, and audio mixing. It reports unsupported active effects such as titles, transitions, speed changes, and custom gain. It exports H.264/AAC MP4, 48 kHz stereo PCM WAV, or a PNG of an individual timeline frame.
+This command-line prototype reads a version 1 `.room` project and renders a basic SDR timeline with MLT. Inspection and rendering read from the project and its media. It supports video and audio cuts, source trims, track ordering, gaps, video track visibility, audio mute and solo, and audio mixing. It reports unsupported active effects such as transitions, speed changes, and custom gain. It exports H.264/AAC MP4, 48 kHz stereo PCM WAV, or a PNG of an individual timeline frame.
 
 Media resolves relative to the project first, then by its original absolute path. Copy the project and media with their relative layout intact. The prototype ignores macOS bookmarks and cached transcodes. Missing source files stay in the library and on the timeline as offline clips. Previews omit their picture and sound. An export that includes offline clips on enabled tracks reports the missing media. Double-click an offline item in the Media panel or choose **Relink media** from its context menu. Relinking preserves the asset identity and all clip edits, and requires a replacement that covers the existing clips.
 
@@ -20,11 +20,11 @@ python3 -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 Open the [MSYS2 UCRT64 shell](https://www.msys2.org/) and run:
 
 ```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-mlt mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-gdk-pixbuf2
+pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-mlt mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-gdk-pixbuf2 mingw-w64-ucrt-x86_64-pango
 python -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 ```
 
-The [MSYS2 MLT package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-mlt) provides `melt.exe`. The smoke test also accepts explicit executable paths through `--melt`, `--ffmpeg`, and `--ffprobe`. The MLT installation needs its `avformat` and `pixbuf` modules and access to the `libx264` encoder for the MP4 test. The installed dependencies are for development testing. Review the enabled Qt, MLT and FFmpeg components before bundling a release.
+The [MSYS2 MLT package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-mlt) provides `melt.exe`. The smoke test also accepts explicit executable paths through `--melt`, `--ffmpeg`, and `--ffprobe`. The MLT installation needs its `avformat` and `pixbuf` modules with Pango support and access to the `libx264` encoder for the MP4 test. The installed dependencies are for development testing. Review the enabled Qt, MLT and FFmpeg components before bundling a release.
 
 ## Try a project
 
@@ -87,7 +87,7 @@ python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip 
 
 Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to append audio, video or still images. Supported still formats are PNG, JPEG, BMP and TIFF. Still clips start at five seconds and preserve their aspect ratio and transparency. Click or drag the timeline to preview a frame, use Left and Right to step one frame, or double-click a listed asset to jump to its first visible use.
 
-Use **Edit → Insert solid color** to add a color clip at the earliest free position, starting at the playhead. The color picker supports transparency.
+Use **Edit → Insert solid color** to add a color clip at the earliest free position, starting at the playhead. The color picker supports transparency. **Edit → Insert title** and **Edit selected title** let you set multiline text, font, size, color, weight and position. Installed fonts are used on the rendering platform.
 
 Select a clip and use the ruler to move the playhead without clearing the selection. **Split** cuts the selected clip and its links, or all unlocked clips at the playhead when nothing is selected. **Trim** shortens the selected clip without shifting later clips. **Delete** removes the selected clip and its unlocked links. **Shift+Delete** performs a ripple delete. Use **Edit → Undo** and **Redo** to revisit earlier edits, including the playhead position and marked range. Opening a project starts a new history.
 

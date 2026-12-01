@@ -763,6 +763,52 @@ def verify_solids(room, tool, melt=None):
             "Range export did not keep the generated solid visible")
 
 
+def verify_titles(room, tool, melt=None):
+    original = room.read_bytes()
+    document = json.loads(original)
+    document["project"].update(width=320, height=180)
+    source = room.with_name("title-input.room")
+    source.write_text(json.dumps(document), encoding="utf-8")
+    data = dict(string="Hello <&>\nEditroom", fontName="Sans", size=155, x=0.64, y=0.32,
+                bold=True, color=dict(r=1, g=1, b=1, a=1))
+    title = room.with_name("title.room")
+    args = [sys.executable, str(PROBE)]
+    plan = json.loads(subprocess.check_output([*args, str(source), "--insert-title", "15", "0.5",
+                                              json.dumps(data), "--save-copy", str(title)], encoding="utf-8"))
+    saved = json.loads(title.read_text(encoding="utf-8"))["project"]
+    clip = saved["clips"][-1]
+    require(clip["kind"] == "text" and clip["text"] == data and clip["start"] == 0.5
+            and clip["trackID"] == saved["videoTracks"][1]["id"] and plan["focusFrame"] == 15,
+            "Title did not use the free overlay track or preserve its settings")
+    require(room.read_bytes() == original, "Title insertion changed the source project")
+
+    updated = title.with_name("updated-title.room")
+    subprocess.run([*args, str(title), "--selected-clip", clip["id"], "--update-title",
+                    '{"string":"Saved title","y":0.68}', "--save-copy", str(updated)],
+                   capture_output=True, check=True)
+    replacement = json.loads(updated.read_text(encoding="utf-8"))["project"]["clips"][-1]
+    require(replacement == dict(clip, text=dict(data, string="Saved title", y=0.68)),
+            "Changing title content affected its other fields")
+    if melt is None:
+        return
+
+    def glyph_positions(project, label):
+        still = room.with_name(label + ".png")
+        subprocess.run([*args, str(project), "--render", str(still), "--frame", "20", "--melt", melt],
+                       check=True)
+        pixels = ffmpeg(tool, "-i", str(still), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 320 * 180 * 3, "Title preview has the wrong canvas")
+        verify_pixel(15, pixels[:3])
+        positions = [(i % 320, i // 320) for i, pixel in enumerate(zip(
+            pixels[0::3], pixels[1::3], pixels[2::3])) if min(pixel) > 175]
+        require(len(positions) > 300, "Rendered title has no visible letters")
+        return [sum(point[axis] for point in positions) / len(positions) for axis in (0, 1)]
+
+    first, second = glyph_positions(title, "title-frame"), glyph_positions(updated, "updated-title-frame")
+    require(first[0] > 175 and first[1] < 80 and second[1] - first[1] > 48,
+            f"Title is not positioned at the selected anchor: {first}, {second}")
+
+
 def verify_track_structure(room):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -1045,6 +1091,8 @@ def main():
         print("PASS: vertical and diagonal moves, linked timing, destination types and locks", flush=True)
         verify_solids(room, tool, None if args.prepare_only else melt)
         print("PASS: solid insertion, splitting, transparency and marked export", flush=True)
+        verify_titles(room, tool, None if args.prepare_only else melt)
+        print("PASS: multiline title insert/edit, positioning and transparent compositing", flush=True)
         verify_offline_media(room, tool, None if args.prepare_only else melt)
         print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:

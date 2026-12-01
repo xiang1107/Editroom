@@ -112,7 +112,7 @@ def limit_fades(clip):
 
 
 def validate_clip(clip, kind):
-    if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image")):
+    if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
@@ -188,24 +188,26 @@ def load_timeline(room, saved=None):
         else:
             name = "Solid" if clip["kind"] == "solid" else (clip.get("text") or {}).get("string", clip["kind"])
             shown = dict(name=name, path="", offline=False)
-        shown.update(id=clip["id"], start=start, end=end, duration=clip["duration"],
+        shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
                      gainDB=clip.get("gainDB", 0),
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
+        if clip["kind"] == "text":
+            shown["textStyle"] = clip.get("text")
         display_tracks[track_id]["clips"].append(shown)
         if not enabled:
             continue
         validate_clip(clip, kind)
         if kind == "audio" and track.get("duckUnder"):
             raise ValueError(f"Audio track {track['id']} uses ducking")
-        solid, still = clip["kind"] == "solid", clip["kind"] == "image"
-        if not solid and asset is None:
+        solid, still, title = (clip["kind"] == kind for kind in ("solid", "image", "text"))
+        if not (solid or title) and asset is None:
             raise ValueError(f"Clip {clip['id']} references a missing asset")
         if still and asset["kind"] != "image":
             raise ValueError(f"Image clip {clip['id']} does not reference an image")
-        source = 0 if solid or still else frame(clip["sourceStart"], fps)
-        if not (solid or still) and source + end - start > frame(asset["duration"], fps):
+        source = 0 if solid or still or title else frame(clip["sourceStart"], fps)
+        if not (solid or still or title) and source + end - start > frame(asset["duration"], fps):
             raise ValueError(f"Clip {clip['id']} extends past its source")
         if shown["offline"]:
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
@@ -221,6 +223,8 @@ def load_timeline(room, saved=None):
                 entry.update(color=solid_color(clip["color"]), generatorLength=end - start)
             if still:
                 entry.update(still=True, generatorLength=end - start)
+            if title:
+                entry.update(title=title_style(clip["text"]), generatorLength=end - start)
             if kind == "audio":
                 gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
@@ -332,7 +336,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     for clip in targets:
         start = Fraction(str(clip["start"]))
         end = start + Fraction(str(clip["duration"]))
-        if clip["kind"] not in ("video", "audio", "solid", "image"):
+        if clip["kind"] not in ("video", "audio", "solid", "image", "text"):
             raise ValueError(f"Cannot edit unsupported clip kind: {clip['kind']}")
         validate_clip(clip, "audio" if clip["kind"] == "audio" else "video")
         if operation == "trim-tail":
@@ -409,7 +413,7 @@ def edit_gain(value):
 def editable_clip(project, clip_id, kind):
     selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
     if selected is None or (selected["kind"] != kind and not
-                            (kind == "video" and selected["kind"] in ("solid", "image"))):
+                            (kind == "video" and selected["kind"] in ("solid", "image", "text"))):
         raise ValueError(f"Select a {kind} clip to edit")
     if selected["trackID"].lower() in locked_tracks(project):
         raise ValueError("The selected clip is on a locked track")
@@ -659,6 +663,80 @@ def visual_spot(project, start_frame, length, fps):
     return track["id"], start_frame
 
 
+def title_style(style):
+    text = style["string"]
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("A title needs text")
+    x, y, size = (float(style[key]) for key in ("x", "y", "size"))
+    if not all(math.isfinite(value) for value in (x, y, size)) or size <= 0:
+        raise ValueError("Title position and size must be finite, with a positive size")
+    solid_color(style["color"])
+    outline = style.get("outline") or {}
+    if outline.get("on"):
+        outline_width = float(outline["width"])
+        if not math.isfinite(outline_width) or outline_width < 0:
+            raise ValueError("Title outline width must be finite and nonnegative")
+        solid_color(outline["color"])
+    if (style.get("shadow") or {}).get("on"):
+        raise ValueError("Title shadows are not supported by this renderer")
+    return style
+
+
+def title_copy(room, destination, data, *, position=None, seconds=None, selected_clip=None):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    style = json.loads(data)
+    if not isinstance(style, dict):
+        raise ValueError("Title style must be a JSON object")
+    if selected_clip is not None:
+        clip = editable_clip(project, selected_clip, "text")
+        clip["text"] = title_style(dict(clip["text"], **style))
+        return write_project_copy(saved, room, destination)
+
+    timeline = load_timeline(room, saved)
+    if not 0 <= position <= timeline["frames"]:
+        raise ValueError("Place the playhead within the timeline")
+    fps = Fraction(timeline["fps"])
+    length = frame(seconds, fps)
+    if length < 1:
+        raise ValueError("A title must last at least one frame")
+    track, start = visual_spot(project, position, length, fps)
+    clip = make_clip("text", track, float(start / fps), float(length / fps))
+    clip["text"] = title_style(dict(clip["text"], **style))
+    project["clips"].append(clip)
+    project["settingsLocked"] = True
+    return dict(write_project_copy(saved, room, destination), focusFrame=start)
+
+
+def title_producer(root, identifier, style, length, width, height):
+    duration = {"in": "0", "out": str(length - 1)}
+    base, words = identifier + "_transparent", identifier + "_glyphs"
+    blank = ET.SubElement(root, "producer", id=base, **duration)
+    properties(blank, mlt_service="color", resource="0x00000000", length=length, eof="pause")
+    glyphs = ET.SubElement(root, "producer", id=words, **duration)
+    settings = dict(mlt_service="pango", resource="+", text=style["string"],
+                    family=style["fontName"] or "Sans", align="centre",
+                    size=max(1, round(float(style["size"]) * height / 1080)),
+                    weight=700 if style.get("bold") else 400,
+                    fgcolour=solid_color(style["color"]), bgcolour="0x00000000", length=length)
+    outline = style.get("outline") or {}
+    if outline.get("on"):
+        settings.update(outline=max(0, round(float(outline["width"]) * height / 1080)),
+                        olcolour=solid_color(outline["color"]))
+    properties(glyphs, **settings)
+
+    title = ET.SubElement(root, "tractor", id=identifier, **duration)
+    for source in (base, words):
+        ET.SubElement(title, "track", producer=source, hide="audio")
+    blend = ET.SubElement(title, "transition", **duration)
+    x = round((float(style["x"]) - 0.5) * width)
+    y = round((float(style["y"]) - 0.5) * height)
+    properties(blend, mlt_service="composite", a_track=0, b_track=1, fill=0, progressive=1,
+               geometry=f"{x}/{y}:{width}x{height}:100", halign="centre", valign="middle")
+    return title
+
+
 def add_solid_copy(room, destination, position, length_seconds, color_text):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -889,6 +967,8 @@ def write_mlt(timeline, destination):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 properties(chain, mlt_service="color", resource=clip["color"], length=clip["generatorLength"],
                            eof="pause")
+            elif "title" in clip:
+                chain = title_producer(root, identifier, clip["title"], clip["generatorLength"], width, height)
             elif clip.get("still"):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 resource = image_resource(clip["path"], destination.parent, identifier)
@@ -1028,6 +1108,9 @@ def main():
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
+    edits.add_argument("--insert-title", nargs=3, metavar=("FRAME", "SECONDS", "STYLE_JSON"),
+                       help="Insert a title at or after a timeline frame")
+    edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
@@ -1066,6 +1149,10 @@ def main():
         operation = "relink"
     if args.add_solid:
         operation = "add-solid"
+    if args.insert_title:
+        operation = "insert-title"
+    if args.update_title is not None:
+        operation = "update-title"
     if args.clip_gain is not None:
         operation = "clip-gain"
     if args.audio_fades is not None:
@@ -1085,11 +1172,11 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title"):
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1106,6 +1193,11 @@ def main():
             timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
+        elif args.insert_title:
+            position, seconds, style = args.insert_title
+            timeline = title_copy(room, args.save_copy.resolve(), style, position=int(position), seconds=seconds)
+        elif args.update_title is not None:
+            timeline = title_copy(room, args.save_copy.resolve(), args.update_title, selected_clip=args.selected_clip)
         elif args.add_solid:
             position, seconds, color = args.add_solid
             timeline = add_solid_copy(room, args.save_copy.resolve(), int(position), seconds, color)
