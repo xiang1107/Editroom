@@ -397,6 +397,22 @@ def new_project(destination):
     return write_room(dict(version=1, project=project), destination)
 
 
+def save_project_as(room, destination, in_frame=None, out_frame=None):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    project = saved["project"]
+    fps = Fraction(timeline["fps"])
+    for key, position in (("inPoint", in_frame), ("outPoint", out_frame)):
+        if position == -1:
+            project.pop(key, None)
+        elif position is not None:
+            if not 0 <= position <= timeline["frames"]:
+                raise ValueError(f"{key} must be within the timeline")
+            project[key] = float(position / fps)
+    return write_project_copy(saved, room, destination)
+
+
 def write_project_copy(saved, room, destination):
     rebase_media(saved["project"], room.parent, destination.parent)
     return write_room(saved, destination)
@@ -546,6 +562,7 @@ def main():
                            help="Export timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
     edits.add_argument("--new", action="store_true", help="Create a blank project at the given .room path")
+    edits.add_argument("--copy-project", type=Path, metavar="FILE", help="Save the project as a new .room file")
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
                        help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
@@ -554,6 +571,8 @@ def main():
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
+    parser.add_argument("--in-frame", type=int, help="Set the copy's in point, or -1 to clear it")
+    parser.add_argument("--out-frame", type=int, help="Set the copy's out point, or -1 to clear it")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
@@ -570,6 +589,10 @@ def main():
         operation = "append"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
+    if args.copy_project is not None and args.render is not None:
+        parser.error("--copy-project cannot be combined with --render")
+    if (args.in_frame is not None or args.out_frame is not None) and args.copy_project is None:
+        parser.error("--in-frame and --out-frame require --copy-project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "append"):
@@ -580,6 +603,8 @@ def main():
         room = args.room.resolve()
         if args.new:
             timeline = new_project(room)
+        elif args.copy_project is not None:
+            timeline = save_project_as(room, args.copy_project.resolve(), args.in_frame, args.out_frame)
         elif args.append_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
         elif deleting:

@@ -134,7 +134,7 @@ QString backendError(QProcess &process) {
     return lines.constLast();
 }
 
-enum class LoadMode { Open, New, Edit, Import, Undo, Redo };
+enum class LoadMode { Open, New, SaveAs, Edit, Import, Undo, Redo };
 
 struct Revision {
     QString filename;
@@ -235,6 +235,11 @@ protected:
 
 private:
     void buildUi() {
+        auto *file = menuBar()->addMenu(tr("&File"));
+        saveAsAction_ = file->addAction(tr("Save &As..."), this, [this] { chooseSaveAs(); });
+        saveAsAction_->setShortcuts(QKeySequence::SaveAs);
+        saveAsAction_->setObjectName("saveProjectAs");
+
         auto *edit = menuBar()->addMenu(tr("&Edit"));
         undoAction_ = edit->addAction(tr("&Undo"), this, [this] { restoreRevision(LoadMode::Undo); });
         redoAction_ = edit->addAction(tr("&Redo"), this, [this] { restoreRevision(LoadMode::Redo); });
@@ -440,6 +445,17 @@ private:
         return filename;
     }
 
+    void chooseSaveAs() {
+        if (!saveAsAction_->isEnabled()) return;
+        const auto filename = chooseRoomCopy("-copy.room", tr("Save Editroom project as"));
+        if (filename.isEmpty()) return;
+        const auto target = QFileInfo(filename).absoluteFilePath();
+        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(target).fileName()));
+        const QStringList arguments{room_, "--copy-project", target, "--in-frame", QString::number(in_),
+                                    "--out-frame", QString::number(out_)};
+        loadProject(LoadMode::SaveAs, target, position_, arguments);
+    }
+
     void chooseEdit(const QString &operation, const QString &suffix, const QString &title) {
         editTo(chooseRoomCopy(suffix, title), operation);
     }
@@ -509,6 +525,8 @@ private:
         case LoadMode::New:
             undo_.clear();
             redo_.clear();
+            [[fallthrough]];
+        case LoadMode::SaveAs:
             return {opening_, openingFrame_, project.inPoint, project.outPoint};
         case LoadMode::Edit:
         case LoadMode::Import:
@@ -532,6 +550,7 @@ private:
         switch (loadMode_) {
         case LoadMode::Open: return tr("Could not open project");
         case LoadMode::New: return tr("Could not create project");
+        case LoadMode::SaveAs: return tr("Could not save project copy");
         case LoadMode::Edit: return tr("Could not save project edit");
         case LoadMode::Import: return tr("Could not import media");
         case LoadMode::Undo: return tr("Could not undo edit");
@@ -544,6 +563,7 @@ private:
         switch (loadMode_) {
         case LoadMode::Open: return tr("Opened %1").arg(name);
         case LoadMode::New:
+        case LoadMode::SaveAs:
         case LoadMode::Edit:
         case LoadMode::Import: return tr("Saved %1").arg(name);
         case LoadMode::Undo: return tr("Undid edit");
@@ -835,6 +855,7 @@ private:
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         newButton_->setEnabled(openButton_->isEnabled());
+        saveAsAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         undoAction_->setEnabled(openButton_->isEnabled() && !undo_.empty());
         redoAction_->setEnabled(openButton_->isEnabled() && !redo_.empty());
         playButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
@@ -890,6 +911,7 @@ private:
     Revision previous_;
     std::vector<Revision> undo_;
     std::vector<Revision> redo_;
+    QAction *saveAsAction_;
     QAction *undoAction_;
     QAction *redoAction_;
     QLabel *projectName_;

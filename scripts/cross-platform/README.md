@@ -47,6 +47,16 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 
 For MP4 or WAV, add `--export-range START END` to export a frame interval. It starts at the zero-based START frame and excludes END.
 
+## Save the current project under a new name
+
+Use **File → Save As** to save the current edit and its marked range to a new `.room` file. Relative media paths are recalculated when the destination is in another folder. The desktop switches to the new file and keeps the current undo and redo history.
+
+```sh
+python3 -B scripts/cross-platform/room_probe.py build/edit.room --copy-project build/checkpoint.room --in-frame 36 --out-frame 66
+```
+
+Frame values are optional and zero-based. Use `-1` to clear a saved point in the copy.
+
 ## Append audio or video in a project copy
 
 Use FFprobe to import local SDR video or audio. Each file is appended at the end of the timeline. A video with sound creates linked video and audio clips. The project retains its frame size and frame rate, and repeat imports reuse the asset.
@@ -67,7 +77,7 @@ Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, toget
 
 ## Build the desktop prototype
 
-The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to select audio or video files, append them to the timeline and open the saved project copy. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Changes to points in the desktop prototype last for the current session. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks.
+The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to select audio or video files, append them to the timeline and open the saved project copy. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Use **Save As** to write changes to those points to a new project file. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks.
 
 Press **Space** or click **Play** for continuous audio/video playback. The first play after opening or editing a project renders a temporary H.264 preview up to 960×540. Play and pause reuse that cache until the project changes. Timeline clicks and frame stepping pause playback and display the exact selected frame. MP4 and WAV exports use the project settings. **Edit → Undo** and **Redo** switch between successful edits in the current session. They also restore the playhead and marked range. Opening a project starts a new history. The saved versions remain as separate files. In-place saving is future work.
 

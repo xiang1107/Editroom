@@ -108,6 +108,37 @@ def verify_new_project(directory):
     require(failed.returncode != 0 and not invalid.exists(), "New project accepted an invalid extension")
 
 
+def verify_save_as(room, invocation):
+    before = room.read_bytes()
+    directory = room.parent / "project backups"
+    directory.mkdir()
+    target = directory / "checkpoint.room"
+    args = [*invocation, "--copy-project", str(target), "--in-frame", "36", "--out-frame", "66"]
+    plan = json.loads(subprocess.check_output(args, encoding="utf-8"))
+    require((plan["inPoint"], plan["outPoint"]) == (36, 66), "Copy has incorrect range")
+    saved = json.loads(target.read_text(encoding="utf-8"))["project"]
+    original = json.loads(before)["project"]
+    require((saved["inPoint"], saved["outPoint"]) == (1.2, 2.2), "Range was not written to .room in seconds")
+    require(saved["clips"] == original["clips"] and saved["extraMetadata"] == original["extraMetadata"],
+            "Save As altered clip timing or unknown fields")
+    require(saved["assets"][0]["relativePath"] == "../media & clips/red.mp4", "Copy did not rebase its sources")
+    require(json.loads(subprocess.check_output([sys.executable, str(PROBE), str(target)],
+                                              encoding="utf-8")) == plan, "Copy could not be reopened")
+    require(room.read_bytes() == before, "Save As changed the original file")
+    duplicate = subprocess.run(args, capture_output=True)
+    require(duplicate.returncode != 0, "Save As overwrote an existing project")
+
+    cleared = directory / "cleared in.room"
+    saved_args = [sys.executable, str(PROBE), str(target)]
+    plan = json.loads(subprocess.check_output([*saved_args, "--copy-project", str(cleared),
+                                               "--in-frame", "-1"], encoding="utf-8"))
+    require("inPoint" not in plan and plan["outPoint"] == 66, "Copy did not clear just the in point")
+    invalid = directory / "invalid.room"
+    rejected = subprocess.run([*invocation, "--copy-project", str(invalid), "--out-frame", "91"],
+                              capture_output=True)
+    require(rejected.returncode != 0 and not invalid.exists(), "Save As stored a point outside the timeline")
+
+
 def verify_split(room, invocation):
     before = room.read_bytes()
     original = json.loads(before)["project"]
@@ -463,6 +494,8 @@ def main():
             for clip in track["clips"]:
                 require(Path(clip["path"]).parent == room.parent / "media & clips", "Wrong media link")
         print(f"PASS: project parsing, source trim and relative media links ({room})", flush=True)
+        verify_save_as(room, invocation)
+        print("PASS: Save As retains mark positions, media relinking and source project", flush=True)
         split = verify_split(room, invocation)
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
