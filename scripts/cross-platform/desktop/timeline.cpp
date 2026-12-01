@@ -146,7 +146,9 @@ void TimelineView::paintEvent(QPaintEvent *) {
             painter.drawRoundedRect(block, 4, 4);
             if (block.width() > 17) {
                 painter.setPen(QColor("#e6edf8"));
-                const auto name = clip.frozen ? tr("%1 (freeze)").arg(clip.name) : clip.name;
+                auto name = clip.name;
+                if (clip.frozen) name = tr("%1 (freeze)").arg(name);
+                if (clip.speed != 1) name = tr("%1 (%2%)").arg(name).arg(clip.speed * 100, 0, 'g', 6);
                 const auto label = metrics.elidedText(name, Qt::ElideRight, int(block.width()) - 14);
                 painter.drawText(block.adjusted(7, 0, -7, 0), Qt::AlignVCenter, label);
             }

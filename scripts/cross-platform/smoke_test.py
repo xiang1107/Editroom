@@ -456,6 +456,82 @@ def verify_sequence_rounding(room, invocation, tool, melt):
             "A clip shorter than one new output frame was erased or moved")
 
 
+def verify_speed(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    document = json.loads(before)
+    project = document["project"]
+    lower, video, audio, locked = project["clips"]
+    video["sourceStart"] = 0.1
+    follower = dict(lower, id=uid("clip after speed change"), trackID=video["trackID"], start=2, duration=0.25)
+    project["clips"].append(follower)
+    source = room.with_name("speed-source.room")
+    source.write_text(json.dumps(document), encoding="utf-8")
+    command = invocation[:-1]
+    speed_args = [*command, str(source), "--selected-clip", video["id"], "--clip-speed"]
+    fast = room.with_name("speed-fast.room")
+    plan = json.loads(subprocess.check_output([*speed_args, "2", "--save-copy", str(fast)], encoding="utf-8"))
+    clips = json.loads(fast.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips[1] == dict(video, speed=2, duration=0.5) and clips[2]["speed"] == 2
+            and abs(clips[2]["duration"] - 23 / FPS) < 1e-9 and clips[2]["linkID"] == audio["linkID"],
+            "Speed change lost a source span or changed the linked audio timing")
+    require(clips[0] == lower and clips[3] == locked and clips[4] == follower
+            and plan["focusClip"] == video["id"], "Faster speed affected other clips or cleared the selection")
+
+    slow = room.with_name("speed-slow.room")
+    subprocess.run([*speed_args, "1/2", "--save-copy", str(slow)], capture_output=True, check=True)
+    clips = json.loads(slow.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips[1] == dict(video, speed=0.5, duration=2) and clips[2] == dict(audio, speed=0.5, duration=3)
+            and clips[4] == dict(follower, start=3) and clips[3] == locked,
+            "Slower speed overwrote the following clip or moved a locked track")
+
+    split = room.with_name("speed-split.room")
+    subprocess.run([*command, str(fast), "--selected-clip", video["id"], "--split-frame", "36",
+                    "--save-copy", str(split)], capture_output=True, check=True)
+    halves = json.loads(split.read_text(encoding="utf-8"))["project"]["clips"]
+    require((halves[-2]["sourceStart"], halves[-1]["sourceStart"]) == (0.5, 1.4)
+            and halves[-2]["speed"] == halves[-1]["speed"] == 2, "Split used the wrong speed-adjusted source offset")
+    rejected = room.with_name("speed-rejected.room")
+    for rate in ("0", "101"):
+        result = subprocess.run([*speed_args, rate, "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode != 0 and not rejected.exists(), "Invalid clip speed was saved")
+    require(room.read_bytes() == before, "Speed change modified the input project")
+
+    if melt is None:
+        return
+
+    def render(project, output_name, *options):
+        output = room.with_name(output_name)
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, *options], check=True)
+        pixels = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        return output, pixels
+
+    full, pixels = render(fast, "speed-fast.mp4")
+    require(len(pixels) == 90 * 3 and pixels[34 * 3 + 1] > 85 and pixels[34 * 3 + 2] < 45,
+            "Faster video did not start inside the intended source span")
+    verify_pixel(45, pixels[39 * 3:40 * 3])
+    verify_pixel(15, pixels[45 * 3:46 * 3])
+    samples = mono_samples(tool, full)
+    before_high = 0.72
+    require(tone_amplitude(samples, before_high, 440) > 800
+            and tone_amplitude(samples, before_high, 880) < 180,
+            "Faster audio did not preserve the original pitch")
+    verify_audio(tool, full, expected_tones=((0.10, (False, False)), (0.72, (True, False)),
+                                            (1.09, (True, True)), (1.6, (False, True))))
+
+    _, marked = render(split, "speed-marked.mp4", "--export-range", "34", "42")
+    require(len(marked) == 8 * 3 and all(abs(a - b) <= 7 for a, b in zip(marked, pixels[34 * 3:42 * 3])),
+            "Marked speed export jumped in the source after splitting")
+    _, image = render(fast, "speed-still.png", "--frame", "39")
+    verify_pixel(45, image)
+    slowed, slow_pixels = render(slow, "speed-slow.mp4")
+    require(len(slow_pixels) == 105 * 3 and slow_pixels[48 * 3 + 1] > 85,
+            "Slower video did not retain the earlier picture for longer")
+    slow_samples = mono_samples(tool, slowed)
+    require(tone_amplitude(slow_samples, 0.8, 440) > 800 and tone_amplitude(slow_samples, 0.8, 220) < 180,
+            "Slower audio did not preserve the original pitch")
+
+
 def verify_freeze(room, invocation, tool, melt=None):
     before = room.read_bytes()
     original = json.loads(before)
@@ -1625,6 +1701,8 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        verify_speed(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: linked speed changes, source trims, pitch, split playback and marked export", flush=True)
         verify_freeze(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: freeze frame ripple, trimmed source, linked audio, fades and marked export", flush=True)
         verify_markers(room, invocation)

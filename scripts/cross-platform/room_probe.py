@@ -128,6 +128,13 @@ def limit_fades(clip):
         clip["fadeOut"] = fade_out
 
 
+def playback_rate(value):
+    rate = Fraction(1) if value is None else Fraction(str(value))
+    if not Fraction(1, 20) <= rate <= 100:
+        raise ValueError("Clip speed must be between 5% and 10,000%")
+    return rate
+
+
 def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
@@ -136,13 +143,17 @@ def validate_clip(clip, kind):
                               "voiceIsolation"))
     if clip.get("freeze") and clip["kind"] != "video":
         raise ValueError(f"Only video clips can freeze a source frame: {clip['id']}")
-    defaults.update(reversed=False, speed=1)
+    rate = playback_rate(clip.get("speed"))
+    if rate != 1 and (clip["kind"] not in ("video", "audio") or clip.get("freeze")):
+        raise ValueError(f"Clip {clip['id']} does not play through a source")
+    defaults.update(reversed=False)
     if kind != "audio":
         defaults["gainDB"] = 0
     for key, default in defaults.items():
         value = clip.get(key)
         if value is not None and value != default:
             raise ValueError(f"Clip {clip['id']} uses unsupported feature: {key}")
+    return rate
 
 
 def read_room(room):
@@ -209,7 +220,8 @@ def load_timeline(room, saved=None):
             name = "Solid" if clip["kind"] == "solid" else (clip.get("text") or {}).get("string", clip["kind"])
             shown = dict(name=name, path="", offline=False)
         shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
-                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")), freeze=bool(clip.get("freeze")),
+                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")),
+                     freeze=bool(clip.get("freeze")), speed=clip.get("speed") or 1,
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
@@ -222,7 +234,7 @@ def load_timeline(room, saved=None):
         display_tracks[track_id]["clips"].append(shown)
         if not enabled or start == end:
             continue
-        validate_clip(clip, kind)
+        speed = validate_clip(clip, kind)
         if kind == "audio" and track.get("duckUnder"):
             raise ValueError(f"Audio track {track['id']} uses ducking")
         solid, still, title = (clip["kind"] == kind for kind in ("solid", "image", "text"))
@@ -234,8 +246,11 @@ def load_timeline(room, saved=None):
         if not (solid or still or title):
             source_time = Fraction(str(clip["sourceStart"]))
             asset_duration = Fraction(str(asset["duration"]))
-            source = frame(source_time, fps)
-            available = max(1, frame(asset_duration, fps))
+            source = frame(source_time / speed, fps)
+            available = max(1, frame(asset_duration / speed, fps))
+            tolerance = Fraction(1, 1_000_000)
+            if speed != 1:
+                tolerance += speed / (2 * fps)
             if shown["freeze"]:
                 if source_time > asset_duration:
                     raise ValueError(f"Freeze clip {clip['id']} is past its source")
@@ -243,7 +258,8 @@ def load_timeline(room, saved=None):
             elif source + end - start > available:
                 # Timeline boundaries and source times snap independently when changing frame rate.
                 # Retain the intended edit and fill a single rounded tail frame when necessary.
-                if source + end - start != available + 1 or source_time + clip_duration > asset_duration + Fraction(1, 1_000_000):
+                within_source = source_time + speed * clip_duration <= asset_duration + tolerance
+                if source + end - start != available + 1 or not within_source:
                     raise ValueError(f"Clip {clip['id']} extends past its source")
                 source_limit = available
         if shown["offline"]:
@@ -254,6 +270,8 @@ def load_timeline(room, saved=None):
                 entry["sourceLimit"] = source_limit
             if frozen_frame is not None:
                 entry.update(frozenFrame=frozen_frame, generatorLength=end - start)
+            if speed != 1:
+                entry["speed"] = float(speed)
             fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
             if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade duration")
@@ -388,15 +406,16 @@ def edit_clips(project, targets, cut, fps, operation):
         end = start + Fraction(str(clip["duration"]))
         if clip["kind"] not in ("video", "audio", "solid", "image", "text"):
             raise ValueError(f"Cannot edit unsupported clip kind: {clip['kind']}")
-        validate_clip(clip, "audio" if clip["kind"] == "audio" else "video")
+        speed = validate_clip(clip, "audio" if clip["kind"] == "audio" else "video")
         if operation == "trim-tail":
             clip["duration"] = float(cut - start)
             limit_fades(clip)
             continue
         right_edge = dict(start=float(cut), duration=float(end - cut))
         if clip["kind"] in ("video", "audio") and not clip.get("freeze"):
-            source_frame = frame(clip["sourceStart"], fps)
-            right_edge["sourceStart"] = float((source_frame + frame_number - frame(start, fps)) / fps)
+            source_time = Fraction(str(clip["sourceStart"]))
+            shift = Fraction(frame_number - frame(start, fps), 1) / fps
+            right_edge["sourceStart"] = float(source_time + shift * speed)
         if operation == "trim-head":
             clip.update(right_edge)
             limit_fades(clip)
@@ -664,7 +683,8 @@ def overwrite_clips(project, inserted):
             if keep_tail:
                 tail = dict(clip, start=float(last), duration=float(end - last))
                 if tail["kind"] in ("video", "audio") and not tail.get("freeze"):
-                    tail["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + last - start)
+                    speed = playback_rate(clip.get("speed"))
+                    tail["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + (last - start) * speed)
                 if keep_head:
                     tail["id"] = new_id()
                     if tail.get("fadeIn"):
@@ -709,6 +729,40 @@ def placed_clips(clips, offset):
     return copies
 
 
+def speed_copy(room, destination, selected_clip, rate):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    group = selected_group(project, selected_clip)
+    selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
+    edit_ids = {clip["id"] for clip in group if clip["kind"] in ("video", "audio") and not clip.get("freeze")}
+    if selected["id"] not in edit_ids:
+        raise ValueError("Select a moving video or audio clip")
+    speed = playback_rate(rate)
+    fps = Fraction(load_timeline(room, saved)["fps"])
+    affected = {clip["trackID"].lower() for clip in group if clip["id"] in edit_ids}
+    for track in affected:
+        ordered = sorted((clip for clip in project["clips"] if clip["trackID"].lower() == track),
+                         key=lambda clip: clip["start"])
+        offset, previous_end = 0, 0
+        for clip in ordered:
+            start, duration = (Fraction(str(clip[key])) for key in ("start", "duration"))
+            if clip["id"] in edit_ids:
+                start += offset
+                old_speed = playback_rate(clip.get("speed"))
+                if old_speed != speed:
+                    span = duration * old_speed / speed
+                    snapped = Fraction(max(1, frame(span, fps)), 1) / fps
+                    offset += snapped - duration
+                    duration = snapped
+                    clip.update(duration=float(duration), speed=float(speed))
+                    limit_fades(clip)
+            start = max(start, previous_end)
+            clip["start"] = float(start)
+            previous_end = start + duration
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+
+
 def freeze_copy(room, destination, selected_clip, position, seconds):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -728,9 +782,10 @@ def freeze_copy(room, destination, selected_clip, position, seconds):
     finish = start + Fraction(str(selected["duration"]))
     if selected["kind"] != "video" or selected.get("freeze") or not frame(start, fps) <= position < frame(finish, fps):
         raise ValueError("Select a moving video clip at the playhead")
-    source = frame(selected["sourceStart"], fps) + position - frame(start, fps)
+    speed = playback_rate(selected.get("speed"))
+    source = frame(Fraction(str(selected["sourceStart"])) / speed, fps) + position - frame(start, fps)
     frozen = dict(make_clip("video", selected["trackID"], float(cut), float(hold)),
-                  assetID=selected["assetID"], sourceStart=float(source / fps), freeze=True)
+                  assetID=selected["assetID"], sourceStart=float(source * speed / fps), freeze=True)
     for key in ("grade", "transform"):
         if key in selected:
             frozen[key] = selected[key]
@@ -1392,6 +1447,11 @@ def write_mlt(timeline, destination):
                 sample = str(clip["frozenFrame"])
                 ET.SubElement(chain, "entry", producer=media_id, repeat=str(clip["generatorLength"]),
                               **{"in": sample, "out": sample})
+            elif "speed" in clip:
+                chain = ET.SubElement(root, "producer", id=identifier)
+                speed = format(clip["speed"], ".12g")
+                properties(chain, mlt_service="timewarp", resource=f"{speed}:{clip['path']}",
+                           warp_speed=speed, warp_resource=clip["path"], warp_pitch=int(track["kind"] == "audio"))
             elif clip.get("still"):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 resource = image_resource(clip["path"], destination.parent, identifier)
@@ -1565,6 +1625,7 @@ def main():
     edits.add_argument("--clear-markers", action="store_true", help="Remove all markers")
     edits.add_argument("--paste-clips", nargs=4, metavar=("FRAME", "SOURCE_ROOM", "CLIP", "SAME_OR_OTHER"),
                        help="Paste a clip and its links from the source project snapshot")
+    edits.add_argument("--clip-speed", metavar="RATE", help="Change playback speed while keeping the source span")
     edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
                        help="Insert a hold from a selected video at the playhead")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
@@ -1598,6 +1659,8 @@ def main():
         operation = "duplicate"
     if args.freeze_frame:
         operation = "freeze"
+    if args.clip_speed is not None:
+        operation = "speed"
     if args.paste_clips:
         operation = "paste"
     if args.sequence:
@@ -1643,7 +1706,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1707,6 +1770,8 @@ def main():
                 raise ValueError("Clipboard scope must be same or other")
             timeline = paste_copy(room, args.save_copy.resolve(), Path(source).resolve(), clip,
                                   int(position), same_project=scope == "same")
+        elif operation == "speed":
+            timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed)
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)

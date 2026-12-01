@@ -169,7 +169,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
-                                   clip.value("freeze").toBool()});
+                                   clip.value("freeze").toBool(), clip.value("speed").toDouble(1)});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -389,6 +389,8 @@ private:
                                "--selected-clip", timeline_->selectedClip()});
         });
         freezeAction_->setObjectName("freezeFrame");
+        speedAction_ = edit->addAction(tr("Set clip speed..."), this, [this] { setClipSpeed(); });
+        speedAction_->setObjectName("setClipSpeed");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -738,6 +740,24 @@ private:
         const QStringList arguments{room_, "--relink-media", assetId, filename,
                                     "--ffprobe", ffprobe_, "--save-copy", target};
         loadProject(LoadMode::Relink, target, position_, arguments);
+    }
+
+    const TimelineClip *selectedSourceClip() const {
+        if (const auto *video = timeline_->selectedClipOfKind(true))
+            return video->kind == "video" && !video->frozen ? video : nullptr;
+        return timeline_->selectedClipOfKind(false);
+    }
+
+    void setClipSpeed() {
+        const auto *clip = selectedSourceClip();
+        if (!clip || !speedAction_->isEnabled()) return;
+        const auto id = clip->id;
+        const auto oldPercent = clip->speed * 100;
+        bool ok = false;
+        const auto percent = QInputDialog::getDouble(this, tr("Clip speed"), tr("Playback speed (%)"),
+                                                    oldPercent, 5, 10000, 2, &ok);
+        if (ok && std::abs(oldPercent - percent) >= 0.005)
+            applyTimelineEdit({"--clip-speed", QString::number(percent / 100, 'g', 12), "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -1646,6 +1666,7 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(deleteButton_->isEnabled());
+        speedAction_->setEnabled(deleteButton_->isEnabled() && selectedSourceClip());
         updateFreezeAction();
         cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
@@ -1750,6 +1771,7 @@ private:
     QAction *clipGainAction_;
     QAction *detachAudioAction_;
     QAction *freezeAction_;
+    QAction *speedAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

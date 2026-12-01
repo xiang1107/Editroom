@@ -25,6 +25,7 @@ struct TimelineClip {
     bool linked;
     bool canMatchSequence;
     bool frozen;
+    double speed;
 };
 
 struct TimelineTrack {
