@@ -42,6 +42,7 @@ def frame(seconds, fps):
 
 
 FADE_CURVES = ("linear", "easeIn", "easeOut", "smooth")
+MARKER_TINTS = ("white", "yellow", "green", "blue", "purple", "red")
 
 
 def fade_factor(progress, curve):
@@ -254,7 +255,10 @@ def load_timeline(room, saved=None):
         track["clips"].sort(key=lambda clip: clip["start"])
     composite = any("videoFades" in clip or "generatorLength" in clip
                     for track in active_tracks for clip in track["clips"])
-    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks,
+    markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
+                    tint=marker.get("tint", "yellow"))
+               for marker in sorted(project.get("markers") or [], key=lambda marker: marker["time"])]
+    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks, markers=markers,
                 composite=composite,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
                 offlineClips=offline_clips, **points)
@@ -378,6 +382,48 @@ def locked_tracks(project):
 
 def same_link(clip, link):
     return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
+
+
+def marker_copy(room, destination, *, add=None, edit=None, remove=None):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    markers = project.get("markers") or []
+    if add is None and edit is None and remove is None:
+        project.pop("markers", None)
+        return write_project_copy(saved, room, destination)
+
+    timeline = load_timeline(room, saved)
+    fps = Fraction(timeline["fps"])
+    if add is not None:
+        if not 0 <= add <= timeline["frames"]:
+            raise ValueError("Place the marker within the timeline")
+        if any(marker["frame"] == add for marker in timeline["markers"]):
+            raise ValueError("There is already a marker on this frame")
+        markers.append(dict(id=new_id(), time=float(add / fps), name=f"Marker {len(markers) + 1}", tint="yellow"))
+    else:
+        marker_id = edit[0] if edit is not None else remove
+        marker = next((marker for marker in markers if marker["id"].lower() == marker_id.lower()), None)
+        if marker is None:
+            raise ValueError("The marker is no longer in the project")
+        if edit is None:
+            markers.remove(marker)
+        else:
+            settings = json.loads(edit[1])
+            position, name, tint = settings["frame"], settings["name"], settings["tint"]
+            old_frame = frame(marker["time"], fps)
+            if type(position) is not int or (position != old_frame and not 0 <= position <= timeline["frames"]):
+                raise ValueError("Place the marker within the timeline")
+            if not isinstance(name, str) or tint not in MARKER_TINTS:
+                raise ValueError("Choose a marker name and color")
+            if position != old_frame:
+                marker["time"] = float(position / fps)
+            marker.update(name=name, tint=tint)
+    if markers:
+        project["markers"] = markers
+    else:
+        project.pop("markers", None)
+    return write_project_copy(saved, room, destination)
 
 
 def track_structure_copy(room, destination, *, kind=None, track_to_remove=None):
@@ -1313,6 +1359,11 @@ def main():
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
+    edits.add_argument("--add-marker", type=int, metavar="FRAME", help="Add a marker")
+    edits.add_argument("--edit-marker", nargs=2, metavar=("MARKER", "SETTINGS_JSON"),
+                       help="Change a marker's frame, name or color")
+    edits.add_argument("--remove-marker", metavar="MARKER", help="Remove one marker")
+    edits.add_argument("--clear-markers", action="store_true", help="Remove all markers")
     edits.add_argument("--paste-clips", nargs=4, metavar=("FRAME", "SOURCE_ROOM", "CLIP", "SAME_OR_OTHER"),
                        help="Paste a clip and its links from the source project snapshot")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
@@ -1342,6 +1393,8 @@ def main():
         operation = "duplicate"
     if args.paste_clips:
         operation = "paste"
+    if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
+        operation = "marker"
     if args.append_media:
         operation = "append"
     if args.track_setting or args.add_track or args.remove_track:
@@ -1373,7 +1426,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker"):
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
@@ -1426,6 +1479,9 @@ def main():
                                        kind="video")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
+        elif operation == "marker":
+            timeline = marker_copy(room, args.save_copy.resolve(), add=args.add_marker,
+                                   edit=args.edit_marker, remove=args.remove_marker)
         elif args.paste_clips:
             position, source, clip, scope = args.paste_clips
             if scope not in ("same", "other"):

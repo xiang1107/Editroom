@@ -39,11 +39,19 @@ struct TimelineTrack {
     std::vector<TimelineClip> clips;
 };
 
+struct TimelineMarker {
+    QString id;
+    int frame;
+    QString name;
+    QString tint;
+};
+
 class TimelineView : public QWidget {
 public:
     explicit TimelineView(QWidget *parent = nullptr);
 
-    void setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks);
+    void setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks,
+                    std::vector<TimelineMarker> markers);
     void setPosition(int frame);
     void setRange(int start, int end);
     QString selectedClip() const { return selected_; }
@@ -54,12 +62,15 @@ public:
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;
     std::function<void(int, const QString &)> moveSelection;
+    std::function<void(const QString &)> editMarker;
+    std::function<void(const QString &, int)> moveMarker;
     std::function<void(const TimelineTrack &, const QPoint &)> trackMenu;
 
 protected:
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
@@ -76,6 +87,15 @@ private:
         bool canceled = false;
     };
 
+    struct MarkerDrag {
+        QString id;
+        int start;
+        int target;
+        QPoint press;
+    };
+
+    const TimelineMarker *markerAt(const QPoint &point) const;
+    void updateMarkerDrag(const QPoint &point);
     double frameX(int frame) const;
     int horizontalFrames(int distance) const;
     int rowAt(int y) const;
@@ -83,11 +103,13 @@ private:
     void updateDrag(const QPoint &point);
 
     std::vector<TimelineTrack> tracks_;
+    std::vector<TimelineMarker> markers_;
     int frameCount_ = 0;
     int position_ = 0;
     double fps_ = 30;
     QString selected_;
     std::optional<ClipDrag> drag_;
+    std::optional<MarkerDrag> markerDrag_;
     bool selectionLocked_ = false;
     bool hasProject_ = false;
     int in_ = -1;

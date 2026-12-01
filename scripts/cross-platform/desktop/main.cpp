@@ -26,6 +26,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
 #include <QMediaPlayer>
@@ -39,6 +40,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -107,6 +109,7 @@ struct ProjectView {
     QString documentHash;
     QString focusClip;
     std::vector<TimelineTrack> tracks;
+    std::vector<TimelineMarker> markers;
     std::vector<MediaEntry> media;
 };
 
@@ -156,6 +159,11 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         }
         project.tracks.push_back(std::move(track));
     }
+    for (const auto &value : root.value("markers").toArray()) {
+        const auto marker = value.toObject();
+        project.markers.push_back({marker.value("id").toString(), marker.value("frame").toInt(),
+                                   marker.value("name").toString(), marker.value("tint").toString()});
+    }
     // Editroom stores video tracks low to high and audio tracks top to bottom.
     std::stable_sort(project.tracks.begin(), project.tracks.end(), [](const auto &a, const auto &b) {
         if (a.video != b.video) return a.video;
@@ -201,6 +209,10 @@ public:
         timeline_->selectionChanged = [this] { updateActions(); };
         timeline_->moveSelection = [this](int frame, const QString &track) {
             editTimeline("--move-to", frame, track);
+        };
+        timeline_->editMarker = [this](const QString &id) { showMarker(id); };
+        timeline_->moveMarker = [this](const QString &id, int frame) {
+            if (const auto *marker = findMarker(id)) updateMarker(*marker, frame, marker->name, marker->tint);
         };
         timeline_->trackMenu = [this](const TimelineTrack &track, const QPoint &position) {
             showTrackMenu(track, position);
@@ -363,6 +375,17 @@ private:
         audioFadesAction_->setObjectName("setAudioFades");
         videoFadesAction_ = edit->addAction(tr("Set video fades..."), this, [this] { setClipFades(true); });
         videoFadesAction_->setObjectName("setVideoFades");
+
+        auto *markers = menuBar()->addMenu(tr("&Markers"));
+        addMarkerAction_ = markers->addAction(tr("Add or edit marker at playhead"), this, [this] { addMarker(); });
+        addMarkerAction_->setShortcut(QKeySequence(Qt::Key_M));
+        addMarkerAction_->setObjectName("addTimelineMarker");
+        markerList_ = markers->addMenu(tr("Go to and edit"));
+        markerList_->setObjectName("timelineMarkers");
+        clearMarkerAction_ = markers->addAction(tr("Clear all markers"), this, [this] {
+            applyTimelineEdit({"--clear-markers"});
+        });
+        clearMarkerAction_->setObjectName("clearTimelineMarkers");
 
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
@@ -801,6 +824,77 @@ private:
         applyTimelineEdit({"--add-track", kind});
     }
 
+    const TimelineMarker *findMarker(const QString &id) const {
+        const auto found = std::find_if(markers_.begin(), markers_.end(),
+                                        [&](const auto &marker) { return marker.id == id; });
+        return found == markers_.end() ? nullptr : &*found;
+    }
+
+    void addMarker() {
+        const int frame = std::max(0, position_);
+        const auto found = std::find_if(markers_.begin(), markers_.end(),
+                                        [=](const auto &marker) { return marker.frame == frame; });
+        if (found != markers_.end()) showMarker(found->id);
+        else applyTimelineEdit({"--add-marker", QString::number(frame)});
+    }
+
+    void updateMarker(const TimelineMarker &marker, int frame, const QString &name, const QString &tint) {
+        if (frame == marker.frame && name == marker.name && tint == marker.tint) return;
+        const QJsonObject settings{{"frame", frame}, {"name", name}, {"tint", tint}};
+        applyTimelineEdit({"--edit-marker", marker.id, QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact))});
+    }
+
+    void showMarker(const QString &id) {
+        if (!addMarkerAction_->isEnabled()) return;
+        const auto *found = findMarker(id);
+        if (!found) return;
+        const auto marker = *found;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Edit timeline marker"));
+        auto *form = new QFormLayout(&dialog);
+        auto *name = new QLineEdit(marker.name);
+        name->setObjectName("markerName");
+        auto *position = new QSpinBox;
+        position->setObjectName("markerFrame");
+        position->setRange(0, std::max(frames_, marker.frame));
+        position->setValue(marker.frame);
+        auto *tint = new QComboBox;
+        tint->setObjectName("markerTint");
+        tint->addItem(tr("White"), "white");
+        tint->addItem(tr("Yellow"), "yellow");
+        tint->addItem(tr("Green"), "green");
+        tint->addItem(tr("Blue"), "blue");
+        tint->addItem(tr("Purple"), "purple");
+        tint->addItem(tr("Red"), "red");
+        tint->setCurrentIndex(std::max(0, tint->findData(marker.tint)));
+        form->addRow(tr("Name"), name);
+        form->addRow(tr("Frame"), position);
+        form->addRow(tr("Color"), tint);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto *remove = buttons->addButton(tr("Delete marker"), QDialogButtonBox::DestructiveRole);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        constexpr int Deleted = 2;
+        connect(remove, &QPushButton::clicked, &dialog, [&dialog] { dialog.done(Deleted); });
+        form->addRow(buttons);
+        const auto result = dialog.exec();
+        if (result == Deleted) applyTimelineEdit({"--remove-marker", marker.id});
+        else if (result == QDialog::Accepted)
+            updateMarker(marker, position->value(), name->text(), tint->currentData().toString());
+    }
+
+    void showMarkers(const std::vector<TimelineMarker> &markers) {
+        markers_ = markers;
+        markerList_->clear();
+        for (const auto &marker : markers_) {
+            const auto name = marker.name.isEmpty() ? tr("Unnamed marker") : QString(marker.name).replace("&", "&&");
+            markerList_->addAction(tr("%1 · Frame %2").arg(name).arg(marker.frame), this, [this, marker] {
+                seek(marker.frame);
+                showMarker(marker.id);
+            });
+        }
+    }
+
     void copySelection() {
         if (!timeline_->canEditSelection() || room_.isEmpty()) return;
         // Workspace revisions are immutable and remain available across project opens.
@@ -1008,7 +1102,8 @@ private:
             item->setData(AssetPathRole, asset.path);
             item->setData(AssetOfflineRole, asset.offline);
         }
-        timeline_->setProject(frames_, fps_, project.tracks);
+        showMarkers(project.markers);
+        timeline_->setProject(frames_, fps_, project.tracks, project.markers);
         if (!project.focusClip.isEmpty()) timeline_->selectClip(project.focusClip);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
         out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
@@ -1294,6 +1389,9 @@ private:
                                        && ((audio && audio->linked) || (visual && visual->linked)));
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
+        addMarkerAction_->setEnabled(saveAsAction_->isEnabled());
+        clearMarkerAction_->setEnabled(addMarkerAction_->isEnabled() && !markers_.empty());
+        markerList_->setEnabled(clearMarkerAction_->isEnabled());
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
         addAudioTrack_->setEnabled(saveAsAction_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
@@ -1377,6 +1475,10 @@ private:
     QAction *editTitleAction_;
     QAction *audioFadesAction_;
     QAction *videoFadesAction_;
+    QAction *addMarkerAction_;
+    QAction *clearMarkerAction_;
+    QMenu *markerList_;
+    std::vector<TimelineMarker> markers_;
     QAction *addVideoTrack_;
     QAction *addAudioTrack_;
     QLabel *projectName_;

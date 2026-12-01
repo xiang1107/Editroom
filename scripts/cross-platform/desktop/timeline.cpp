@@ -12,24 +12,37 @@
 namespace {
 constexpr int TrackLabelWidth = 53;
 constexpr int RightMargin = 18;
-constexpr int RulerHeight = 30;
+constexpr int MarkerTop = 27;
+constexpr int RulerHeight = 42;
 constexpr int TrackHeight = 37;
+
+QColor markerColor(const QString &tint) {
+    if (tint == "white") return QColor("#ededea");
+    if (tint == "green") return QColor("#6cc08b");
+    if (tint == "blue") return QColor("#5b9bf0");
+    if (tint == "purple") return QColor("#b07cf0");
+    if (tint == "red") return QColor("#f0503c");
+    return QColor("#f2b33d");
+}
 }
 
 TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
     setObjectName("timelineView");
     setAccessibleName(tr("Timeline"));
-    setToolTip(tr("Click a track label for controls. Drag to seek or Shift-drag a clip to move it."));
+    setToolTip(tr("Click a track label for controls. Drag to seek. Shift-drag to move a clip. Double-click a marker to edit it."));
     setMinimumHeight(130);
 }
 
-void TimelineView::setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks) {
+void TimelineView::setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks,
+                              std::vector<TimelineMarker> markers) {
     hasProject_ = true;
     frameCount_ = frameCount;
     fps_ = frameRate;
     position_ = 0;
     tracks_ = std::move(tracks);
+    markers_ = std::move(markers);
     drag_.reset();
+    markerDrag_.reset();
     selected_.clear();
     setMinimumHeight(std::max(130, RulerHeight + int(tracks_.size()) * TrackHeight + 12));
     update();
@@ -60,6 +73,7 @@ const TimelineClip *TimelineView::selectedClipOfKind(bool video) const {
 void TimelineView::clearSelection() {
     selected_.clear();
     if (drag_) drag_->canceled = true;
+    markerDrag_.reset();
     update();
     if (selectionChanged) selectionChanged();
 }
@@ -79,7 +93,7 @@ void TimelineView::selectClip(const QString &id) {
 
 double TimelineView::frameX(int frame) const {
     return TrackLabelWidth + double(frame) * std::max(1, width() - TrackLabelWidth - RightMargin)
-        / frameCount_;
+        / std::max(1, frameCount_);
 }
 
 void TimelineView::paintEvent(QPaintEvent *) {
@@ -140,6 +154,19 @@ void TimelineView::paintEvent(QPaintEvent *) {
         painter.setPen(QColor("#293446"));
         painter.drawLine(0, y + TrackHeight - 1, width(), y + TrackHeight - 1);
         y += TrackHeight;
+    }
+
+    for (const auto &marker : markers_) {
+        const int position = markerDrag_ && markerDrag_->id == marker.id ? markerDrag_->target : marker.frame;
+        if (position > frameCount_) continue;
+        const auto x = frameX(position);
+        QPolygonF flag;
+        flag << QPointF(x - 5, MarkerTop) << QPointF(x + 5, MarkerTop)
+             << QPointF(x + 5, RulerHeight - 7) << QPointF(x, RulerHeight - 2)
+             << QPointF(x - 5, RulerHeight - 7);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(markerColor(marker.tint));
+        painter.drawPolygon(flag);
     }
 
     if (!frameCount_) {
@@ -208,13 +235,43 @@ int TimelineView::rowAt(int y) const {
     return row < int(tracks_.size()) ? row : -1;
 }
 
+const TimelineMarker *TimelineView::markerAt(const QPoint &point) const {
+    if (point.y() < MarkerTop || point.y() >= RulerHeight) return nullptr;
+    const TimelineMarker *closest = nullptr;
+    double distance = 7;
+    for (const auto &marker : markers_) {
+        const auto offset = std::abs(frameX(marker.frame) - point.x());
+        if (marker.frame <= frameCount_ && offset < distance) {
+            closest = &marker;
+            distance = offset;
+        }
+    }
+    return closest;
+}
+
+void TimelineView::updateMarkerDrag(const QPoint &point) {
+    if (markerDrag_->start == markerDrag_->target
+        && (point - markerDrag_->press).manhattanLength() < QApplication::startDragDistance()) return;
+    markerDrag_->target = std::clamp(markerDrag_->start + horizontalFrames(point.x() - markerDrag_->press.x()),
+                                     0, frameCount_);
+    update();
+}
+
 void TimelineView::contextMenuEvent(QContextMenuEvent *event) {
+    if (const auto *marker = markerAt(event->pos()); marker && editMarker) {
+        editMarker(marker->id);
+        return;
+    }
     const int row = rowAt(event->pos().y());
     if (row >= 0 && trackMenu) trackMenu(tracks_[row], event->globalPos());
 }
 
 void TimelineView::mousePressEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton) return;
+    if (const auto *marker = markerAt(event->pos())) {
+        markerDrag_ = MarkerDrag{marker->id, marker->frame, marker->frame, event->pos()};
+        return;
+    }
     const int row = rowAt(event->pos().y());
     if (event->pos().x() < TrackLabelWidth) {
         if (row >= 0 && trackMenu) trackMenu(tracks_[row], mapToGlobal(event->pos()));
@@ -244,12 +301,33 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
 
 void TimelineView::mouseMoveEvent(QMouseEvent *event) {
     if (!(event->buttons() & Qt::LeftButton)) return;
-    if (drag_) updateDrag(event->pos());
+    if (markerDrag_) updateMarkerDrag(event->pos());
+    else if (drag_) updateDrag(event->pos());
     else seekAt(event->pos().x());
 }
 
+void TimelineView::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (const auto *marker = markerAt(event->pos());
+        event->button() == Qt::LeftButton && marker && editMarker) {
+        markerDrag_.reset();
+        editMarker(marker->id);
+        return;
+    }
+    QWidget::mouseDoubleClickEvent(event);
+}
+
 void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
-    if (event->button() != Qt::LeftButton || !drag_) return;
+    if (event->button() != Qt::LeftButton) return;
+    if (markerDrag_) {
+        updateMarkerDrag(event->pos());
+        const auto marker = *markerDrag_;
+        markerDrag_.reset();
+        update();
+        if (marker.start != marker.target && moveMarker) moveMarker(marker.id, marker.target);
+        else if (seek) seek(marker.start);
+        return;
+    }
+    if (!drag_) return;
     updateDrag(event->pos());
     const auto drag = *drag_;
     drag_.reset();

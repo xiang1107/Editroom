@@ -328,6 +328,50 @@ def verify_audio(tool, output, seconds=3, expected_tones=None):
                     f"{output.name} at {start}s: unexpected {frequency} Hz amplitude {amplitude:.0f}")
 
 
+def verify_markers(room, invocation):
+    original = json.loads(room.read_text(encoding="utf-8"))
+    original["project"]["markers"] = [
+        dict(id=uid("past timeline"), time=3.5, name="", tint="white"),
+        dict(id=uid("first marker"), time=0.4, name="Start", tint="green", extra="keep"),
+    ]
+    source = room.with_name("marker-source.room")
+    source.write_text(json.dumps(original), encoding="utf-8")
+    command = invocation[:-1]
+    plan = json.loads(subprocess.check_output([*command, str(source)], encoding="utf-8"))
+    require([(marker["frame"], marker["name"]) for marker in plan["markers"]] == [(12, "Start"), (105, "")],
+            "Stored markers were unsorted, moved or lost")
+
+    def change(project, target_name, *edit):
+        target = room.with_name(f"{target_name}.room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(project), *edit, "--save-copy", str(target)], encoding="utf-8"))
+        return target, plan
+
+    added, plan = change(source, "marker-added", "--add-marker", "45")
+    marker = plan["markers"][1]
+    require((marker["frame"], marker["name"], marker["tint"]) == (45, "Marker 3", "yellow"),
+            "New marker did not use the requested frame and defaults")
+    edited, plan = change(added, "marker-edited", "--edit-marker", marker["id"],
+                          json.dumps(dict(frame=51, name="--旁白 & Intro", tint="purple")))
+    require(plan["markers"][1] == dict(marker, frame=51, name="--旁白 & Intro", tint="purple"),
+            "Marker edit changed its ID or did not preserve the name and color")
+    saved = json.loads(edited.read_text(encoding="utf-8"))["project"]
+    require(saved["markers"][:2] == original["project"]["markers"] and saved["clips"] == original["project"]["clips"],
+            "Marker editing changed earlier markers or clips")
+
+    removed, plan = change(edited, "marker-removed", "--remove-marker", marker["id"])
+    require([marker["frame"] for marker in plan["markers"]] == [12, 105], "Marker removal affected other markers")
+    cleared, plan = change(removed, "markers-cleared", "--clear-markers")
+    require(not plan["markers"] and "markers" not in json.loads(cleared.read_text(encoding="utf-8"))["project"],
+            "Clear markers left marker data in the project")
+
+    rejected = room.with_name("marker-rejected.room")
+    for number in (12, 91):
+        result = subprocess.run([*command, str(source), "--add-marker", str(number),
+                                 "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode != 0 and not rejected.exists(), "Duplicate or out-of-range marker was added")
+
+
 def verify_paste(room, invocation, tool, melt=None):
     before = room.read_bytes()
     original = json.loads(before)["project"]
@@ -1248,6 +1292,8 @@ def main():
         print("PASS: all-track and selected splits, locked track, relocated copy and overwrite protection", flush=True)
         verify_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
+        verify_markers(room, invocation)
+        print("PASS: marker import, add, rename, move, recolor, delete and clear", flush=True)
         verify_paste(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: clipboard paste within and between projects, locked tracks and reused media", flush=True)
         verify_duplicate(room, invocation, tool, None if args.prepare_only else melt)
