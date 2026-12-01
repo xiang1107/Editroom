@@ -179,7 +179,9 @@ public:
         connect(&seekTimer_, &QTimer::timeout, this, [this] { renderFrame(); });
         timeline_->seek = [this](int frame) { seek(frame); };
         timeline_->selectionChanged = [this] { updateActions(); };
-        timeline_->moveSelection = [this](int frame) { editTimeline("--move-to", frame); };
+        timeline_->moveSelection = [this](int frame, const QString &track) {
+            editTimeline("--move-to", frame, track);
+        };
         timeline_->trackMenu = [this](const TimelineTrack &track, const QPoint &position) {
             showTrackMenu(track, position);
         };
@@ -222,7 +224,7 @@ public:
         });
     }
 
-    void editTimeline(const QString &operation, int destination = -1) {
+    void editTimeline(const QString &operation, int destination = -1, const QString &track = {}) {
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         const bool moving = operation == "--move-to";
         if (deleting ? !deleteButton_->isEnabled()
@@ -233,6 +235,7 @@ public:
         QStringList arguments{room_, operation};
         const int editFrame = destination >= 0 ? destination : position_;
         if (!deleting) arguments << QString::number(editFrame);
+        if (moving && !track.isEmpty()) arguments << "--move-track" << track;
         arguments << "--save-copy" << target;
         const auto selected = timeline_->selectedClip();
         if (!selected.isEmpty()) arguments << "--selected-clip" << selected;

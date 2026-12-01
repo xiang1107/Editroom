@@ -686,6 +686,37 @@ def verify_relink(room, tool, probe, melt):
             "Relink accepted a video with a missing linked audio stream")
 
 
+def verify_cross_track_move(room):
+    project = json.loads(room.read_text(encoding="utf-8"))["project"]
+    selected = project["clips"][1]
+    args = [sys.executable, str(PROBE)]
+    added = room.with_name("added-video.room")
+    extra = json.loads(added.read_text(encoding="utf-8"))["project"]["videoTracks"][-1]["id"]
+    moved = room.with_name("moved-to-track.room")
+    subprocess.run([*args, str(added), "--selected-clip", selected["id"], "--move-to", "30",
+                    "--move-track", extra.lower(), "--save-copy", str(moved)], capture_output=True, check=True)
+    clips = json.loads(moved.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips[1] == dict(selected, trackID=extra) and clips[2] == project["clips"][2],
+            "A vertical move changed timing or reassigned the linked audio track")
+    original = room.with_name("moved-into-main.room")
+    base = project["videoTracks"][0]["id"]
+    subprocess.run([*args, str(room), "--selected-clip", selected["id"], "--move-to", "75",
+                    "--move-track", base, "--save-copy", str(original)], capture_output=True, check=True)
+    clips = json.loads(original.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips[1] == dict(selected, trackID=base, start=2.5)
+            and clips[2] == dict(project["clips"][2], start=2), "Cross-track move changed linked offsets")
+    failure = room.with_name("invalid-track-move.room")
+    scenarios = [(room, base, "55", b"overlap"),
+                 (room, project["audioTracks"][0]["id"], "60", b"must be a video track"),
+                 (room.with_name("track-locked.room"), project["videoTracks"][1]["id"], "75", b"locked")]
+    for path, target, frame_number, reason in scenarios:
+        clip_id = project["clips"][0]["id"] if path.name == "track-locked.room" else selected["id"]
+        rejected = subprocess.run([*args, str(path), "--selected-clip", clip_id, "--move-to", frame_number,
+                                   "--move-track", target, "--save-copy", str(failure)], capture_output=True)
+        require(rejected.returncode != 0 and reason in rejected.stderr and not failure.exists(),
+                f"Invalid track destination accepted: {reason}")
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -774,6 +805,8 @@ def main():
         print("PASS: video visibility, audio mute and solo, track lock, and inactive tracks remain visible", flush=True)
         verify_track_structure(room)
         print("PASS: add/remove tracks, clip scope and locked/last track protection", flush=True)
+        verify_cross_track_move(room)
+        print("PASS: vertical and diagonal moves, linked timing, destination types and locks", flush=True)
         verify_offline_media(room, tool, None if args.prepare_only else melt)
         print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:

@@ -297,7 +297,7 @@ def track_setting_copy(room, destination, track_id, setting, enabled):
     raise ValueError(f"Track does not exist: {track_id}")
 
 
-def move_copy(room, destination, selected_clip, destination_frame):
+def move_copy(room, destination, selected_clip, destination_frame, destination_track=None):
     validate_copy_path(destination)
     saved = read_room(room)
     timeline = load_timeline(room, saved)
@@ -312,13 +312,28 @@ def move_copy(room, destination, selected_clip, destination_frame):
     link = selected.get("linkID")
     moving = [clip for clip in project["clips"] if clip is selected or same_link(clip, link)]
     moving_tracks = {clip["trackID"].lower() for clip in moving}
-    if moving_tracks & locked_tracks(project):
+    locked = locked_tracks(project)
+    if moving_tracks & locked:
         raise ValueError("The selection includes a clip on a locked track")
 
+    same_track = True
+    if destination_track is not None:
+        target_id = destination_track.lower()
+        kind = "audio" if selected["kind"] == "audio" else "video"
+        target = next((track for track in project[kind + "Tracks"] if track["id"].lower() == target_id), None)
+        if target is None:
+            raise ValueError(f"The destination must be a {kind} track")
+        if target_id in locked:
+            raise ValueError("The destination track is locked")
+        same_track = selected["trackID"].lower() == target_id
+        selected["trackID"] = target["id"]
+        moving_tracks.add(target_id)
+
     fps = Fraction(timeline["fps"])
-    if frame(selected["start"], fps) == destination_frame:
+    at_same_frame = frame(selected["start"], fps) == destination_frame
+    if at_same_frame and same_track:
         raise ValueError("The selected clip already starts at that frame")
-    delta = destination_frame / fps - Fraction(str(selected["start"]))
+    delta = 0 if at_same_frame else destination_frame / fps - Fraction(str(selected["start"]))
     epsilon = Fraction(1, 1_000_000)
     for clip in moving:
         start = Fraction(str(clip["start"])) + delta
@@ -762,6 +777,7 @@ def main():
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
     parser.add_argument("--in-frame", type=int, help="Set the copy's in point, or -1 to clear it")
     parser.add_argument("--out-frame", type=int, help="Set the copy's out point, or -1 to clear it")
+    parser.add_argument("--move-track", metavar="TRACK", help="Optional destination track for --move-to")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
@@ -796,6 +812,8 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "append", "track", "relink"):
         parser.error("--selected-clip requires a clip edit")
+    if args.move_track is not None and operation != "move":
+        parser.error("--move-track requires --move-to")
     if operation in ("trim-head", "trim-tail", "delete", "move") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
@@ -825,7 +843,7 @@ def main():
                 raise ValueError("Track state must be on or off")
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, state == "on")
         elif operation == "move":
-            timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number)
+            timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
         elif deleting:
             timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:

@@ -40,7 +40,7 @@ public:
     void clearSelection();
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;
-    std::function<void(int)> moveSelection;
+    std::function<void(int, const QString &)> moveSelection;
     std::function<void(const TimelineTrack &, const QPoint &)> trackMenu;
 
 protected:
@@ -55,9 +55,11 @@ private:
         int row;
         int start;
         int length;
-        int pressX;
+        QPoint press;
         int target;
+        int targetRow;
         bool active = false;
+        bool valid = true;
         bool canceled = false;
     };
 
@@ -65,7 +67,7 @@ private:
     int horizontalFrames(int distance) const;
     int rowAt(int y) const;
     void seekAt(int x);
-    void updateDrag(int x);
+    void updateDrag(const QPoint &point);
 
     std::vector<TimelineTrack> tracks_;
     int frameCount_ = 0;

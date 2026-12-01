@@ -136,12 +136,13 @@ void TimelineView::paintEvent(QPaintEvent *) {
         const auto &drag = *drag_;
         const double left = frameX(drag.target);
         const double width = frameX(drag.target + drag.length) - left;
-        const QRectF ghost(left, RulerHeight + drag.row * TrackHeight + 4,
+        const int row = drag.targetRow >= 0 ? drag.targetRow : drag.row;
+        const QRectF ghost(left, RulerHeight + row * TrackHeight + 4,
                            std::max(1.0, width - 2), TrackHeight - 8);
         painter.save();
         painter.setClipRect(QRect(TrackLabelWidth, 0, this->width() - TrackLabelWidth, height()));
-        painter.setPen(QPen(QColor("#c8d9ff"), 1, Qt::DashLine));
-        painter.setBrush(QColor(153, 182, 255, 90));
+        painter.setPen(QPen(QColor(drag.valid ? "#c8d9ff" : "#f0a3a3"), 1, Qt::DashLine));
+        painter.setBrush(drag.valid ? QColor(153, 182, 255, 90) : QColor(224, 107, 107, 65));
         painter.drawRoundedRect(ghost, 4, 4);
         painter.drawLine(QPointF(left, 1), QPointF(left, height()));
         painter.restore();
@@ -165,12 +166,15 @@ void TimelineView::seekAt(int x) {
         seek(std::clamp(horizontalFrames(x - TrackLabelWidth), 0, frameCount_ - 1));
 }
 
-void TimelineView::updateDrag(int x) {
+void TimelineView::updateDrag(const QPoint &point) {
     if (!drag_ || drag_->canceled) return;
-    const int distance = x - drag_->pressX;
-    if (!drag_->active && std::abs(distance) < QApplication::startDragDistance()) return;
+    const auto delta = point - drag_->press;
+    if (!drag_->active && delta.manhattanLength() < QApplication::startDragDistance()) return;
     drag_->active = true;
-    drag_->target = std::clamp(drag_->start + horizontalFrames(distance), 0, frameCount_);
+    drag_->target = std::clamp(drag_->start + horizontalFrames(delta.x()), 0, frameCount_);
+    drag_->targetRow = rowAt(point.y());
+    drag_->valid = drag_->targetRow >= 0 && !tracks_[drag_->targetRow].locked
+        && tracks_[drag_->targetRow].video == tracks_[drag_->row].video;
     update();
 }
 
@@ -201,7 +205,8 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
                     selected_ = clip.id;
                     selectionLocked_ = tracks_[row].locked;
                     if (!selectionLocked_ && moveSelection && (event->modifiers() & Qt::ShiftModifier)) {
-                        drag_ = ClipDrag{row, clip.start, clip.end - clip.start, event->pos().x(), clip.start};
+                        drag_ = ClipDrag{row, clip.start, clip.end - clip.start,
+                                         event->pos(), clip.start, row};
                     }
                     break;
                 }
@@ -215,16 +220,19 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
 
 void TimelineView::mouseMoveEvent(QMouseEvent *event) {
     if (!(event->buttons() & Qt::LeftButton)) return;
-    if (drag_) updateDrag(event->pos().x());
+    if (drag_) updateDrag(event->pos());
     else seekAt(event->pos().x());
 }
 
 void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton || !drag_) return;
-    updateDrag(event->pos().x());
+    updateDrag(event->pos());
     const auto drag = *drag_;
     drag_.reset();
     update();
-    if (drag.active && !drag.canceled && drag.target != drag.start && moveSelection)
-        moveSelection(drag.target);
+    if (drag.active && drag.valid && !drag.canceled && moveSelection
+        && (drag.target != drag.start || drag.targetRow != drag.row)) {
+        const auto track = tracks_[drag.targetRow].id;
+        moveSelection(drag.target, track);
+    }
 }

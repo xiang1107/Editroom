@@ -77,7 +77,7 @@ Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, toget
 
 ## Move a clip to a new position
 
-Use **Edit → Move clip to playhead** after selecting a clip and placing the playhead. You can also **Shift-drag** a clip horizontally to preview its position before dropping it. Its linked clips move by the same amount on their original tracks. The move requires room on all affected tracks and is canceled if a linked clip is locked or would move before the timeline start.
+Use **Edit → Move clip to playhead** after selecting a clip and placing the playhead. You can also **Shift-drag** a clip to preview the new time and track before dropping it. Drop on an unlocked track of the same type. Linked partners move by the same amount in time and keep their own tracks. The move requires room on all affected tracks and is canceled if a linked clip is locked or would move before the timeline start.
 
 ```sh
 python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip UUID --move-to 60 --save-copy build/moved.room
