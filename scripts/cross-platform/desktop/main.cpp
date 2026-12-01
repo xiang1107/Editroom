@@ -39,6 +39,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -197,6 +198,11 @@ QString backendError(QProcess &process) {
 
 enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Relink, Undo, Redo };
 enum MediaItemRole { FirstFrameRole = Qt::UserRole, AssetIdRole, AssetPathRole, AssetOfflineRole };
+
+struct PlaybackSpan {
+    int start;
+    int end;
+};
 
 struct Revision {
     QString filename;
@@ -571,6 +577,15 @@ private:
         clearRange_ = rangeMenu->addAction(tr("Clear range"), this, [this] {
             in_ = out_ = -1;
             showRange();
+        });
+        rangeMenu->addSeparator();
+        loopAction_ = rangeMenu->addAction(tr("Loop playback"));
+        loopAction_->setObjectName("loopPlayback");
+        loopAction_->setCheckable(true);
+        loopAction_->setChecked(QSettings().value("playback/loop", false).toBool());
+        connect(loopAction_, &QAction::toggled, this, [this](bool looping) {
+            QSettings().setValue("playback/loop", looping);
+            refreshPlaybackSpan();
         });
         rangeButton_->setMenu(rangeMenu);
         rangeBar->addWidget(rangeButton_);
@@ -1348,14 +1363,22 @@ private:
 #endif
         connect(&player_, &QMediaPlayer::positionChanged, this, [this](qint64 milliseconds) {
             if (playingVideo_) {
-                setPosition(std::clamp(int(milliseconds * fps_ / 1000), 0, frames_ - 1));
+                const auto span = playbackSpan();
+                setPosition(std::clamp(span.start + int(milliseconds * fps_ / 1000), span.start, span.end - 1));
             }
         });
         connect(&player_, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
             if (!playbackWanted_) return;
             if (status == QMediaPlayer::EndOfMedia && playingVideo_) {
-                setPosition(frames_ - 1);
-                pausePlayback();
+                const auto span = playbackSpan();
+                if (loopAction_->isChecked()) {
+                    playingVideo_ = false;
+                    setPosition(span.start);
+                    QTimer::singleShot(0, this, [this] { startVideoIfReady(); });
+                } else {
+                    setPosition(span.end - 1);
+                    pausePlayback();
+                }
             } else {
                 startVideoIfReady();
             }
@@ -1368,7 +1391,13 @@ private:
             pausePlayback();
             return;
         }
-        if (position_ >= frames_ - 1) setPosition(0);
+        beginPlayback();
+    }
+
+    void beginPlayback() {
+        const auto span = playbackSpan();
+        if (position_ < span.start || position_ >= span.end - 1) setPosition(span.start);
+        playbackTarget_ = playbackFile();
         seekTimer_.stop();
         playbackWanted_ = true;
         previewState_->setText(tr("Preparing playback…"));
@@ -1376,8 +1405,21 @@ private:
         preparePlayback();
     }
 
+    PlaybackSpan playbackSpan() const {
+        return loopAction_->isChecked() && hasRange() ? PlaybackSpan{rangeStart(), rangeEnd()}
+                                                       : PlaybackSpan{0, frames_};
+    }
+
     QString playbackFile() const {
-        return previewDir_.filePath(QString("playback-%1.mp4").arg(projectGeneration_));
+        const auto span = playbackSpan();
+        return previewDir_.filePath(QString("playback-%1-%2-%3.mp4")
+                                    .arg(projectGeneration_).arg(span.start).arg(span.end));
+    }
+
+    void refreshPlaybackSpan() {
+        if (!playbackWanted_ || playbackTarget_ == playbackFile()) return;
+        pausePlayback(false);
+        beginPlayback();
     }
 
     void preparePlayback() {
@@ -1386,7 +1428,15 @@ private:
             return;
         }
         const auto file = playbackFile();
+        if (playbackSource_ != file && !playbackSource_.isEmpty()) {
+            playbackSource_.clear();
+            setPlaybackSource(QUrl{});
+        }
+        if (cachedPlaybackFile_ != file && !cachedPlaybackFile_.isEmpty()) {
+            QFile::remove(std::exchange(cachedPlaybackFile_, {}));
+        }
         if (QFile::exists(file)) {
+            cachedPlaybackFile_ = file;
             if (playbackSource_ != file) {
                 playbackSource_ = file;
                 setPlaybackSource(QUrl::fromLocalFile(file));
@@ -1394,7 +1444,12 @@ private:
             startVideoIfReady();
         } else if (playbackJob_.state() == QProcess::NotRunning) {
             renderingPlaybackFile_ = file;
-            run(playbackJob_, {room_, "--playback-preview", "--render", file, "--melt", melt_});
+            QStringList arguments{room_, "--playback-preview", "--render", file, "--melt", melt_};
+            const auto span = playbackSpan();
+            if (span.start > 0 || span.end < frames_) {
+                arguments << "--export-range" << QString::number(span.start) << QString::number(span.end);
+            }
+            run(playbackJob_, arguments);
         }
     }
 
@@ -1415,14 +1470,16 @@ private:
         previewStack_->setCurrentIndex(1);
         previewState_->clear();
         updateActions();
-        // Round up to the first millisecond in the selected frame.
-        player_.setPosition(qint64(std::ceil(position_ * 1000.0 / fps_)));
+        // Round up to the first millisecond in the selected frame of the playback file.
+        const auto offset = position_ - playbackSpan().start;
+        player_.setPosition(qint64(std::ceil(offset * 1000.0 / fps_)));
         if (playbackWanted_) player_.play();
     }
 
     void pausePlayback(bool showStill = true) {
         if (!playbackWanted_) return;
         playbackWanted_ = false;
+        playbackTarget_.clear();
         playingVideo_ = false;
         player_.pause();
         previewStack_->setCurrentWidget(preview_);
@@ -1434,11 +1491,10 @@ private:
     void resetPlayback() {
         pausePlayback(false);
         player_.stop();
-        const auto oldFile = playbackFile();
         ++projectGeneration_;
         playbackSource_.clear();
         setPlaybackSource(QUrl{});
-        if (oldFile != renderingPlaybackFile_) QFile::remove(oldFile);
+        if (!cachedPlaybackFile_.isEmpty()) QFile::remove(std::exchange(cachedPlaybackFile_, {}));
     }
 
     void playbackFailed(const QString &error) {
@@ -1452,12 +1508,16 @@ private:
 
     void finishPlaybackPreview(bool ok) {
         const auto file = std::exchange(renderingPlaybackFile_, {});
-        if (file != playbackFile()) {
-            QFile::remove(file);
+        if (!closing_ && file == playbackFile()) {
+            if (ok) {
+                cachedPlaybackFile_ = file;
+                if (playbackWanted_) preparePlayback();
+            } else if (playbackWanted_) {
+                playbackFailed(backendError(playbackJob_));
+            }
+        } else {
+            if (!file.isEmpty()) QFile::remove(file);
             if (playbackWanted_ && !closing_) preparePlayback();
-        } else if (!closing_ && playbackWanted_) {
-            if (ok) preparePlayback();
-            else playbackFailed(backendError(playbackJob_));
         }
         operationFinished();
     }
@@ -1486,6 +1546,7 @@ private:
                                                         .arg(rangeEnd() / fps_, 0, 'f', 2)
                                         : QString{});
         updateActions();
+        refreshPlaybackSpan();
     }
 
     bool busy() const {
@@ -1572,6 +1633,8 @@ private:
 #endif
     QMediaPlayer player_;
     QString playbackSource_;
+    QString playbackTarget_;
+    QString cachedPlaybackFile_;
     QString renderingPlaybackFile_;
     quint64 projectGeneration_ = 0;
     bool playbackWanted_ = false;
@@ -1632,6 +1695,7 @@ private:
     QLabel *rangeLabel_;
     QPushButton *rangeButton_;
     QAction *clearRange_;
+    QAction *loopAction_;
     QAction *rangeVideo_;
     QAction *rangeAudio_;
     QPushButton *newButton_;
@@ -1674,6 +1738,7 @@ QStatusBar { color: #a6b2c5; }
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    app.setOrganizationName("Editroom");
     app.setApplicationName("Editroom Desktop");
     app.setStyle("Fusion");
     app.setStyleSheet(Style);

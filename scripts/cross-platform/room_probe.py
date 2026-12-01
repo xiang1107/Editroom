@@ -1410,12 +1410,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("room", type=Path)
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
-    selection.add_argument("--playback-preview", action="store_true",
-                           help="Render a smaller MP4 for desktop timeline playback")
-    selection.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
-                           help="Export timeline frames from START up to but excluding END")
+    parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    parser.add_argument("--playback-preview", action="store_true",
+                        help="Render a smaller MP4 for desktop timeline playback")
+    parser.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
+                        help="Render timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
     edits.add_argument("--new", action="store_true", help="Create a blank project at the given .room path")
     edits.add_argument("--copy-project", type=Path, metavar="FILE", help="Save the project as a new .room file")
@@ -1471,6 +1470,8 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if args.frame is not None and (args.export_range is not None or args.playback_preview):
+        parser.error("--frame cannot be combined with a range or playback preview")
     if (args.frame is not None or args.export_range is not None or args.playback_preview) and args.render is None:
         parser.error("Frame, range and playback preview options require --render")
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"),

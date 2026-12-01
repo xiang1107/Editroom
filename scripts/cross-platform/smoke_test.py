@@ -1428,6 +1428,14 @@ def verify_playback_preview(room, tool, probe, melt):
     for index in range(90):
         verify_pixel(index, pixels[index * 3:index * 3 + 3])
     verify_audio(tool, output)
+    marked = room.with_name("preview-marked.mp4")
+    subprocess.run([*arguments, str(marked), "--export-range", "30", "60"], check=True)
+    pixels = ffmpeg(tool, "-i", str(marked), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-threads", "1", "-")
+    require(len(pixels) == 30 * 3, "Marked playback cache did not end at the out point")
+    for index in range(30):
+        verify_pixel(index + 30, pixels[index * 3:index * 3 + 3])
+    verify_audio(tool, marked, seconds=1, expected_tones=((0.1, (True, True)), (0.8, (True, True))))
     require(project.read_bytes() == before, "Playback modified the project settings")
 
 
@@ -1535,7 +1543,7 @@ def main():
             verify_first_video_profile(room, tool, probe, melt)
             print("PASS: first-video sequence offer, keep and match choices, and audio before video")
             verify_playback_preview(room, tool, probe, melt)
-            print("PASS: 960x540 playback cache, all cut frames and rendered audio")
+            print("PASS: 960x540 playback cache for the full timeline and marked range")
             verify_relink(room, tool, probe, melt)
             print("PASS: relink restores export and rejects incompatible or too-short sources")
             verify_still_images(room, tool, probe, melt)
