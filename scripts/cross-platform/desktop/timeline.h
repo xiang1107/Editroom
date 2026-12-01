@@ -12,7 +12,7 @@ struct TimelineClip {
     int end;
     QString id;
     QString name;
-    QString path;
+    bool offline;
 };
 
 struct TimelineTrack {

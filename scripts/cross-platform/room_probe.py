@@ -22,14 +22,14 @@ def relative_media(entry, folder):
     return None
 
 
-def resolve_media(asset, folder):
+def media_location(asset, folder):
     candidate = relative_media(asset, folder)
     if candidate is not None and candidate.is_file():
         return candidate.resolve()
     original = Path(asset["path"])
     if original.is_absolute() and original.is_file():
         return original.resolve()
-    raise ValueError(f"Missing media: {asset['path']} (relative path: {asset.get('relativePath')!r})")
+    return None
 
 
 def frame(seconds, fps):
@@ -70,6 +70,13 @@ def load_timeline(room, saved=None):
     if fps <= 0 or any(type(size) is not int or size <= 0 or size % 2 for size in (width, height)):
         raise ValueError("Expected a positive frame rate and even, positive dimensions")
     assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    library = {}
+    for asset_id, asset in assets.items():
+        location = media_location(asset, room.parent)
+        library[asset_id] = dict(id=asset["id"], name=asset["name"], kind=asset["kind"],
+                                 path=location.as_posix() if location is not None else asset["path"],
+                                 offline=location is None, firstFrame=None)
+    offline_clips = []
     tracks = {}
     display_tracks = {}
     solo = any(track.get("solo") for track in project["audioTracks"])
@@ -95,10 +102,16 @@ def load_timeline(room, saved=None):
         if end <= start:
             raise ValueError(f"Clip {clip['id']} occupies fewer than one frame")
         length = max(length, end)
-        asset = assets.get((clip.get("assetID") or "").lower())
-        shown = dict(id=clip["id"], start=start, end=end,
-                     name=asset["name"] if asset else (clip.get("text") or {}).get("string", clip["kind"]),
-                     path=asset["path"] if asset else "")
+        asset_id = (clip.get("assetID") or "").lower()
+        asset = assets.get(asset_id)
+        media = library.get(asset_id)
+        if media is not None:
+            if media["firstFrame"] is None or start < media["firstFrame"]:
+                media["firstFrame"] = start
+            shown = dict(name=media["name"], path=media["path"], offline=media["offline"])
+        else:
+            shown = dict(name=(clip.get("text") or {}).get("string", clip["kind"]), path="", offline=False)
+        shown.update(id=clip["id"], start=start, end=end)
         display_tracks[track_id]["clips"].append(shown)
         if not enabled:
             continue
@@ -110,8 +123,10 @@ def load_timeline(room, saved=None):
         source = frame(clip["sourceStart"], fps)
         if source + end - start > frame(asset["duration"], fps):
             raise ValueError(f"Clip {clip['id']} extends past its source")
-        shown["path"] = resolve_media(asset, room.parent).as_posix()
-        entries.append(dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"]))
+        if shown["offline"]:
+            offline_clips.append(dict(name=shown["name"], start=start, end=end))
+        else:
+            entries.append(dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"]))
 
     active_tracks = []
     for kind, number, _, track, entries in tracks.values():
@@ -128,7 +143,8 @@ def load_timeline(room, saved=None):
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks,
-                displayTracks=list(display_tracks.values()), **points)
+                displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
+                offlineClips=offline_clips, **points)
 
 
 def rebase_media(project, original_dir, destination_dir):
@@ -417,11 +433,9 @@ def append_media_copy(room, destination, files, ffprobe):
     ffprobe = find_tool(ffprobe)
     known_assets = {}
     for asset in project["assets"]:
-        try:
-            known_assets.setdefault(resolve_media(asset, room.parent), asset)
-        except ValueError:
-            # An unused offline asset can stay in the library.
-            continue
+        location = media_location(asset, room.parent)
+        if location is not None:
+            known_assets.setdefault(location, asset)
 
     for source in files:
         source = source.resolve()
@@ -604,7 +618,8 @@ def timeline_range(timeline, start, end):
                                   source=clip["source"] + head - clip["start"]))
         if clips:
             tracks.append(dict(track, clips=clips))
-    return dict(timeline, frames=end - start, tracks=tracks)
+    missing = [clip for clip in timeline["offlineClips"] if clip["start"] < end and clip["end"] > start]
+    return dict(timeline, frames=end - start, tracks=tracks, offlineClips=missing)
 
 
 def playback_profile(timeline):
@@ -617,6 +632,9 @@ def playback_profile(timeline):
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False):
     if timeline["frames"] == 0:
         raise ValueError("The timeline is empty")
+    if seek_frame is None and not playback_preview and timeline["offlineClips"]:
+        names = sorted({clip["name"] for clip in timeline["offlineClips"]})
+        raise ValueError("Relink offline media before export: " + ", ".join(names))
     output = output.resolve()
     if playback_preview and output.suffix.lower() != ".mp4":
         raise ValueError("A playback preview requires an MP4 output")

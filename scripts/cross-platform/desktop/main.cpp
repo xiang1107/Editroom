@@ -28,7 +28,6 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QSet>
 #include <QShortcut>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -80,6 +79,13 @@ private:
     QString message_;
 };
 
+struct MediaEntry {
+    QString name;
+    QString path;
+    int firstFrame;
+    bool offline;
+};
+
 struct ProjectView {
     int frames = 0;
     double fps = 0;
@@ -87,6 +93,7 @@ struct ProjectView {
     int outPoint = -1;
     QString documentHash;
     std::vector<TimelineTrack> tracks;
+    std::vector<MediaEntry> media;
 };
 
 ProjectView decodeTimeline(const QByteArray &bytes) {
@@ -104,6 +111,12 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.inPoint = root.value("inPoint").toInt(-1);
     project.outPoint = root.value("outPoint").toInt(-1);
     project.documentHash = root.value("documentHash").toString();
+    for (const auto &value : root.value("mediaAssets").toArray()) {
+        const auto asset = value.toObject();
+        project.media.push_back({asset.value("name").toString(),
+                                 asset.value("path").toString(), asset.value("firstFrame").toInt(-1),
+                                 asset.value("offline").toBool()});
+    }
     const auto tracks = root.value("displayTracks").toArray();
     for (const auto &value : tracks) {
         const auto source = value.toObject();
@@ -117,7 +130,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
             const auto clip = value.toObject();
             track.clips.push_back({clip.value("start").toInt(), clip.value("end").toInt(),
                                    clip.value("id").toString(), clip.value("name").toString(),
-                                   clip.value("path").toString()});
+                                   clip.value("offline").toBool()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -374,7 +387,8 @@ private:
         connect(importButton_, &QPushButton::clicked, this, [this] { chooseImport(); });
         mediaLayout->addWidget(mediaList_, 1);
         connect(mediaList_, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
-            seek(item->data(Qt::UserRole).toInt());
+            const int frame = item->data(Qt::UserRole).toInt();
+            if (frame >= 0) seek(frame);
         });
         panels->addWidget(media);
 
@@ -696,16 +710,12 @@ private:
         frames_ = project.frames;
         fps_ = project.fps;
         mediaList_->clear();
-        QSet<QString> added;
-        for (const auto &track : project.tracks) {
-            if (!track.enabled) continue;
-            for (const auto &clip : track.clips) {
-                if (clip.path.isEmpty() || added.contains(clip.path)) continue;
-                added.insert(clip.path);
-                auto *item = new QListWidgetItem(QFileInfo(clip.path).fileName(), mediaList_);
-                item->setToolTip(QDir::toNativeSeparators(clip.path));
-                item->setData(Qt::UserRole, clip.start);
-            }
+        for (const auto &asset : project.media) {
+            auto *item = new QListWidgetItem(asset.offline ? tr("%1 (offline)").arg(asset.name) : asset.name,
+                                             mediaList_);
+            if (asset.offline) item->setForeground(QColor("#ebba92"));
+            item->setToolTip(QDir::toNativeSeparators(asset.path));
+            item->setData(Qt::UserRole, asset.firstFrame);
         }
         timeline_->setProject(frames_, fps_, project.tracks);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;

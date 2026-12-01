@@ -573,6 +573,44 @@ def verify_track_settings(room, tool, melt=None):
             verify_audio(tool, out, expected_tones=expected)
 
 
+def verify_offline_media(room, tool, melt=None):
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    missing = project["assets"][1]
+    unused = dict(project["assets"][0], id=uid("unused media"), name="Unused clip")
+    project["assets"].append(unused)
+    missing["relativePath"] = "media & clips/missing.mp4"
+    source = room.with_name("offline.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    args = [sys.executable, str(PROBE), str(source)]
+    plan = json.loads(subprocess.check_output(args, encoding="utf-8"))
+    library = {asset["id"]: asset for asset in plan["mediaAssets"]}
+    require(len(library) == 5 and library[unused["id"]]["firstFrame"] is None,
+            "An unused asset was missing from the media library")
+    require(library[missing["id"]]["offline"] and library[missing["id"]]["firstFrame"] == 30,
+            "An offline asset lost its status or first frame")
+    require(plan["frames"] == 90 and plan["displayTracks"][3]["clips"][0]["offline"],
+            "The offline clip was removed from the timeline")
+    rejected = source.with_suffix(".mp4")
+    invalid = subprocess.run([*args, "--render", str(rejected)], capture_output=True)
+    require(invalid.returncode != 0 and b"Relink offline media" in invalid.stderr and not rejected.exists(),
+            "An export silently omitted offline media")
+    copied = room.with_name("offline-copy.room")
+    subprocess.run([*args, "--copy-project", str(copied)], capture_output=True, check=True)
+    require(json.loads(subprocess.check_output([sys.executable, str(PROBE), str(copied)],
+                                              encoding="utf-8"))["offlineClips"] == plan["offlineClips"],
+            "A saved copy lost its offline media references")
+    if melt is not None:
+        still = source.with_suffix(".png")
+        subprocess.run([*args, "--render", str(still), "--frame", "45", "--melt", melt], check=True)
+        pixel = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                       "-f", "rawvideo", "-threads", "1", "-")
+        verify_pixel(15, pixel)
+        safe_range = room.with_name("offline-safe-range.wav")
+        subprocess.run([*args, "--render", str(safe_range), "--export-range", "0", "30", "--melt", melt], check=True)
+        verify_audio(tool, safe_range, 1, ((0.15, (False, False)), (0.75, (True, False))))
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -659,6 +697,8 @@ def main():
         print("PASS: linked moves, overlaps, locks and timeline boundaries", flush=True)
         verify_track_settings(room, tool, None if args.prepare_only else melt)
         print("PASS: video visibility, audio mute and solo, track lock, and inactive tracks remain visible", flush=True)
+        verify_offline_media(room, tool, None if args.prepare_only else melt)
+        print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):

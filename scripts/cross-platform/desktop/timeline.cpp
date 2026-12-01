@@ -101,7 +101,10 @@ void TimelineView::paintEvent(QPaintEvent *) {
             const double x = frameX(clip.start);
             const QRectF block(x, y + 4, std::max(1.0, frameX(clip.end) - x - 2), TrackHeight - 8);
             painter.setPen(clip.id == selected_ ? QPen(QColor("#c8d9ff"), 2) : Qt::NoPen);
-            painter.setBrush(QColor(!track.enabled ? "#303a4a" : track.video ? "#354e86" : "#205647"));
+            QColor color(track.video ? "#354e86" : "#205647");
+            if (!track.enabled) color = QColor("#303a4a");
+            if (clip.offline) color = QColor("#593f33");
+            painter.setBrush(color);
             painter.drawRoundedRect(block, 4, 4);
             if (block.width() > 17) {
                 painter.setPen(QColor("#e6edf8"));
