@@ -269,8 +269,24 @@ def validate_copy_path(destination):
         raise ValueError(f"Output already exists: {destination}")
 
 
+def new_project(destination):
+    validate_copy_path(destination)
+
+    def make_tracks(kind):
+        return [dict(id=new_id(), kind=kind, hidden=False, muted=False, gainDB=0,
+                     solo=False, locked=False, duckDB=-12) for _ in range(2)]
+
+    project = dict(width=1920, height=1080, fps=30, settingsLocked=False,
+                   videoTracks=make_tracks("video"), audioTracks=make_tracks("audio"), clips=[], assets=[])
+    return write_room(dict(version=1, project=project), destination)
+
+
 def write_project_copy(saved, room, destination):
     rebase_media(saved["project"], room.parent, destination.parent)
+    return write_room(saved, destination)
+
+
+def write_room(saved, destination):
     result = load_timeline(destination, saved)
     with TemporaryDirectory(prefix="editroom-", dir=destination.parent) as working:
         temporary = Path(working) / "project.room"
@@ -399,6 +415,7 @@ def main():
     selection.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
                            help="Export timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
+    edits.add_argument("--new", action="store_true", help="Create a blank project at the given .room path")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
@@ -416,6 +433,8 @@ def main():
     deleting = args.delete or args.ripple_delete
     if deleting:
         operation = "delete"
+    if args.new and (args.render or args.save_copy):
+        parser.error("--new creates the given .room path directly")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation is None:
@@ -424,7 +443,9 @@ def main():
         parser.error("Trimming and deletion require --selected-clip")
     try:
         room = args.room.resolve()
-        if deleting:
+        if args.new:
+            timeline = new_project(room)
+        elif deleting:
             timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:
             timeline = edit_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip, operation)

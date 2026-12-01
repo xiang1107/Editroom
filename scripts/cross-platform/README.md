@@ -28,6 +28,12 @@ The [MSYS2 MLT package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_6
 
 ## Try a project
 
+Create an empty 1920×1080, 30 fps project with two video tracks and two audio tracks:
+
+```sh
+python3 -B scripts/cross-platform/room_probe.py build/new.room --new
+```
+
 Use `python` in place of `python3` in the Windows UCRT64 shell. The examples use the generated project, and the same commands accept an existing `.room` project in the supported subset.
 
 ```sh
@@ -53,7 +59,7 @@ Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, toget
 
 ## Build the desktop prototype
 
-The desktop app opens the same projects as the command-line prototype. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Changes to points in the desktop prototype last for the current session. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks. Continuous playback and in-place saving are future work.
+The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Changes to points in the desktop prototype last for the current session. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks. Continuous playback and in-place saving are future work.
 
 CMake prefers Qt 6 and can also build with Qt 5. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`.
 

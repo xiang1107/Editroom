@@ -85,6 +85,29 @@ def make_fixture(directory, tool):
     return room
 
 
+def verify_new_project(directory):
+    output = directory / "new project.room"
+    args = [sys.executable, str(PROBE), str(output)]
+    plan = json.loads(subprocess.check_output([*args, "--new"], encoding="utf-8"))
+    require((plan["width"], plan["height"], plan["fps"], plan["frames"]) == (1920, 1080, "30", 0),
+            "New project has incorrect defaults")
+    before = output.read_bytes()
+    saved = json.loads(before)
+    require(saved["version"] == 1, "Wrong .room format version")
+    project = saved["project"]
+    video, audio = project["videoTracks"], project["audioTracks"]
+    require([track["kind"] for track in video + audio] == ["video", "video", "audio", "audio"],
+            "New project has incorrect tracks")
+    require(len({track["id"] for track in video + audio}) == 4 and not project["assets"] and not project["clips"],
+            "New project did not start with an empty timeline and unique tracks")
+    require(json.loads(subprocess.check_output(args, encoding="utf-8")) == plan, "Could not reopen new project")
+    existing = subprocess.run([*args, "--new"], capture_output=True)
+    require(existing.returncode != 0 and output.read_bytes() == before, "New project overwrote an existing file")
+    invalid = output.with_suffix(".txt")
+    failed = subprocess.run([sys.executable, str(PROBE), str(invalid), "--new"], capture_output=True)
+    require(failed.returncode != 0 and not invalid.exists(), "New project accepted an invalid extension")
+
+
 def verify_split(room, invocation):
     before = room.read_bytes()
     original = json.loads(before)["project"]
@@ -349,6 +372,8 @@ def main():
             probe = find_tool(args.ffprobe)
             melt = find_tool(args.melt)
         room = make_fixture(args.directory.resolve(), tool)
+        verify_new_project(room.parent)
+        print("PASS: blank project defaults, reopening and overwrite protection", flush=True)
         invocation = [sys.executable, str(PROBE), str(room)]
         timeline = json.loads(subprocess.check_output(invocation, encoding="utf-8"))
         require(timeline["frames"] == 90, "Expected a 90-frame timeline")

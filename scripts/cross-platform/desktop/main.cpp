@@ -157,13 +157,17 @@ public:
         updateActions();
     }
 
-    void openRoom(const QString &filename) {
+    void openRoom(const QString &filename, bool create = false) {
         if (closing_ || load_.state() != QProcess::NotRunning || filename.isEmpty()) return;
         opening_ = QFileInfo(filename).absoluteFilePath();
         openingFrame_ = 0;
         openingEdit_ = false;
-        statusBar()->showMessage(tr("Opening %1...").arg(QFileInfo(opening_).fileName()));
-        run(load_, {opening_});
+        creating_ = create;
+        statusBar()->showMessage((create ? tr("Creating %1...") : tr("Opening %1..."))
+                                 .arg(QFileInfo(opening_).fileName()));
+        QStringList arguments{opening_};
+        if (create) arguments << "--new";
+        run(load_, arguments);
         updateActions();
     }
 
@@ -174,6 +178,7 @@ public:
         opening_ = QFileInfo(filename).absoluteFilePath();
         openingFrame_ = position_;
         openingEdit_ = true;
+        creating_ = false;
         statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(opening_).fileName()));
         QStringList arguments{room_, operation};
         if (!deleting) arguments << QString::number(openingFrame_);
@@ -223,6 +228,8 @@ private:
         projectName_->setObjectName("projectName");
         projectName_->setTextFormat(Qt::PlainText);
         projectName_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        newButton_ = new QPushButton(tr("New..."));
+        newButton_->setObjectName("newProject");
         openButton_ = new QPushButton(tr("Open project..."));
         openButton_->setObjectName("openProject");
         splitButton_ = new QPushButton(tr("Split into copy..."));
@@ -258,6 +265,7 @@ private:
             chooseExport(".wav", tr("WAV audio (*.wav)"), true);
         });
         exportButton_->setMenu(formats);
+        bar->addWidget(newButton_);
         bar->addWidget(openButton_);
         bar->addWidget(projectName_, 1);
         bar->addWidget(splitButton_);
@@ -265,6 +273,8 @@ private:
         bar->addWidget(deleteButton_);
         bar->addWidget(exportButton_);
         layout->addLayout(bar);
+        connect(newButton_, &QPushButton::clicked, this, [this] { chooseNewRoom(); });
+        connect(new QShortcut(QKeySequence::New, this), &QShortcut::activated, this, [this] { chooseNewRoom(); });
         connect(openButton_, &QPushButton::clicked, this, [this] { chooseRoom(); });
         connect(splitButton_, &QPushButton::clicked, this, [this] {
             chooseEdit("--split-frame", "-split.room", tr("Split into a new project"));
@@ -350,6 +360,17 @@ private:
         statusBar()->setSizeGripEnabled(false);
     }
 
+    void chooseNewRoom() {
+        if (!newButton_->isEnabled()) return;
+        const auto folder = room_.isEmpty() ? QDir::home() : QFileInfo(room_).dir();
+        auto filename = QFileDialog::getSaveFileName(this, tr("New Editroom project"),
+                                                     folder.filePath("Untitled.room"),
+                                                     tr("Editroom projects (*.room)"), nullptr,
+                                                     QFileDialog::DontConfirmOverwrite);
+        if (!filename.isEmpty() && !filename.endsWith(".room", Qt::CaseInsensitive)) filename += ".room";
+        openRoom(filename, true);
+    }
+
     void chooseRoom() {
         if (!openButton_->isEnabled()) return;
         openRoom(QFileDialog::getOpenFileName(this, tr("Open Editroom project"), room_,
@@ -409,8 +430,9 @@ private:
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
             operationFinished();
-            QMessageBox::warning(this, openingEdit_ ? tr("Could not save project edit")
-                                                     : tr("Could not open project"), details);
+            const auto title = openingEdit_ ? tr("Could not save project edit")
+                : creating_ ? tr("Could not create project") : tr("Could not open project");
+            QMessageBox::warning(this, title, details);
             return;
         }
 
@@ -451,7 +473,7 @@ private:
             preview_->showFrame({}, tr("The timeline is empty"));
         }
         const auto name = QFileInfo(room_).fileName();
-        statusBar()->showMessage(openingEdit_ ? tr("Saved %1").arg(name)
+        statusBar()->showMessage(openingEdit_ || creating_ ? tr("Saved %1").arg(name)
                                                : tr("Opened %1").arg(name), 4000);
         operationFinished();
     }
@@ -549,6 +571,7 @@ private:
 
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
+        newButton_->setEnabled(openButton_->isEnabled());
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
@@ -585,6 +608,7 @@ private:
     quint64 rendering_ = 0;
     bool closing_ = false;
     bool openingEdit_ = false;
+    bool creating_ = false;
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;
@@ -593,6 +617,7 @@ private:
     QAction *clearRange_;
     QAction *rangeVideo_;
     QAction *rangeAudio_;
+    QPushButton *newButton_;
     QPushButton *openButton_;
     QPushButton *splitButton_;
     QPushButton *trimButton_;
