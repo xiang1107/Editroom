@@ -456,6 +456,77 @@ def verify_sequence_rounding(room, invocation, tool, melt):
             "A clip shorter than one new output frame was erased or moved")
 
 
+def verify_reverse(room, invocation, tool, melt=None):
+    project = json.loads(room.read_text(encoding="utf-8"))["project"]
+    lower, video, audio, locked = project["clips"]
+    video["sourceStart"] = 0.1
+    tone = project["assets"][2]
+    if melt is not None:
+        two_tones = room.parent / "media & clips" / "forward and backward tones.wav"
+        ffmpeg(tool, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+               "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1",
+               "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1", str(two_tones))
+        tone["relativePath"] = two_tones.relative_to(room.parent).as_posix()
+    source = room.with_name("reverse-source.room")
+    source.write_text(json.dumps(dict(version=1, project=project)), encoding="utf-8")
+    before = source.read_bytes()
+    command = invocation[:-1]
+    target = room.with_name("reverse.room")
+    reverse = ["--reverse-clip", "--selected-clip", video["id"]]
+    plan = json.loads(subprocess.check_output(
+        [*command, str(source), *reverse, "--save-copy", str(target)], encoding="utf-8"))
+    clips = json.loads(target.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips == [lower, dict(video, reversed=True, sourceStart=0.4),
+                      dict(audio, reversed=True, sourceStart=0.5), locked]
+            and plan["focusClip"] == video["id"], "Reverse did not preserve the selected source intervals and links")
+    require(source.read_bytes() == before and plan["frames"] == 90, "Reverse changed the timeline length or source file")
+
+    restored = room.with_name("reverse-restored.room")
+    subprocess.run([*command, str(target), *reverse, "--save-copy", str(restored)], capture_output=True, check=True)
+    require(json.loads(restored.read_text(encoding="utf-8"))["project"]["clips"] == project["clips"],
+            "Reversing again did not restore the original source intervals")
+
+    legacy = room.with_name("reverse-legacy.room")
+    project["clips"][1] = dict(video, assetID=lower["assetID"], sourceStart=0,
+                               reversedFrom=dict(assetID=video["assetID"], sourceStart=video["sourceStart"]))
+    legacy.write_text(json.dumps(dict(version=1, project=project)), encoding="utf-8")
+    legacy_restored = room.with_name("reverse-legacy-restored.room")
+    subprocess.run([*command, str(legacy), *reverse, "--save-copy", str(legacy_restored)], capture_output=True, check=True)
+    require(json.loads(legacy_restored.read_text(encoding="utf-8"))["project"]["clips"][1] == video,
+            "A project with pre-reversed media could not restore its original footage")
+
+    if melt is None:
+        return
+
+    def render(project, output_name, *options):
+        output = room.with_name(output_name)
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, *options], check=True)
+        pixels = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        return output, pixels
+
+    full, pixels = render(target, "reverse.mp4")
+    verify_pixel(45, pixels[37 * 3:38 * 3])
+    require(pixels[54 * 3 + 1] > 85 and pixels[54 * 3 + 2] < 45, "Video did not run backwards to its earlier frame")
+    samples = mono_samples(tool, full)
+    require(tone_amplitude(samples, 0.68, 660) > 700 and tone_amplitude(samples, 0.68, 440) < 150
+            and tone_amplitude(samples, 1.19, 440) > 700 and tone_amplitude(samples, 1.19, 880) > 500
+            and tone_amplitude(samples, 1.19, 660) < 150, "Audio did not play in reverse with the original pitch")
+
+    split = room.with_name("reverse-split.room")
+    subprocess.run([*command, str(target), "--split-frame", "45", "--selected-clip", video["id"],
+                    "--save-copy", str(split)], capture_output=True, check=True)
+    _, marked = render(split, "reverse-marked.mp4", "--export-range", "40", "56")
+    require(len(marked) == 16 * 3 and all(abs(a - b) <= 7 for a, b in zip(marked, pixels[40 * 3:56 * 3])),
+            "Splitting and cropping reverse playback changed its frame order")
+
+    frozen = room.with_name("reverse-freeze.room")
+    subprocess.run([*command, str(target), "--freeze-frame", "52", "1", "--selected-clip", video["id"],
+                    "--save-copy", str(frozen)], capture_output=True, check=True)
+    _, still = render(frozen, "reverse-freeze.png", "--frame", "62")
+    require(len(still) == 3 and still[1] > 85 and still[2] < 45, "Freeze did not sample the displayed reversed frame")
+
+
 def verify_speed(room, invocation, tool, melt=None):
     before = room.read_bytes()
     document = json.loads(before)
@@ -1701,6 +1772,8 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        verify_reverse(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: reversed linked sound and picture, legacy restore, split, marked export and freeze", flush=True)
         verify_speed(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked speed changes, source trims, pitch, split playback and marked export", flush=True)
         verify_freeze(room, invocation, tool, None if args.prepare_only else melt)

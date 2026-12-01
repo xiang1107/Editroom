@@ -128,6 +128,10 @@ def limit_fades(clip):
         clip["fadeOut"] = fade_out
 
 
+def plays_source(clip):
+    return clip["kind"] in ("video", "audio") and not clip.get("freeze")
+
+
 def playback_rate(value):
     rate = Fraction(1) if value is None else Fraction(str(value))
     if not Fraction(1, 20) <= rate <= 100:
@@ -138,15 +142,14 @@ def playback_rate(value):
 def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
-    defaults = dict.fromkeys(("grade", "transform", "transitionIn", "reversedFrom", "ramp",
+    defaults = dict.fromkeys(("grade", "transform", "transitionIn", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
                               "voiceIsolation"))
     if clip.get("freeze") and clip["kind"] != "video":
         raise ValueError(f"Only video clips can freeze a source frame: {clip['id']}")
     rate = playback_rate(clip.get("speed"))
-    if rate != 1 and (clip["kind"] not in ("video", "audio") or clip.get("freeze")):
+    if (rate != 1 or clip.get("reversed") or clip.get("reversedFrom")) and not plays_source(clip):
         raise ValueError(f"Clip {clip['id']} does not play through a source")
-    defaults.update(reversed=False)
     if kind != "audio":
         defaults["gainDB"] = 0
     for key, default in defaults.items():
@@ -222,6 +225,7 @@ def load_timeline(room, saved=None):
         shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
                      gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")),
                      freeze=bool(clip.get("freeze")), speed=clip.get("speed") or 1,
+                     reversed=bool(clip.get("reversed") or clip.get("reversedFrom")),
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
@@ -270,8 +274,8 @@ def load_timeline(room, saved=None):
                 entry["sourceLimit"] = source_limit
             if frozen_frame is not None:
                 entry.update(frozenFrame=frozen_frame, generatorLength=end - start)
-            if speed != 1:
-                entry["speed"] = float(speed)
+            if speed != 1 or clip.get("reversed"):
+                entry["speed"] = -float(speed) if clip.get("reversed") else float(speed)
             fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
             if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade duration")
@@ -412,7 +416,7 @@ def edit_clips(project, targets, cut, fps, operation):
             limit_fades(clip)
             continue
         right_edge = dict(start=float(cut), duration=float(end - cut))
-        if clip["kind"] in ("video", "audio") and not clip.get("freeze"):
+        if plays_source(clip):
             source_time = Fraction(str(clip["sourceStart"]))
             shift = Fraction(frame_number - frame(start, fps), 1) / fps
             right_edge["sourceStart"] = float(source_time + shift * speed)
@@ -682,7 +686,7 @@ def overwrite_clips(project, inserted):
                 updated.append(head)
             if keep_tail:
                 tail = dict(clip, start=float(last), duration=float(end - last))
-                if tail["kind"] in ("video", "audio") and not tail.get("freeze"):
+                if plays_source(tail):
                     speed = playback_rate(clip.get("speed"))
                     tail["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + (last - start) * speed)
                 if keep_head:
@@ -735,7 +739,7 @@ def speed_copy(room, destination, selected_clip, rate):
     project = saved["project"]
     group = selected_group(project, selected_clip)
     selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
-    edit_ids = {clip["id"] for clip in group if clip["kind"] in ("video", "audio") and not clip.get("freeze")}
+    edit_ids = {clip["id"] for clip in group if plays_source(clip)}
     if selected["id"] not in edit_ids:
         raise ValueError("Select a moving video or audio clip")
     speed = playback_rate(rate)
@@ -763,6 +767,36 @@ def speed_copy(room, destination, selected_clip, rate):
     return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
 
 
+def reverse_copy(room, destination, selected_clip):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    group = selected_group(project, selected_clip)
+    selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
+    if not plays_source(selected):
+        raise ValueError("Select a moving video or audio clip")
+    if selected.get("reversedFrom"):
+        for clip in group:
+            original = clip.pop("reversedFrom", None)
+            if original:
+                clip.update(assetID=original["assetID"], sourceStart=original["sourceStart"])
+    else:
+        backwards = not selected.get("reversed", False)
+        durations = {asset["id"].lower(): Fraction(str(asset["duration"])) for asset in project["assets"]}
+        for clip in group:
+            if not plays_source(clip) or clip.get("reversedFrom") or bool(clip.get("reversed")) == backwards:
+                continue
+            duration = durations[clip["assetID"].lower()]
+            start = Fraction(str(clip["sourceStart"]))
+            span = Fraction(str(clip["duration"])) * playback_rate(clip.get("speed"))
+            clip["sourceStart"] = float(max(0, duration - start - span))
+            if backwards:
+                clip["reversed"] = True
+            else:
+                clip.pop("reversed", None)
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+
+
 def freeze_copy(room, destination, selected_clip, position, seconds):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -784,6 +818,10 @@ def freeze_copy(room, destination, selected_clip, position, seconds):
         raise ValueError("Select a moving video clip at the playhead")
     speed = playback_rate(selected.get("speed"))
     source = frame(Fraction(str(selected["sourceStart"])) / speed, fps) + position - frame(start, fps)
+    if selected.get("reversed"):
+        asset = next(asset for asset in project["assets"] if asset["id"].lower() == selected["assetID"].lower())
+        available = frame(Fraction(str(asset["duration"])) / speed, fps)
+        source = max(0, available - 1 - source)
     frozen = dict(make_clip("video", selected["trackID"], float(cut), float(hold)),
                   assetID=selected["assetID"], sourceStart=float(source * speed / fps), freeze=True)
     for key in ("grade", "transform"):
@@ -1451,7 +1489,8 @@ def write_mlt(timeline, destination):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 speed = format(clip["speed"], ".12g")
                 properties(chain, mlt_service="timewarp", resource=f"{speed}:{clip['path']}",
-                           warp_speed=speed, warp_resource=clip["path"], warp_pitch=int(track["kind"] == "audio"))
+                           warp_speed=speed, warp_resource=clip["path"],
+                           warp_pitch=int(track["kind"] == "audio" and abs(clip["speed"]) != 1))
             elif clip.get("still"):
                 chain = ET.SubElement(root, "producer", id=identifier)
                 resource = image_resource(clip["path"], destination.parent, identifier)
@@ -1625,6 +1664,7 @@ def main():
     edits.add_argument("--clear-markers", action="store_true", help="Remove all markers")
     edits.add_argument("--paste-clips", nargs=4, metavar=("FRAME", "SOURCE_ROOM", "CLIP", "SAME_OR_OTHER"),
                        help="Paste a clip and its links from the source project snapshot")
+    edits.add_argument("--reverse-clip", action="store_true", help="Reverse the selected clip and its unlocked links")
     edits.add_argument("--clip-speed", metavar="RATE", help="Change playback speed while keeping the source span")
     edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
                        help="Insert a hold from a selected video at the playhead")
@@ -1661,6 +1701,8 @@ def main():
         operation = "freeze"
     if args.clip_speed is not None:
         operation = "speed"
+    if args.reverse_clip:
+        operation = "reverse"
     if args.paste_clips:
         operation = "paste"
     if args.sequence:
@@ -1706,7 +1748,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1770,6 +1812,8 @@ def main():
                 raise ValueError("Clipboard scope must be same or other")
             timeline = paste_copy(room, args.save_copy.resolve(), Path(source).resolve(), clip,
                                   int(position), same_project=scope == "same")
+        elif args.reverse_clip:
+            timeline = reverse_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif operation == "speed":
             timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed)
         elif args.freeze_frame:

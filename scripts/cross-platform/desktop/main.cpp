@@ -169,7 +169,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
-                                   clip.value("freeze").toBool(), clip.value("speed").toDouble(1)});
+                                   clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
+                                   clip.value("reversed").toBool()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -391,6 +392,10 @@ private:
         freezeAction_->setObjectName("freezeFrame");
         speedAction_ = edit->addAction(tr("Set clip speed..."), this, [this] { setClipSpeed(); });
         speedAction_->setObjectName("setClipSpeed");
+        reverseAction_ = edit->addAction(tr("Reverse clip"), this, [this] {
+            applyTimelineEdit({"--reverse-clip", "--selected-clip", timeline_->selectedClip()});
+        });
+        reverseAction_->setObjectName("reverseClip");
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -1666,7 +1671,10 @@ private:
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(deleteButton_->isEnabled());
-        speedAction_->setEnabled(deleteButton_->isEnabled() && selectedSourceClip());
+        const auto *source = selectedSourceClip();
+        speedAction_->setEnabled(deleteButton_->isEnabled() && source);
+        reverseAction_->setEnabled(speedAction_->isEnabled());
+        reverseAction_->setText(source && source->reversed ? tr("Play clip forward") : tr("Reverse clip"));
         updateFreezeAction();
         cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
@@ -1772,6 +1780,7 @@ private:
     QAction *detachAudioAction_;
     QAction *freezeAction_;
     QAction *speedAction_;
+    QAction *reverseAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;
