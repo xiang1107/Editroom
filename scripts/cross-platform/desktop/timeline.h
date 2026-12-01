@@ -19,6 +19,7 @@ struct TimelineTrack {
     bool video;
     int number;
     bool locked;
+    bool removable;
     bool enabled;
     bool hidden;
     bool muted;

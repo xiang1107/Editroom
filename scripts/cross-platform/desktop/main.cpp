@@ -123,6 +123,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         const auto source = value.toObject();
         TimelineTrack track{source.value("kind").toString() == "video",
                             source.value("number").toInt(), source.value("locked").toBool(),
+                            source.value("removable").toBool(),
                             source.value("enabled").toBool(), source.value("hidden").toBool(),
                             source.value("muted").toBool(), source.value("solo").toBool(),
                             source.value("id").toString(), {}};
@@ -301,6 +302,12 @@ private:
             editTimeline("--move-to", position_);
         });
         moveAction_->setObjectName("moveClipToPlayhead");
+
+        auto *tracks = menuBar()->addMenu(tr("&Tracks"));
+        addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
+        addAudioTrack_ = tracks->addAction(tr("Add audio track"), this, [this] { addTrack("audio"); });
+        addVideoTrack_->setObjectName("addVideoTrack");
+        addAudioTrack_->setObjectName("addAudioTrack");
 
         auto *central = new QWidget;
         auto *layout = new QVBoxLayout(central);
@@ -584,6 +591,19 @@ private:
         loadProject(LoadMode::Relink, target, position_, arguments);
     }
 
+    void addTrack(const QString &kind) {
+        applyTrackEdit({"--add-track", kind});
+    }
+
+    void applyTrackEdit(const QStringList &edit) {
+        if (!openButton_->isEnabled() || room_.isEmpty()) return;
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) return;
+        QStringList arguments{room_};
+        arguments << edit << "--save-copy" << target;
+        loadProject(LoadMode::Edit, target, position_, arguments);
+    }
+
     void showTrackMenu(const TimelineTrack &track, const QPoint &position) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         QMenu controls(this);
@@ -602,13 +622,21 @@ private:
         }
         controls.addSeparator();
         addToggle(tr("Lock track"), "locked", track.locked);
+        controls.addSeparator();
+        auto *remove = controls.addAction(tr("Remove track..."));
+        remove->setEnabled(track.removable);
+        const auto count = int(track.clips.size());
+        const auto name = QString("%1%2").arg(track.video ? "V" : "A").arg(track.number);
         const auto *action = controls.exec(position);
         if (!action || !openButton_->isEnabled()) return;
-        const auto target = nextWorkingCopy();
-        if (target.isEmpty()) return;
-        const QStringList arguments{room_, "--track-setting", trackId, action->data().toString(),
-                                    action->isChecked() ? "on" : "off", "--save-copy", target};
-        loadProject(LoadMode::Edit, target, position_, arguments);
+        if (action == remove) {
+            if (count && QMessageBox::question(this, tr("Remove track"),
+                    tr("Remove %1 and its %n clip(s)?", nullptr, count).arg(name)) != QMessageBox::Yes) return;
+            applyTrackEdit({"--remove-track", trackId});
+        } else {
+            applyTrackEdit({"--track-setting", trackId, action->data().toString(),
+                            action->isChecked() ? "on" : "off"});
+        }
     }
 
     void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
@@ -1029,6 +1057,8 @@ private:
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
+        addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
+        addAudioTrack_->setEnabled(saveAsAction_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
                                  && exportJob_.state() == QProcess::NotRunning);
         rangeButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
@@ -1092,6 +1122,8 @@ private:
     QAction *undoAction_;
     QAction *redoAction_;
     QAction *moveAction_;
+    QAction *addVideoTrack_;
+    QAction *addAudioTrack_;
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;

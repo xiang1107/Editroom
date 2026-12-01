@@ -573,6 +573,40 @@ def verify_track_settings(room, tool, melt=None):
             verify_audio(tool, out, expected_tones=expected)
 
 
+def verify_track_structure(room):
+    before = room.read_bytes()
+    project = json.loads(before)["project"]
+    args = [sys.executable, str(PROBE)]
+    new_video = room.with_name("added-video.room")
+    video_plan = json.loads(subprocess.check_output([*args, str(room), "--add-track", "video", "--save-copy",
+                                                     str(new_video)], encoding="utf-8"))
+    new_audio = room.with_name("added-audio.room")
+    audio_plan = json.loads(subprocess.check_output([*args, str(new_video), "--add-track", "audio", "--save-copy",
+                                                     str(new_audio)], encoding="utf-8"))
+    for plan, kind in ((video_plan, "video"), (audio_plan, "audio")):
+        tracks = [track for track in plan["displayTracks"] if track["kind"] == kind]
+        require(len(tracks) == 3 and tracks[-1]["number"] == 3 and not tracks[-1]["clips"]
+                and len({track["id"] for track in tracks}) == 3, "New track was not appended correctly")
+        require(plan["frames"] == 90, "Creating an empty track changed the timeline")
+
+    removed = room.with_name("removed-video.room")
+    target = project["videoTracks"][1]["id"]
+    subprocess.run([*args, str(room), "--remove-track", target, "--save-copy", str(removed)],
+                   check=True, capture_output=True)
+    result = json.loads(removed.read_text(encoding="utf-8"))["project"]
+    require(result["videoTracks"] == project["videoTracks"][:1]
+            and result["clips"] == [project["clips"][i] for i in (0, 2, 3)],
+            "Removing a video track changed another track or removed linked audio")
+    invalid = room.with_name("invalid-remove-track.room")
+    for source, target, reason in ((removed, project["videoTracks"][0]["id"], b"at least one"),
+                                   (room, project["audioTracks"][1]["id"], b"Unlock")):
+        rejected = subprocess.run([*args, str(source), "--remove-track", target,
+                                   "--save-copy", str(invalid)], capture_output=True)
+        require(rejected.returncode != 0 and reason in rejected.stderr and not invalid.exists(),
+                "Remove track bypassed a project constraint")
+    require(room.read_bytes() == before, "Track management modified the input file")
+
+
 def verify_offline_media(room, tool, melt=None):
     saved = json.loads(room.read_text(encoding="utf-8"))
     project = saved["project"]
@@ -738,6 +772,8 @@ def main():
         print("PASS: linked moves, overlaps, locks and timeline boundaries", flush=True)
         verify_track_settings(room, tool, None if args.prepare_only else melt)
         print("PASS: video visibility, audio mute and solo, track lock, and inactive tracks remain visible", flush=True)
+        verify_track_structure(room)
+        print("PASS: add/remove tracks, clip scope and locked/last track protection", flush=True)
         verify_offline_media(room, tool, None if args.prepare_only else melt)
         print("PASS: media library, offline placeholder preview and range-aware export checks", flush=True)
         if not args.prepare_only:
