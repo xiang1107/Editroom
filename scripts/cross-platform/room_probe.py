@@ -262,6 +262,121 @@ def close_deleted_intervals(remaining, removed):
                     clip["start"] = float(max(0, start - duration))
 
 
+def media_number(value):
+    try:
+        number = Fraction(str(value))
+        return number if number > 0 else None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def probe_source(tool, source):
+    try:
+        data = subprocess.run([tool, "-v", "error", "-protocol_whitelist", "file", "-show_streams",
+                               "-show_format", "-of", "json", "-i", str(source)],
+                              check=True, capture_output=True, timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"Could not read media metadata: {source}") from error
+    info = json.loads(data.stdout)
+    format_info = info.get("format", {})
+    if set(format_info.get("format_name", "").split(",")) & {"hls", "dash", "concat", "image2"}:
+        raise ValueError(f"Unsupported media format: {source}")
+    video, audio = None, None
+    for stream in info.get("streams", []):
+        disposition = stream.get("disposition", {})
+        if any(disposition.get(key) for key in ("attached_pic", "timed_thumbnails", "still_image")):
+            continue
+        kind = stream.get("codec_type")
+        if kind == "video" and video is None:
+            video = stream
+        elif kind == "audio" and audio is None:
+            audio = stream
+    if not (video or audio):
+        raise ValueError(f"No playable video or audio in: {source}")
+    if video and video.get("color_transfer") in ("arib-std-b67", "smpte2084"):
+        raise ValueError(f"HDR video is not supported by the SDR timeline: {source}")
+
+    container_duration = media_number(format_info.get("duration"))
+    durations = [media_number(stream.get("duration")) or container_duration
+                 for stream in (video, audio) if stream is not None]
+    if any(duration is None for duration in durations):
+        raise ValueError(f"Could not determine media duration: {source}")
+    video = video or {}
+    rate = media_number(video.get("avg_frame_rate")) or media_number(video.get("r_frame_rate"))
+    return dict(id=new_id(), path=str(source), name=source.stem, kind="video" if video else "audio",
+                duration=float(min(durations)), hasAudio=bool(audio), width=video.get("width", 0),
+                height=video.get("height", 0), fps=float(rate or 0))
+
+
+def append_track(project, kind):
+    tracks = project[kind + "Tracks"]
+    solo = kind == "audio" and any(track.get("solo") for track in tracks)
+    for track in tracks:
+        if track.get("locked"):
+            continue
+        if kind == "video" and not track.get("hidden"):
+            return track["id"]
+        if kind == "audio" and not track.get("muted") and (not solo or track.get("solo")):
+            if not track.get("gainDB", 0) and not track.get("duckUnder"):
+                return track["id"]
+    track = new_track(kind)
+    track["solo"] = solo
+    tracks.append(track)
+    return track["id"]
+
+
+def make_media_clip(asset, kind, track_id, start, duration):
+    return dict(id=new_id(), assetID=asset["id"], kind=kind, trackID=track_id,
+                start=start, duration=duration, sourceStart=0, speed=1, fadeIn=0, fadeOut=0,
+                gainDB=0, color=dict(r=0.16, g=0.16, b=0.2, a=1),
+                text=dict(string="Text", fontName="Helvetica", bold=True, size=110,
+                          color=dict(r=1, g=1, b=1, a=1), x=0.5, y=0.5))
+
+
+def append_media_copy(room, destination, files, ffprobe):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    project = saved["project"]
+    fps = Fraction(timeline["fps"])
+    start = timeline["frames"]
+    ffprobe = find_tool(ffprobe)
+    known_assets = {}
+    for asset in project["assets"]:
+        try:
+            known_assets.setdefault(resolve_media(asset, room.parent), asset)
+        except ValueError:
+            # An unused offline asset can stay in the library.
+            continue
+
+    for source in files:
+        source = source.resolve()
+        if not source.is_file():
+            raise ValueError(f"Media file does not exist: {source}")
+        metadata = probe_source(ffprobe, source)
+        asset = known_assets.get(source)
+        if asset is None:
+            asset = known_assets[source] = metadata
+            project["assets"].append(asset)
+        if (asset["kind"], asset["hasAudio"]) != (metadata["kind"], metadata["hasAudio"]):
+            raise ValueError(f"Media streams have changed since the project imported: {source}")
+        duration = min(asset["duration"], metadata["duration"])
+        length = int(Fraction(str(duration)) * fps + Fraction(1, 1_000_000))
+        if length < 1:
+            raise ValueError(f"Media is shorter than one project frame: {source}")
+        start_time, clip_duration = float(start / fps), float(length / fps)
+        kinds = (asset["kind"], "audio") if asset["kind"] == "video" and asset["hasAudio"] else (asset["kind"],)
+        clips = [make_media_clip(asset, kind, append_track(project, kind), start_time, clip_duration)
+                 for kind in kinds]
+        if len(clips) == 2:
+            clips[0]["linkID"] = clips[1]["linkID"] = new_id()
+        project["clips"].extend(clips)
+        start += length
+
+    project["settingsLocked"] = True
+    return write_project_copy(saved, room, destination)
+
+
 def validate_copy_path(destination):
     if destination.suffix.lower() != ".room":
         raise ValueError("The edited copy must use the .room extension")
@@ -269,15 +384,16 @@ def validate_copy_path(destination):
         raise ValueError(f"Output already exists: {destination}")
 
 
+def new_track(kind):
+    return dict(id=new_id(), kind=kind, hidden=False, muted=False, gainDB=0,
+                solo=False, locked=False, duckDB=-12)
+
+
 def new_project(destination):
     validate_copy_path(destination)
-
-    def make_tracks(kind):
-        return [dict(id=new_id(), kind=kind, hidden=False, muted=False, gainDB=0,
-                     solo=False, locked=False, duckDB=-12) for _ in range(2)]
-
     project = dict(width=1920, height=1080, fps=30, settingsLocked=False,
-                   videoTracks=make_tracks("video"), audioTracks=make_tracks("audio"), clips=[], assets=[])
+                   videoTracks=[new_track("video") for _ in range(2)],
+                   audioTracks=[new_track("audio") for _ in range(2)], clips=[], assets=[])
     return write_room(dict(version=1, project=project), destination)
 
 
@@ -416,6 +532,8 @@ def main():
                            help="Export timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
     edits.add_argument("--new", action="store_true", help="Create a blank project at the given .room path")
+    edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
+                       help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
@@ -423,6 +541,7 @@ def main():
     edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
+    parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
     if (args.frame is not None or args.export_range is not None) and args.render is None:
@@ -433,18 +552,22 @@ def main():
     deleting = args.delete or args.ripple_delete
     if deleting:
         operation = "delete"
+    if args.append_media:
+        operation = "append"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation is None:
-        parser.error("--selected-clip requires an edit")
+    if args.selected_clip is not None and operation in (None, "append"):
+        parser.error("--selected-clip requires a clip edit")
     if operation in ("trim-head", "trim-tail", "delete") and args.selected_clip is None:
         parser.error("Trimming and deletion require --selected-clip")
     try:
         room = args.room.resolve()
         if args.new:
             timeline = new_project(room)
+        elif args.append_media:
+            timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe)
         elif deleting:
             timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:

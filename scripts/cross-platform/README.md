@@ -47,6 +47,14 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 
 For MP4 or WAV, add `--export-range START END` to export a frame interval. It starts at the zero-based START frame and excludes END.
 
+## Append audio or video in a project copy
+
+Use FFprobe to import local SDR video or audio. Each file is appended at the end of the timeline. A video with sound creates linked video and audio clips. The project retains its frame size and frame rate, and repeat imports reuse the asset.
+
+```sh
+python3 -B scripts/cross-platform/room_probe.py build/new.room --append-media clip.mp4 --append-media music.wav --save-copy build/imported.room
+```
+
 ## Split, trim or delete in a project copy
 
 The split uses a zero-based timeline frame. Add `--selected-clip UUID` to limit it to one clip and its linked clips. It retains the original project and re-links the copy to the same media, including when you save it in a different directory.
@@ -59,9 +67,9 @@ Use `--trim-head FRAME` or `--trim-tail FRAME` instead of `--split-frame`, toget
 
 ## Build the desktop prototype
 
-The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Changes to points in the desktop prototype last for the current session. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks. Continuous playback and in-place saving are future work.
+The desktop app opens the same projects as the command-line prototype. Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to select audio or video files, append them to the timeline and open the saved project copy. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Click a clip to select it and use the ruler to move the playhead without clearing the selection. **Split into copy** splits the selected clip and its linked clips at the playhead, then opens the new `.room` file. Press Esc or click an empty lane to clear the selection and split all unlocked clips at the playhead. The Export menu writes MP4 or WAV. Set in and out points with **I** and **O** or the **Range** menu, then choose **Marked range** in the Export menu. The viewer loads points saved in the project. Changes to points in the desktop prototype last for the current session. Use **Trim into copy** on a selected clip to shorten its start or end at the playhead. The trim leaves a gap and keeps the position of other clips. Choose **Delete** in the **Delete into copy** menu (or press **Delete**) to remove a selected clip and its unlocked links. Choose **Ripple delete** (or press **Shift+Delete**) to shift following clips on the affected tracks. Continuous playback and in-place saving are future work.
 
-CMake prefers Qt 6 and can also build with Qt 5. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`.
+CMake prefers Qt 6 and can also build with Qt 5. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`. Media import also needs FFprobe, which you can override with `--ffprobe`.
 
 ### Ubuntu x64
 

@@ -339,6 +339,60 @@ def verify_ripple_delete(room, tool, melt=None):
                                                   (1.05, (True, True)), (1.3, (False, True))))
 
 
+def verify_import(room, tool, probe, melt):
+    original = room.with_name("new project.room")
+    before = original.read_bytes()
+    source = room.parent / "media & clips"
+    video = source / "red with audio.mp4"
+    ffmpeg(tool, "-i", str(source / "red.mp4"), "-i", str(source / "low.wav"),
+           "-c:v", "copy", "-c:a", "aac", str(video))
+    audio = source / "high.wav"
+    result = room.with_name("imported project.room")
+    args = [sys.executable, str(PROBE), str(original), "--ffprobe", probe]
+    plan = json.loads(subprocess.check_output(
+        [*args, "--append-media", str(video), "--append-media", str(audio), "--append-media",
+         str(video), "--save-copy", str(result)], encoding="utf-8"))
+    saved = json.loads(result.read_text(encoding="utf-8"))["project"]
+    assets, clips = saved["assets"], saved["clips"]
+    require(len(assets) == 2 and len(clips) == 5 and plan["frames"] == 180,
+            "Repeated imports did not reuse source assets or append at the right position")
+    require([clip["start"] for clip in clips] == [0, 0, 2, 4, 4], "Imported clips are out of order")
+    require(clips[0]["linkID"] == clips[1]["linkID"] != clips[3]["linkID"] == clips[4]["linkID"],
+            "Imported video and audio were not paired separately")
+    require(all(asset["relativePath"].startswith("media & clips/") for asset in assets),
+            "Imported media was not linked relative to the project")
+    require(original.read_bytes() == before and saved["settingsLocked"], "Import changed the original project")
+
+    locked = room.with_name("import-locked.room")
+    blank = json.loads(before)
+    for track in blank["project"]["audioTracks"]:
+        track["locked"] = True
+        track["solo"] = True
+    locked.write_text(json.dumps(blank), encoding="utf-8")
+    locked_result = room.with_name("import-locked-result.room")
+    fallback = json.loads(subprocess.check_output(
+        [sys.executable, str(PROBE), str(locked), "--ffprobe", probe, "--append-media",
+         str(audio), "--save-copy", str(locked_result)], encoding="utf-8"))
+    require(fallback["tracks"][0]["number"] == 3, "Import did not create an available audio track")
+    locked_tracks = json.loads(locked_result.read_text(encoding="utf-8"))["project"]["audioTracks"]
+    require(locked_tracks[:2] == blank["project"]["audioTracks"] and locked_tracks[2]["solo"],
+            "Import changed locked tracks or created an inaudible track")
+
+    rejected = room.with_name("invalid import.room")
+    error = subprocess.run([*args, "--append-media", str(video), "--append-media", str(room),
+                            "--save-copy", str(rejected)], capture_output=True)
+    require(error.returncode != 0 and not rejected.exists(), "Invalid media published a partial batch")
+
+    wav, still = result.with_suffix(".wav"), result.with_suffix(".png")
+    invocation = [sys.executable, str(PROBE), str(result), "--melt", melt, "--render"]
+    subprocess.run([*invocation, str(wav)], check=True)
+    verify_audio(tool, wav, 6, ((0.2, (True, False)), (2.2, (False, True)), (4.2, (True, False))))
+    subprocess.run([*invocation, str(still), "--frame", "15"], check=True)
+    pixel = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                   "-f", "rawvideo", "-threads", "1", "-")
+    verify_pixel(15, pixel)
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -416,6 +470,8 @@ def main():
             print("PASS: split copy preserves rendered video and audio timing")
             verify_range(room, invocation, tool, melt)
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
+            verify_import(room, tool, probe, melt)
+            print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

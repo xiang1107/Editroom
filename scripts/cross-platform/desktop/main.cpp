@@ -126,7 +126,8 @@ QString backendError(QProcess &process) {
 
 class EditorWindow : public QMainWindow {
 public:
-    EditorWindow(QString python, QString melt) : python_(std::move(python)), melt_(std::move(melt)) {
+    EditorWindow(QString python, QString melt, QString ffprobe = "ffprobe")
+        : python_(std::move(python)), melt_(std::move(melt)), ffprobe_(std::move(ffprobe)) {
         setWindowTitle(tr("Editroom"));
         resize(1080, 710);
         setMinimumSize(620, 470);
@@ -162,6 +163,7 @@ public:
         opening_ = QFileInfo(filename).absoluteFilePath();
         openingFrame_ = 0;
         openingEdit_ = false;
+        importing_ = false;
         creating_ = create;
         statusBar()->showMessage((create ? tr("Creating %1...") : tr("Opening %1..."))
                                  .arg(QFileInfo(opening_).fileName()));
@@ -179,6 +181,7 @@ public:
         openingFrame_ = position_;
         openingEdit_ = true;
         creating_ = false;
+        importing_ = false;
         statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(opening_).fileName()));
         QStringList arguments{room_, operation};
         if (!deleting) arguments << QString::number(openingFrame_);
@@ -294,7 +297,14 @@ private:
         mediaList_->setObjectName("mediaList");
         mediaList_->setAccessibleName(tr("Timeline media"));
         mediaList_->setMinimumWidth(125);
-        mediaLayout->addWidget(mediaTitle);
+        auto *mediaBar = new QHBoxLayout;
+        importButton_ = new QPushButton(tr("Import..."));
+        importButton_->setObjectName("importMedia");
+        importButton_->setToolTip(tr("Append media to the timeline in a project copy"));
+        mediaBar->addWidget(mediaTitle, 1);
+        mediaBar->addWidget(importButton_);
+        mediaLayout->addLayout(mediaBar);
+        connect(importButton_, &QPushButton::clicked, this, [this] { chooseImport(); });
         mediaLayout->addWidget(mediaList_, 1);
         connect(mediaList_, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
             seek(item->data(Qt::UserRole).toInt());
@@ -386,14 +396,38 @@ private:
         }
     }
 
-    void chooseEdit(const QString &operation, const QString &suffix, const QString &title) {
+    QString chooseRoomCopy(const QString &suffix, const QString &title) {
         const QFileInfo project(room_);
         const auto suggested = project.dir().filePath(project.completeBaseName() + suffix);
         auto filename = QFileDialog::getSaveFileName(this, title, suggested,
                                                      tr("Editroom projects (*.room)"), nullptr,
                                                      QFileDialog::DontConfirmOverwrite);
         if (!filename.isEmpty() && !filename.endsWith(".room", Qt::CaseInsensitive)) filename += ".room";
-        editTo(filename, operation);
+        return filename;
+    }
+
+    void chooseEdit(const QString &operation, const QString &suffix, const QString &title) {
+        editTo(chooseRoomCopy(suffix, title), operation);
+    }
+
+    void chooseImport() {
+        if (!importButton_->isEnabled()) return;
+        const auto files = QFileDialog::getOpenFileNames(this, tr("Import audio and video"),
+                                                        QFileInfo(room_).absolutePath(),
+                                                        tr("All files (*)"));
+        if (files.isEmpty()) return;
+        auto filename = chooseRoomCopy("-imported.room", tr("Save project with imported media"));
+        if (filename.isEmpty()) return;
+        opening_ = QFileInfo(filename).absoluteFilePath();
+        openingFrame_ = frames_;
+        openingEdit_ = true;
+        importing_ = true;
+        creating_ = false;
+        statusBar()->showMessage(tr("Importing media..."));
+        QStringList arguments{room_, "--save-copy", opening_, "--ffprobe", ffprobe_};
+        for (const auto &file : files) arguments << "--append-media" << file;
+        run(load_, arguments);
+        updateActions();
     }
 
     void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
@@ -430,7 +464,8 @@ private:
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
             operationFinished();
-            const auto title = openingEdit_ ? tr("Could not save project edit")
+            const auto title = importing_ ? tr("Could not import media")
+                : openingEdit_ ? tr("Could not save project edit")
                 : creating_ ? tr("Could not create project") : tr("Could not open project");
             QMessageBox::warning(this, title, details);
             return;
@@ -572,6 +607,7 @@ private:
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
         newButton_->setEnabled(openButton_->isEnabled());
+        importButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
@@ -590,6 +626,7 @@ private:
 
     QString python_;
     QString melt_;
+    QString ffprobe_;
     QString room_;
     QString opening_;
     QString exporting_;
@@ -609,6 +646,7 @@ private:
     bool closing_ = false;
     bool openingEdit_ = false;
     bool creating_ = false;
+    bool importing_ = false;
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;
@@ -618,6 +656,7 @@ private:
     QAction *rangeVideo_;
     QAction *rangeAudio_;
     QPushButton *newButton_;
+    QPushButton *importButton_;
     QPushButton *openButton_;
     QPushButton *splitButton_;
     QPushButton *trimButton_;
@@ -667,9 +706,10 @@ int main(int argc, char **argv) {
     parser.addPositionalArgument("project", "An Editroom .room project to open.", "[project]");
     parser.addOption({"python", "Python executable for the media backend.", "path", python});
     parser.addOption({"melt", "MLT melt executable.", "path", "melt"});
+    parser.addOption({"ffprobe", "Media metadata executable.", "path", "ffprobe"});
     parser.process(app);
 
-    EditorWindow window(parser.value("python"), parser.value("melt"));
+    EditorWindow window(parser.value("python"), parser.value("melt"), parser.value("ffprobe"));
     window.show();
     if (!parser.positionalArguments().isEmpty()) window.openRoom(parser.positionalArguments().constFirst());
     return app.exec();
