@@ -44,7 +44,7 @@ public:
     void setRange(int start, int end);
     QString selectedClip() const { return selected_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
-    const TimelineClip *selectedAudioClip() const;
+    const TimelineClip *selectedClipOfKind(bool video) const;
     void clearSelection();
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;

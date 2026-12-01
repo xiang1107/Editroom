@@ -54,6 +54,36 @@ def fade_factor(progress, curve):
     return x
 
 
+def fade_value(progress, curve):
+    x = min(1, max(0, progress))
+    if curve == "easeIn":
+        return x ** 3
+    if curve == "easeOut":
+        return 1 - (1 - x) ** 3
+    if curve == "smooth":
+        return x * x * (3 - 2 * x)
+    return x
+
+
+def opacity_keyframes(length, fps, fade_in, in_curve, fade_out, out_curve):
+    in_frames, out_frames = fade_in * fps, fade_out * fps
+    first_end = min(length - 1, math.ceil(in_frames))
+    last_start = max(0, math.floor(length - out_frames))
+    positions = {0, length - 1, first_end}
+    if last_start < length:
+        positions.add(last_start)
+    for start, end in ((0, first_end), (last_start, length - 1)):
+        step = max(1, math.ceil((end - start) / 256))
+        positions.update(range(start, end, step))
+
+    def opacity(frame_number):
+        head = fade_value(frame_number / in_frames, in_curve) if in_frames else 1
+        tail = fade_value((length - frame_number) / out_frames, out_curve) if out_frames else 1
+        return min(head, tail)
+
+    return ";".join(f"{position}={opacity(position):.8f}" for position in sorted(positions))
+
+
 def audio_volume_options(clip):
     gain = clip.get("gainDB", 0)
     fades = clip.get("audioFades")
@@ -88,7 +118,7 @@ def validate_clip(clip, kind):
                               "voiceIsolation"))
     defaults.update(freeze=False, reversed=False, speed=1)
     if kind != "audio":
-        defaults.update(gainDB=0, fadeIn=0, fadeOut=0)
+        defaults["gainDB"] = 0
     for key, default in defaults.items():
         value = clip.get(key)
         if value is not None and value != default:
@@ -176,18 +206,23 @@ def load_timeline(room, saved=None):
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
         else:
             entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
+            fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
+            if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
+                raise ValueError(f"Clip {clip['id']} uses an invalid fade duration")
+            in_curve, out_curve = shown["fadeInCurve"], shown["fadeOutCurve"]
+            if any(curve not in FADE_CURVES for curve in (in_curve, out_curve)):
+                raise ValueError(f"Clip {clip['id']} uses an invalid fade curve")
             if kind == "audio":
                 gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
                     raise ValueError(f"Audio clip {clip['id']} or its track has invalid gain")
                 if gain:
                     entry["gainDB"] = gain
-                fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
-                if any(not math.isfinite(value) or value < 0 for value in (fade_in, fade_out)):
-                    raise ValueError(f"Audio clip {clip['id']} uses an invalid fade duration")
                 if fade_in or fade_out:
                     entry["audioFades"] = (float(source / fps), float((source + end - start) / fps),
-                                           fade_in, shown["fadeInCurve"], fade_out, shown["fadeOutCurve"])
+                                           fade_in, in_curve, fade_out, out_curve)
+            elif fade_in or fade_out:
+                entry["videoFades"] = (source, end - start, fade_in, in_curve, fade_out, out_curve)
             entries.append(entry)
 
     active_tracks = []
@@ -204,7 +239,9 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
+    composite = any("videoFades" in clip for track in active_tracks for clip in track["clips"])
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks,
+                composite=composite,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
                 offlineClips=offline_clips, **points)
 
@@ -358,10 +395,10 @@ def edit_gain(value):
     return round(gain, 1)
 
 
-def editable_audio_clip(project, clip_id):
+def editable_clip(project, clip_id, kind):
     selected = next((clip for clip in project["clips"] if clip["id"].lower() == clip_id.lower()), None)
-    if selected is None or selected["kind"] != "audio":
-        raise ValueError("Select an audio clip to edit")
+    if selected is None or selected["kind"] != kind:
+        raise ValueError(f"Select a {kind} clip to edit")
     if selected["trackID"].lower() in locked_tracks(project):
         raise ValueError("The selected clip is on a locked track")
     return selected
@@ -370,14 +407,14 @@ def editable_audio_clip(project, clip_id):
 def clip_gain_copy(room, destination, clip_id, gain):
     validate_copy_path(destination)
     saved = read_room(room)
-    editable_audio_clip(saved["project"], clip_id)["gainDB"] = gain
+    editable_clip(saved["project"], clip_id, "audio")["gainDB"] = gain
     return write_project_copy(saved, room, destination)
 
 
-def clip_fades_copy(room, destination, clip_id, fade_options):
+def clip_fades_copy(room, destination, clip_id, fade_options, kind="audio"):
     validate_copy_path(destination)
     saved = read_room(room)
-    selected = editable_audio_clip(saved["project"], clip_id)
+    selected = editable_clip(saved["project"], clip_id, kind)
     fade_in, in_curve, fade_out, out_curve = fade_options
     values = [float(fade_in), float(fade_out)]
     if any(not math.isfinite(value) or value < 0 for value in values):
@@ -764,6 +801,11 @@ def write_mlt(timeline, destination):
             if options:
                 volume = ET.SubElement(chain, "filter")
                 properties(volume, mlt_service="avfilter.volume", **options)
+            if "videoFades" in clip:
+                origin, clip_length, *fades = clip["videoFades"]
+                opacity = ET.SubElement(chain, "filter", **{"in": str(origin), "out": str(origin + clip_length - 1)})
+                properties(opacity, mlt_service="brightness", level=1,
+                           alpha=opacity_keyframes(clip_length, float(fps), *fades))
         playlist = ET.SubElement(root, "playlist", id=f"track{number}")
         position = 0
         for index, clip in enumerate(track["clips"]):
@@ -783,6 +825,10 @@ def write_mlt(timeline, destination):
         if track["kind"] == "audio":
             transition = ET.SubElement(tractor, "transition", **duration)
             properties(transition, mlt_service="mix", a_track=0, b_track=number, always_active=1, sum=1)
+        elif timeline["composite"]:
+            transition = ET.SubElement(tractor, "transition", **duration)
+            properties(transition, mlt_service="composite", a_track=0, b_track=number,
+                       geometry=f"0/0:{width}x{height}:100", progressive=1, halign="centre", valign="middle")
     ET.ElementTree(root).write(destination, encoding="utf-8", xml_declaration=True)
 
 
@@ -884,6 +930,8 @@ def main():
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
     edits.add_argument("--audio-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
                        help="Set both fades for the selected audio clip")
+    edits.add_argument("--video-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
+                       help="Set both fades for the selected video clip")
     edits.add_argument("--add-track", choices=("video", "audio"), help="Add a blank track")
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
@@ -917,6 +965,8 @@ def main():
         operation = "clip-gain"
     if args.audio_fades is not None:
         operation = "audio-fades"
+    if args.video_fades is not None:
+        operation = "video-fades"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
@@ -934,7 +984,7 @@ def main():
         parser.error("--selected-clip requires a clip edit")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -970,6 +1020,9 @@ def main():
             timeline = clip_gain_copy(room, args.save_copy.resolve(), args.selected_clip, edit_gain(args.clip_gain))
         elif operation == "audio-fades":
             timeline = clip_fades_copy(room, args.save_copy.resolve(), args.selected_clip, args.audio_fades)
+        elif operation == "video-fades":
+            timeline = clip_fades_copy(room, args.save_copy.resolve(), args.selected_clip, args.video_fades,
+                                       kind="video")
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
         elif deleting:

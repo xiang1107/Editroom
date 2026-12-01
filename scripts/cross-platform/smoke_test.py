@@ -686,6 +686,42 @@ def verify_audio_fades(room, tool, melt):
                 "Export range restarted a fade at its crop boundary")
 
 
+def verify_video_fades(room, tool, melt):
+    document = json.loads(room.read_text(encoding="utf-8"))
+    selected = document["project"]["clips"][1]
+    output = room.with_name("video-fades.room")
+    args = [sys.executable, str(PROBE)]
+    subprocess.run([*args, str(room), "--selected-clip", selected["id"], "--video-fades", "0.4",
+                    "linear", "0.4", "smooth", "--save-copy", str(output)], check=True, capture_output=True)
+    saved = json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+    require(saved[1] == dict(selected, fadeIn=0.4, fadeInCurve="linear", fadeOut=0.4, fadeOutCurve="smooth")
+            and saved[2] == document["project"]["clips"][2], "Video fade changed a linked audio clip")
+
+    def render_pixels(target, *options):
+        subprocess.run([*args, str(output), "--render", str(target), "--melt", melt, *options], check=True)
+        return ffmpeg(tool, "-i", str(target), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    movie = output.with_suffix(".mp4")
+    pixels = render_pixels(movie)
+    require(len(pixels) == 90 * 3, "Video opacity changed timeline duration")
+    for frame_number, expected in ((30, (253, 0, 0)), (36, (126, 0, 126)), (42, (0, 0, 253)),
+                                   (51, (40, 0, 213)), (59, (248, 0, 5)), (60, (253, 0, 0))):
+        actual = pixels[frame_number * 3:frame_number * 3 + 3]
+        require(max(abs(a - b) for a, b in zip(actual, expected)) <= 10,
+                f"Video fade did not composite at frame {frame_number}: {tuple(actual)}")
+    verify_audio(tool, movie)
+    inner = render_pixels(output.with_name("cropped-video-fades.mp4"), "--export-range", "33", "57")
+    require(len(inner) == 24 * 3, "The marked range has the wrong duration")
+    for index, (actual, expected) in enumerate(zip(inner, pixels[33 * 3:57 * 3])):
+        # The first decoded frame can use different color conversion at the encoder boundary.
+        require(abs(actual - expected) <= (20 if index < 3 else 8),
+                "The marked range changed the video fade phase")
+    still = render_pixels(output.with_suffix(".png"), "--frame", "36")
+    require(max(abs(a - b) for a, b in zip(still, pixels[36 * 3:37 * 3])) <= 16,
+            "The still preview and playback used different fade positions")
+
+
 def verify_track_structure(room):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -936,6 +972,8 @@ def main():
             print("PASS: selected clip dB gain combines with track gain without changing other clips")
             verify_audio_fades(room, tool, melt)
             print("PASS: audio fade curves, nonzero source trims, splits and marked ranges")
+            verify_video_fades(room, tool, melt)
+            print("PASS: video fade transparency, lower tracks, still seeks and marked ranges")
             for index in (29, 30, 60, 75):
                 still = room.with_name(f"frame-{index}.png")
                 subprocess.run([*invocation, "--render", str(still), "--frame", str(index),

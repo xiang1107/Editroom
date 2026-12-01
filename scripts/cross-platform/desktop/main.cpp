@@ -317,8 +317,10 @@ private:
         moveAction_->setObjectName("moveClipToPlayhead");
         clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
         clipGainAction_->setObjectName("setAudioClipGain");
-        audioFadesAction_ = edit->addAction(tr("Set audio fades..."), this, [this] { setAudioFades(); });
+        audioFadesAction_ = edit->addAction(tr("Set audio fades..."), this, [this] { setClipFades(false); });
         audioFadesAction_->setObjectName("setAudioFades");
+        videoFadesAction_ = edit->addAction(tr("Set video fades..."), this, [this] { setClipFades(true); });
+        videoFadesAction_->setObjectName("setVideoFades");
 
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
@@ -609,7 +611,7 @@ private:
     }
 
     void setClipGain() {
-        const auto *clip = timeline_->selectedAudioClip();
+        const auto *clip = timeline_->selectedClipOfKind(false);
         if (!clipGainAction_->isEnabled() || !clip) return;
         const auto clipId = clip->id;
         const auto previousGain = clip->gain;
@@ -617,12 +619,13 @@ private:
         if (value) applyTimelineEdit({"--clip-gain", *value, "--selected-clip", clipId});
     }
 
-    void setAudioFades() {
-        const auto *clip = timeline_->selectedAudioClip();
-        if (!audioFadesAction_->isEnabled() || !clip) return;
+    void setClipFades(bool video) {
+        const auto *clip = timeline_->selectedClipOfKind(video);
+        auto *action = video ? videoFadesAction_ : audioFadesAction_;
+        if (!action->isEnabled() || !clip) return;
         const auto selected = *clip;
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("Audio fades"));
+        dialog.setWindowTitle(video ? tr("Video fades") : tr("Audio fades"));
         auto *layout = new QFormLayout(&dialog);
         auto addFade = [&](const QString &label, double seconds, const QString &curve, const char *name) {
             auto *length = new QDoubleSpinBox;
@@ -662,7 +665,8 @@ private:
         update();
         if (dialog.exec() != QDialog::Accepted) return;
         const auto decimal = [](double seconds) { return QString::number(seconds, 'f', 3); };
-        applyTimelineEdit({"--audio-fades", decimal(in->value()), inCurve->currentData().toString(),
+        applyTimelineEdit({video ? "--video-fades" : "--audio-fades", decimal(in->value()),
+                           inCurve->currentData().toString(),
                            decimal(out->value()), outCurve->currentData().toString(),
                            "--selected-clip", selected.id});
     }
@@ -1146,8 +1150,9 @@ private:
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
-        clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedAudioClip());
+        clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
+        videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
         addAudioTrack_->setEnabled(saveAsAction_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
@@ -1215,6 +1220,7 @@ private:
     QAction *moveAction_;
     QAction *clipGainAction_;
     QAction *audioFadesAction_;
+    QAction *videoFadesAction_;
     QAction *addVideoTrack_;
     QAction *addAudioTrack_;
     QLabel *projectName_;

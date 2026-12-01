@@ -46,10 +46,10 @@ void TimelineView::setRange(int start, int end) {
     update();
 }
 
-const TimelineClip *TimelineView::selectedAudioClip() const {
+const TimelineClip *TimelineView::selectedClipOfKind(bool video) const {
     if (!canEditSelection()) return nullptr;
     for (const auto &track : tracks_) {
-        if (track.video) continue;
+        if (track.video != video) continue;
         for (const auto &clip : track.clips) {
             if (clip.id == selected_) return &clip;
         }
