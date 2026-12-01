@@ -144,8 +144,20 @@ public:
     void openRoom(const QString &filename) {
         if (closing_ || load_.state() != QProcess::NotRunning || filename.isEmpty()) return;
         opening_ = QFileInfo(filename).absoluteFilePath();
+        openingFrame_ = 0;
+        openingSplit_ = false;
         statusBar()->showMessage(tr("Opening %1...").arg(QFileInfo(opening_).fileName()));
         run(load_, {opening_});
+        updateActions();
+    }
+
+    void splitTo(const QString &filename) {
+        if (!splitButton_->isEnabled() || filename.isEmpty()) return;
+        opening_ = QFileInfo(filename).absoluteFilePath();
+        openingFrame_ = position_;
+        openingSplit_ = true;
+        statusBar()->showMessage(tr("Saving %1...").arg(QFileInfo(opening_).fileName()));
+        run(load_, {room_, "--split-frame", QString::number(openingFrame_), "--save-copy", opening_});
         updateActions();
     }
 
@@ -186,6 +198,9 @@ private:
         projectName_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         openButton_ = new QPushButton(tr("Open project..."));
         openButton_->setObjectName("openProject");
+        splitButton_ = new QPushButton(tr("Split into copy..."));
+        splitButton_->setObjectName("splitProject");
+        splitButton_->setToolTip(tr("Split unlocked clips at the playhead in a new .room file"));
         exportButton_ = new QPushButton(tr("Export"));
         exportButton_->setObjectName("exportProject");
         auto *formats = new QMenu(exportButton_);
@@ -194,9 +209,11 @@ private:
         exportButton_->setMenu(formats);
         bar->addWidget(openButton_);
         bar->addWidget(projectName_, 1);
+        bar->addWidget(splitButton_);
         bar->addWidget(exportButton_);
         layout->addLayout(bar);
         connect(openButton_, &QPushButton::clicked, this, [this] { chooseRoom(); });
+        connect(splitButton_, &QPushButton::clicked, this, [this] { chooseSplit(); });
         connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, [this] { chooseRoom(); });
 
         auto *workspace = new QSplitter(Qt::Vertical);
@@ -268,6 +285,16 @@ private:
                                              tr("Editroom projects (*.room *.cutplay)")));
     }
 
+    void chooseSplit() {
+        const QFileInfo project(room_);
+        const auto suggested = project.dir().filePath(project.completeBaseName() + "-split.room");
+        auto filename = QFileDialog::getSaveFileName(this, tr("Split into a new project"), suggested,
+                                                     tr("Editroom projects (*.room)"), nullptr,
+                                                     QFileDialog::DontConfirmOverwrite);
+        if (!filename.isEmpty() && !filename.endsWith(".room", Qt::CaseInsensitive)) filename += ".room";
+        splitTo(filename);
+    }
+
     void chooseExport(const QString &extension, const QString &filter) {
         const QFileInfo project(room_);
         const auto suggested = project.dir().filePath(project.completeBaseName() + extension);
@@ -301,7 +328,8 @@ private:
             const auto details = ok ? tr("Invalid timeline response from the media backend.") : backendError(load_);
             statusBar()->clearMessage();
             operationFinished();
-            QMessageBox::warning(this, tr("Could not open project"), details);
+            QMessageBox::warning(this, openingSplit_ ? tr("Could not split project")
+                                                     : tr("Could not open project"), details);
             return;
         }
 
@@ -324,8 +352,10 @@ private:
         timeline_->setProject(frames_, fps_, project.tracks);
         position_ = -1;
         preview_->showFrame({}, tr("Loading frame..."));
-        seek(0);
-        statusBar()->showMessage(tr("Opened %1").arg(QFileInfo(room_).fileName()), 4000);
+        seek(openingFrame_);
+        const auto name = QFileInfo(room_).fileName();
+        statusBar()->showMessage(openingSplit_ ? tr("Split saved to %1").arg(name)
+                                               : tr("Opened %1").arg(name), 4000);
         operationFinished();
     }
 
@@ -339,6 +369,7 @@ private:
         ++requested_;
         previewState_->setText(tr("Rendering..."));
         seekTimer_.start();
+        updateActions();
     }
 
     QString previewFile() const { return previewDir_.filePath("preview.png"); }
@@ -395,6 +426,7 @@ private:
 
     void updateActions() {
         openButton_->setEnabled(!closing_ && load_.state() == QProcess::NotRunning);
+        splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         exportButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty()
                                  && exportJob_.state() == QProcess::NotRunning);
     }
@@ -414,16 +446,19 @@ private:
     QProcess previewJob_;
     QProcess exportJob_;
     QTimer seekTimer_;
+    int openingFrame_ = 0;
     int position_ = 0;
     int frames_ = 0;
     double fps_ = 0;
     quint64 requested_ = 0;
     quint64 rendering_ = 0;
     bool closing_ = false;
+    bool openingSplit_ = false;
     QLabel *projectName_;
     QLabel *positionLabel_;
     QLabel *previewState_;
     QPushButton *openButton_;
+    QPushButton *splitButton_;
     QPushButton *exportButton_;
     QListWidget *mediaList_;
     Preview *preview_;

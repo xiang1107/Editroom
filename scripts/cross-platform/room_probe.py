@@ -2,25 +2,32 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
 from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 
-def resolve_media(asset, folder):
-    relative = asset.get("relativePath")
+def relative_media(entry, folder):
+    relative = entry.get("relativePath")
     if relative and not Path(relative).is_absolute() and not PureWindowsPath(relative).anchor:
-        candidate = folder / relative
-        if candidate.is_file():
-            return candidate.resolve()
+        return folder / relative
+    return None
+
+
+def resolve_media(asset, folder):
+    candidate = relative_media(asset, folder)
+    if candidate is not None and candidate.is_file():
+        return candidate.resolve()
     original = Path(asset["path"])
     if original.is_absolute() and original.is_file():
         return original.resolve()
-    raise ValueError(f"Missing media: {asset['path']} (relative path: {relative!r})")
+    raise ValueError(f"Missing media: {asset['path']} (relative path: {asset.get('relativePath')!r})")
 
 
 def frame(seconds, fps):
@@ -43,9 +50,14 @@ def validate_clip(clip, kind):
             raise ValueError(f"Clip {clip['id']} uses unsupported feature: {key}")
 
 
-def load_timeline(room):
+def read_room(room):
     with room.open(encoding="utf-8-sig") as document:
-        saved = json.load(document)
+        return json.load(document)
+
+
+def load_timeline(room, saved=None):
+    if saved is None:
+        saved = read_room(room)
     if saved["version"] != 1:
         raise ValueError(f"Unsupported .room version: {saved['version']}")
     project = saved["project"]
@@ -98,6 +110,110 @@ def load_timeline(room):
     if not active_tracks:
         raise ValueError("The timeline has no enabled video or audio clips")
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks)
+
+
+def rebase_media(project, original_dir, destination_dir):
+    moved = []
+    for entries, exists in ((project.get("folders") or [], Path.is_dir),
+                            (project["assets"], Path.is_file)):
+        for entry in entries:
+            candidate = relative_media(entry, original_dir)
+            original = Path(entry["path"])
+            if candidate is not None and exists(candidate):
+                location = candidate
+            elif original.is_absolute() and exists(original):
+                location = original
+            else:
+                location = candidate
+            if location is None:
+                continue
+            location = location.resolve()
+            moved.append((entry["path"].replace("\\", "/").rstrip("/"), location))
+            entry["path"] = str(location)
+            try:
+                relative = os.path.relpath(location, destination_dir)
+            except ValueError:
+                entry.pop("relativePath", None)
+            else:
+                entry["relativePath"] = Path(relative).as_posix()
+
+    if project.get("hiddenMedia"):
+        moved.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+        def rebase_hidden(value):
+            normalized = value.replace("\\", "/")
+            for before, after in moved:
+                if normalized == before:
+                    return str(after)
+                if normalized.startswith(before + "/"):
+                    return str(after / normalized[len(before) + 1:])
+            return value
+
+        project["hiddenMedia"] = [rebase_hidden(value) for value in project["hiddenMedia"]]
+
+
+def split_copy(room, destination, frame_number):
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    if not 0 <= frame_number < timeline["frames"]:
+        raise ValueError("The split frame must be on the timeline")
+    if destination.suffix.lower() != ".room":
+        raise ValueError("The split copy must use the .room extension")
+    if destination.exists():
+        raise ValueError(f"Output already exists: {destination}")
+
+    project = saved["project"]
+    fps = Fraction(timeline["fps"])
+    cut = Fraction(frame_number, 1) / fps
+    minimum = Fraction(1, 2) / fps
+    locked = {track["id"].lower() for track in project["videoTracks"] + project["audioTracks"]
+              if track.get("locked")}
+    new_links = {}
+    right_clips = []
+    for clip in project["clips"]:
+        if clip["trackID"].lower() in locked:
+            continue
+        start = Fraction(str(clip["start"]))
+        end = start + Fraction(str(clip["duration"]))
+        if not start + minimum < cut < end - minimum:
+            continue
+        if clip["kind"] not in ("video", "audio"):
+            raise ValueError(f"Cannot split unsupported clip kind: {clip['kind']}")
+        validate_clip(clip, clip["kind"])
+        source_frame = frame(clip["sourceStart"], fps)
+        right = dict(clip, id=new_id(), start=float(cut), duration=float(end - cut),
+                     sourceStart=float((source_frame + frame_number - frame(start, fps)) / fps))
+        link = clip.get("linkID")
+        if link:
+            key = link.lower()
+            if key not in new_links:
+                new_links[key] = new_id()
+            right["linkID"] = new_links[key]
+        clip["duration"] = float(cut - start)
+        right_clips.append(right)
+
+    if not right_clips:
+        raise ValueError("No unlocked clips cross the split frame")
+    project["clips"].extend(right_clips)
+    rebase_media(project, room.parent, destination.parent)
+    result = load_timeline(destination, saved)
+    with TemporaryDirectory(prefix="editroom-", dir=destination.parent) as working:
+        temporary = Path(working) / "project.room"
+        temporary.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        publish_new_file(temporary, destination)
+    return result
+
+
+def new_id():
+    return str(uuid4()).upper()
+
+
+def publish_new_file(temporary, destination):
+    # Publish the completed file without replacing an existing one.
+    if sys.platform == "win32":
+        temporary.rename(destination)
+    else:
+        destination.hardlink_to(temporary)
 
 
 def properties(element, **values):
@@ -178,11 +294,7 @@ def render(timeline, output, melt="melt", seek_frame=None):
         subprocess.run(command, cwd=working, check=True)
         if not result.is_file() or result.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
-        # Publish the completed file without replacing an existing export.
-        if sys.platform == "win32":
-            result.rename(output)
-        else:
-            output.hardlink_to(result)
+        publish_new_file(result, output)
 
 
 def main():
@@ -190,12 +302,20 @@ def main():
     parser.add_argument("room", type=Path)
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    parser.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
+    parser.add_argument("--save-copy", type=Path, help="Write the split to a new .room project")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
     if args.frame is not None and args.render is None:
         parser.error("--frame requires --render")
+    if (args.split_frame is None) != (args.save_copy is None) or (args.save_copy and args.render):
+        parser.error("--split-frame and --save-copy must be used together, without --render")
     try:
-        timeline = load_timeline(args.room.resolve())
+        room = args.room.resolve()
+        if args.save_copy:
+            timeline = split_copy(room, args.save_copy.resolve(), args.split_frame)
+        else:
+            timeline = load_timeline(room)
         if args.render:
             render(timeline, args.render, args.melt, args.frame)
             print(args.render)

@@ -39,9 +39,17 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 
 `--prepare-only` on the smoke test generates the project and checks the timeline and media paths with FFmpeg only. A direct frame seek checks cut boundaries independently of sequential export. Interactive scrubbing latency and Mac round-trip compatibility still need separate tests.
 
+## Split a project copy
+
+The split uses a zero-based timeline frame. It retains the original project and re-links the copy to the same media, including when you save it in a different directory.
+
+```sh
+python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic.room --split-frame 45 --save-copy build/edit.room
+```
+
 ## Build the desktop prototype
 
-The desktop app opens the same projects as the command-line prototype. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. The Export menu writes MP4 or WAV. The initial desktop prototype is for inspection and export. Playback, clip edits and project saving are future work.
+The desktop app opens the same projects as the command-line prototype. Click or drag on the timeline to preview a frame, use Left and Right to step by one frame, or double-click an asset to jump to its first visible use. Use **Split into copy** to split unlocked clips at the playhead, save the edited project as a new `.room` file and open it at the same frame. The Export menu writes MP4 or WAV. Continuous playback, trimming and in-place saving are future work.
 
 CMake prefers Qt 6 and can also build with Qt 5. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`.
 

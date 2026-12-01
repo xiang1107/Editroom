@@ -73,9 +73,55 @@ def make_fixture(directory, tool):
                           clip("blue", "V2", "video", blue, 1, 1, 0.5),
                           clip("first tone", "A1", "audio", tone_a, 0.5, 1.5),
                           clip("second tone", "A2", "audio", tone_b, 1, 2)])
+    project["audioTracks"][1]["locked"] = True
+    project["clips"][1]["linkID"] = project["clips"][2]["linkID"] = uid("linked")
+    project["clips"][1]["extraMetadata"] = {"values": [1, "keep"]}
+    project["extraMetadata"] = {"text": "keep"}
+    project["folders"] = [dict(id=uid("media folder"), path="/Users/fixture/Unmoved/Originals",
+                               relativePath=media.name)]
+    project["hiddenMedia"] = ["/Users/fixture/Unmoved/Originals/excluded.mp4"]
     room = directory / "basic.room"
     room.write_text(json.dumps(dict(version=1, project=project), indent=2) + "\n", encoding="utf-8")
     return room
+
+
+def verify_split(room, invocation):
+    before = room.read_bytes()
+    original = json.loads(before)["project"]
+    destination = room.parent / "edited copy"
+    destination.mkdir()
+    target = destination / "split.room"
+    args = [*invocation, "--split-frame", "45", "--save-copy", str(target)]
+    plan = json.loads(subprocess.check_output(args, encoding="utf-8"))
+    require(room.read_bytes() == before, "Split changed the input project")
+    require(plan["frames"] == 90, "Split changed the timeline length")
+    saved = json.loads(target.read_text(encoding="utf-8"))["project"]
+    left = saved["clips"][:4]
+    right = saved["clips"][4:]
+    require(len(right) == 3, "Expected three new clips and one untouched locked clip")
+    require(left[3] == original["clips"][3], "Split changed a clip on a locked track")
+    require([clip["duration"] for clip in left[:3]] == [1, 0.5, 1], "Wrong left-hand durations")
+    require([clip["sourceStart"] for clip in right] == [1, 1, 1], "Wrong source offset after splitting")
+    require(all(clip["start"] == 1.5 for clip in right), "Wrong right-hand start")
+    require(len({clip["id"] for clip in saved["clips"]}) == 7, "Duplicate clip identifiers")
+    require(right[1]["linkID"] == right[2]["linkID"] != left[1]["linkID"] == left[2]["linkID"],
+            "Split did not preserve separate left and right link groups")
+    require(right[1]["extraMetadata"] == left[1]["extraMetadata"], "Unknown clip fields changed")
+    require(saved["extraMetadata"] == original["extraMetadata"], "Unknown project fields changed")
+    require(saved["assets"][0]["relativePath"] == "../media & clips/red.mp4", "Asset was not rebased")
+    require(saved["folders"][0]["relativePath"] == "../media & clips", "Folder was not rebased")
+    require(Path(saved["hiddenMedia"][0]) == room.parent / "media & clips" / "excluded.mp4",
+            "Hidden media path was not rebased")
+    require(all(Path(clip["path"]).parent == room.parent / "media & clips"
+                for track in plan["tracks"] for clip in track["clips"]), "Copy points at the wrong media")
+    duplicate = subprocess.run(args, capture_output=True, text=True)
+    require(duplicate.returncode != 0 and "already exists" in duplicate.stderr,
+            "Split permitted overwriting an existing project")
+    rejected = destination / "no cut.room"
+    invalid = subprocess.run([*invocation, "--split-frame", "0", "--save-copy", str(rejected)],
+                             capture_output=True, text=True)
+    require(invalid.returncode != 0 and not rejected.exists(), "Split at an empty boundary created a file")
+    return target
 
 
 def verify_pixel(index, pixel):
@@ -152,6 +198,8 @@ def main():
             for clip in track["clips"]:
                 require(Path(clip["path"]).parent == room.parent / "media & clips", "Wrong media link")
         print(f"PASS: project parsing, source trim and relative media links ({room})", flush=True)
+        split = verify_split(room, invocation)
+        print("PASS: split, linked clips, locked track, relocated copy and overwrite protection", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):
@@ -168,6 +216,12 @@ def main():
                                "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
                 verify_pixel(index, pixel)
             print("PASS: direct frame seeks at four cut boundaries")
+            split_mp4 = split.with_suffix(".mp4")
+            subprocess.run([sys.executable, str(PROBE), str(split), "--render", str(split_mp4),
+                            "--melt", melt], check=True)
+            verify_video(tool, probe, split_mp4)
+            verify_audio(tool, split_mp4)
+            print("PASS: split copy preserves rendered video and audio timing")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
