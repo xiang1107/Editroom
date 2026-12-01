@@ -152,6 +152,8 @@ public:
                 [this] { markOut(); });
         connect(new QShortcut(QKeySequence(Qt::Key_Delete), this), &QShortcut::activated, this,
                 [this] { chooseDelete(); });
+        connect(new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete), this), &QShortcut::activated, this,
+                [this] { chooseDelete(true); });
         updateActions();
     }
 
@@ -167,7 +169,7 @@ public:
 
     void editTo(const QString &filename, const QString &operation) {
         if (filename.isEmpty()) return;
-        const bool deleting = operation == "--delete";
+        const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         if (deleting ? !deleteButton_->isEnabled() : !splitButton_->isEnabled()) return;
         opening_ = QFileInfo(filename).absoluteFilePath();
         openingFrame_ = position_;
@@ -236,9 +238,13 @@ private:
             chooseEdit("--trim-tail", "-trimmed.room", tr("Save after trimming the end"));
         });
         trimButton_->setMenu(trimOptions);
-        deleteButton_ = new QPushButton(tr("Delete into copy..."));
+        deleteButton_ = new QPushButton(tr("Delete into copy"));
         deleteButton_->setObjectName("deleteProject");
         deleteButton_->setToolTip(tr("Delete the selected clip and its unlocked links"));
+        auto *deletions = new QMenu(deleteButton_);
+        deletions->addAction(tr("Delete..."), this, [this] { chooseDelete(); });
+        deletions->addAction(tr("Ripple delete..."), this, [this] { chooseDelete(true); });
+        deleteButton_->setMenu(deletions);
         exportButton_ = new QPushButton(tr("Export"));
         exportButton_->setObjectName("exportProject");
         auto *formats = new QMenu(exportButton_);
@@ -263,7 +269,6 @@ private:
         connect(splitButton_, &QPushButton::clicked, this, [this] {
             chooseEdit("--split-frame", "-split.room", tr("Split into a new project"));
         });
-        connect(deleteButton_, &QPushButton::clicked, this, [this] { chooseDelete(); });
         connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, [this] { chooseRoom(); });
 
         auto *workspace = new QSplitter(Qt::Vertical);
@@ -351,8 +356,11 @@ private:
                                              tr("Editroom projects (*.room *.cutplay)")));
     }
 
-    void chooseDelete() {
-        if (deleteButton_->isEnabled()) {
+    void chooseDelete(bool ripple = false) {
+        if (!deleteButton_->isEnabled()) return;
+        if (ripple) {
+            chooseEdit("--ripple-delete", "-ripple.room", tr("Save after ripple deleting the selection"));
+        } else {
             chooseEdit("--delete", "-deleted.room", tr("Save after deleting the selection"));
         }
     }

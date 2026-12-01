@@ -283,6 +283,39 @@ def verify_delete(room, invocation, tool, melt=None):
         verify_audio(tool, video, expected_tones=((0.75, (False, False)), (1.2, (False, True))))
 
 
+def verify_ripple_delete(room, tool, melt=None):
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    base, selected, linked, locked = project["clips"]
+    next_video = dict(selected, id=uid("next video"), start=2.2, duration=0.5, linkID=None)
+    next_audio = dict(linked, id=uid("next audio"), start=2.2, duration=0.5, linkID=None)
+    project["clips"].extend([next_video, next_audio])
+    source = room.with_name("ripple.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    before = source.read_bytes()
+    destination = room.with_name("ripple-result.room")
+    args = [sys.executable, str(PROBE)]
+    plan = json.loads(subprocess.check_output([*args, str(source), "--ripple-delete", "--selected-clip",
+                                               selected["id"], "--save-copy", str(destination)],
+                                              encoding="utf-8"))
+    clips = json.loads(destination.read_text(encoding="utf-8"))["project"]["clips"]
+    require(source.read_bytes() == before, "Ripple deletion changed the original project")
+    require(clips == [base, locked, dict(next_video, start=1.2), dict(next_audio, start=0.7)],
+            "Ripple deletion moved the wrong clips or changed source timing")
+    require(plan["frames"] == 90, "Ripple deletion changed the unrelated ending")
+    if melt is not None:
+        output = destination.with_suffix(".mp4")
+        subprocess.run([*args, str(destination), "--render", str(output), "--melt", melt], check=True)
+        pixels = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(len(pixels) == 90 * 3, "Ripple deletion changed the rendered duration")
+        for index in range(90):
+            expected = 30 if 36 <= index < 51 else 15 if 15 <= index < 75 else 0
+            verify_pixel(expected, pixels[index * 3:index * 3 + 3])
+        verify_audio(tool, output, expected_tones=((0.55, (False, False)), (0.8, (True, False)),
+                                                  (1.05, (True, True)), (1.3, (False, True))))
+
+
 def verify_range(room, invocation, tool, melt):
     start, end = 36, 66
     for extension in ("mp4", "wav"):
@@ -332,6 +365,8 @@ def main():
         print("PASS: linked head/tail trims, preserved neighboring clips and cut frames", flush=True)
         verify_delete(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
+        verify_ripple_delete(room, tool, None if args.prepare_only else melt)
+        print("PASS: ripple deletion moves following clips on the affected tracks", flush=True)
         if not args.prepare_only:
             mp4, wav = room.with_suffix(".mp4"), room.with_suffix(".wav")
             for output in (mp4, wav):

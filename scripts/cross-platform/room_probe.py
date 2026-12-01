@@ -225,7 +225,7 @@ def same_link(clip, link):
     return bool(link) and (clip.get("linkID") or "").lower() == link.lower()
 
 
-def delete_copy(room, destination, selected_clip):
+def delete_copy(room, destination, selected_clip, ripple=False):
     validate_copy_path(destination)
     saved = read_room(room)
     load_timeline(room, saved)
@@ -238,10 +238,28 @@ def delete_copy(room, destination, selected_clip):
     if selected["trackID"].lower() in locked:
         raise ValueError("The selected clip is on a locked track")
     link = selected.get("linkID")
-    project["clips"] = [clip for clip in project["clips"] if not
-                        (clip["trackID"].lower() not in locked and
-                         (clip is selected or same_link(clip, link)))]
+    removed = [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
+               and (clip is selected or same_link(clip, link))]
+    removed_ids = {clip["id"].lower() for clip in removed}
+    remaining = [clip for clip in project["clips"] if clip["id"].lower() not in removed_ids]
+    if ripple:
+        close_deleted_intervals(remaining, removed)
+    project["clips"] = remaining
     return write_project_copy(saved, room, destination)
+
+
+def close_deleted_intervals(remaining, removed):
+    # Work from right to left so earlier original edit boundaries remain valid.
+    epsilon = Fraction(1, 1_000_000)
+    for cut in sorted(removed, key=lambda clip: Fraction(str(clip["start"])), reverse=True):
+        duration = Fraction(str(cut["duration"]))
+        end = Fraction(str(cut["start"])) + duration
+        track_id = cut["trackID"].lower()
+        for clip in remaining:
+            if clip["trackID"].lower() == track_id:
+                start = Fraction(str(clip["start"]))
+                if start >= end - epsilon:
+                    clip["start"] = float(max(0, start - duration))
 
 
 def validate_copy_path(destination):
@@ -385,6 +403,7 @@ def main():
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--delete", action="store_true", help="Delete the selected clip and its linked clips")
+    edits.add_argument("--ripple-delete", action="store_true", help="Delete and close gaps on affected tracks")
     parser.add_argument("--save-copy", type=Path, help="Write the edit to a new .room project")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
@@ -394,7 +413,8 @@ def main():
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"), (args.trim_tail, "trim-tail"))
     frame_number, operation = next(((position, name) for position, name in edits if position is not None),
                                    (None, None))
-    if args.delete:
+    deleting = args.delete or args.ripple_delete
+    if deleting:
         operation = "delete"
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
@@ -404,8 +424,8 @@ def main():
         parser.error("Trimming and deletion require --selected-clip")
     try:
         room = args.room.resolve()
-        if args.delete:
-            timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip)
+        if deleting:
+            timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
         elif args.save_copy:
             timeline = edit_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip, operation)
         else:
