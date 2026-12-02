@@ -1202,6 +1202,75 @@ def verify_levels(room, invocation, tool, melt=None):
     require(max(sample(muted_hue, "levels-hue-before-levels")) <= 10, "Levels ran ahead of Hue/Saturation")
 
 
+def verify_green_screen(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    document = json.loads(room.read_text(encoding="utf-8"))
+    lower, upper, audio, _ = document["project"]["clips"]
+    upper = dict(upper, start=0.5, duration=1.5, sourceStart=0, linkID=None)
+    document["project"]["clips"] = [lower, upper]
+    source = room.with_name("screen-raw.room")
+    source.write_text(json.dumps(document), encoding="utf-8")
+    key = dict(on=True, blue=False, threshold=40, feather=10)
+
+    def update(project, label, target, effect):
+        output = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(project), "--clip-green-screen", json.dumps(effect), "--selected-clip", target["id"],
+             "--save-copy", str(output)], encoding="utf-8"))
+        require(plan["focusClip"] == target["id"], "Green screen changed the selected clip")
+        return output
+
+    green = update(source, "screen-green", upper, key)
+    blue = update(source, "screen-blue", upper, dict(key, blue=True))
+    disabled = update(green, "screen-disabled", upper, dict(key, on=False))
+    require(json.loads(disabled.read_text(encoding="utf-8"))["project"]["clips"]
+            == [lower, dict(upper, greenScreen=dict(key, on=False))], "Bypass lost a screen setting or changed timing")
+    removed = update(green, "screen-removed", upper, None)
+    require("greenScreen" not in json.loads(removed.read_text(encoding="utf-8"))["project"]["clips"][1],
+            "Removing green screen kept the effect")
+    for target, effect in ((upper, dict(key, feather=101)), (upper, dict(key, blue="false")), (audio, key)):
+        rejected = room.with_name("screen-rejected.room")
+        result = subprocess.run([*invocation, "--clip-green-screen", json.dumps(effect),
+                                 "--selected-clip", target["id"], "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "An invalid green screen edit was saved")
+
+    alpha_project = room.with_name("framing-alpha-source.room")
+    alpha_document = json.loads(alpha_project.read_text(encoding="utf-8"))
+    image = room.parent / "media & clips" / "split alpha.png"
+    ffmpeg(tool, "-f", "lavfi", "-i",
+           "color=c=yellow@0.5:s=80x80:d=0.1,format=rgba,drawbox=x=0:y=0:w=40:h=80:color=green@0.5:t=fill:replace=1",
+           "-frames:v", "1", "-threads", "1", str(image))
+    asset = alpha_document["project"]["assets"][-1]
+    asset.update(path=str(image), relativePath=image.relative_to(room.parent).as_posix())
+    still = alpha_document["project"]["clips"][-1]
+    alpha_source = room.with_name("screen-alpha-original.room")
+    alpha_source.write_text(json.dumps(alpha_document), encoding="utf-8")
+    alpha = update(alpha_source, "screen-alpha", still, key)
+
+    if melt is None:
+        return
+
+    def sample(project, name, at="22", crop="scale=1:1"):
+        output = room.with_name(name + ".png")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--frame", at], check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", crop, "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    raw = sample(source, "screen-raw-green")
+    verify_pixel(15, sample(green, "screen-green-frame"))
+    verify_pixel(45, sample(green, "screen-green-keep-blue", "34"))
+    verify_pixel(15, sample(blue, "screen-blue-frame", "34"))
+    kept_green = sample(blue, "screen-blue-keep-green")
+    require(kept_green[1] > 100 and max(kept_green[0], kept_green[2]) < 25, "Blue key removed green footage")
+    require(raw == sample(disabled, "screen-bypass") == sample(removed, "screen-clear"),
+            "Bypassing the key did not restore the screen")
+    green_side = sample(alpha, "screen-alpha-keyed", crop="crop=2:2:50:44,scale=1:1")
+    yellow_side = sample(alpha, "screen-alpha-kept", crop="crop=2:2:100:44,scale=1:1")
+    verify_pixel(15, green_side)
+    require(yellow_side[0] > 205 and 95 < yellow_side[1] < 170 and yellow_side[2] < 25,
+            f"Keying changed transparency outside the selected color: {tuple(yellow_side)}")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2681,6 +2750,8 @@ def main():
         print("PASS: clip Hue/Saturation ranges, bypass, grade order and still alpha", flush=True)
         verify_levels(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: clip Levels black and white points, gamma, bypass and effect order", flush=True)
+        verify_green_screen(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: green and blue screen, retained image transparency, bypass and project format", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

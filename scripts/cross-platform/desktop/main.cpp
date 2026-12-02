@@ -173,6 +173,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("grade").toObject(),
                                    clip.value("hueSaturation").toObject(),
                                    clip.value("levels").toObject(),
+                                   clip.value("greenScreen").toObject(),
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
@@ -418,6 +419,8 @@ private:
         hueSaturationAction_->setObjectName("setClipHueSaturation");
         levelsAction_ = edit->addAction(tr("Levels..."), this, [this] { setClipLevels(); });
         levelsAction_->setObjectName("setClipLevels");
+        greenScreenAction_ = edit->addAction(tr("Green screen..."), this, [this] { setClipGreenScreen(); });
+        greenScreenAction_->setObjectName("setClipGreenScreen");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -1253,6 +1256,55 @@ private:
                                                                  : QJsonValue(gamma->value())}};
         const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
         applyTimelineEdit({"--clip-levels", json, "--selected-clip", id});
+    }
+
+    void setClipGreenScreen() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!greenScreenAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto existing = clip->greenScreen;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Green screen"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable screen key"));
+        enabled->setObjectName("greenScreenEnabled");
+        enabled->setChecked(existing.value("on").toBool(true));
+        layout->addRow(enabled);
+        auto *screen = new QComboBox;
+        screen->setObjectName("greenScreenColor");
+        screen->addItems({tr("Green"), tr("Blue")});
+        screen->setCurrentIndex(existing.value("blue").toBool() ? 1 : 0);
+        layout->addRow(tr("Screen color"), screen);
+
+        auto *threshold = new QDoubleSpinBox;
+        threshold->setObjectName("greenScreenThreshold");
+        threshold->setRange(0, 100);
+        threshold->setSuffix("%");
+        threshold->setValue(existing.value("threshold").toDouble(40));
+        layout->addRow(tr("Threshold"), threshold);
+        auto *feather = new QDoubleSpinBox;
+        feather->setObjectName("greenScreenFeather");
+        feather->setRange(0, 100);
+        feather->setSuffix("%");
+        feather->setValue(existing.value("feather").toDouble(10));
+        layout->addRow(tr("Feather"), feather);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [=] {
+            screen->setCurrentIndex(0);
+            threshold->setValue(40);
+            feather->setValue(10);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        const QJsonObject effect{{"on", enabled->isChecked()}, {"blue", screen->currentIndex() == 1},
+                                 {"threshold", threshold->value()}, {"feather", feather->value()}};
+        const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-green-screen", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -2212,6 +2264,7 @@ private:
         hueSaturationAction_->setEnabled(gradeAction_->isEnabled()
                                          && (visual->kind == "video" || visual->kind == "image"));
         levelsAction_->setEnabled(hueSaturationAction_->isEnabled());
+        greenScreenAction_->setEnabled(framingAction_->isEnabled());
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -2318,6 +2371,7 @@ private:
     QAction *gradeAction_;
     QAction *hueSaturationAction_;
     QAction *levelsAction_;
+    QAction *greenScreenAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

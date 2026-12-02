@@ -454,6 +454,36 @@ def apply_color_adjustment(rgb, hue_saturation, levels):
     return rgb
 
 
+def green_screen_settings(effect):
+    if effect is None:
+        return None
+    if not isinstance(effect, dict) or not all(isinstance(effect.get(key, False), bool) for key in ("on", "blue")):
+        raise ValueError("Green screen needs valid enable and screen color settings")
+    threshold, feather = float(effect.get("threshold", 40)), float(effect.get("feather", 10))
+    if not all(0 <= value <= 100 for value in (threshold, feather)):
+        raise ValueError("Green screen threshold and feather must be between 0% and 100%")
+    return (effect.get("blue", False), threshold, feather) if effect.get("on", True) else None
+
+
+def green_screen_filter(chain, blue, threshold, feather):
+    # geq reads and writes RGB samples and multiplies an existing alpha channel.
+    low = 255 * (0.32 * (1 - threshold / 100) + 0.02)
+    width = 255 * (0.01 + feather / 100 * 0.3)
+    screen = "b" if blue else "g"
+    other = "g" if blue else "b"
+    amount = f"{screen}(X,Y)-max(r(X,Y),{other}(X,Y))"
+    alpha = f"st(0,clip(({amount}-{low:.9g})/{width:.9g},0,1));alpha(X,Y)*(1-ld(0)*ld(0)*(3-2*ld(0)))"
+    cleaned = (f"st(0,max(0,{amount}));st(1,min(1,ld(0)/{low + width:.9g}));"
+               f"{screen}(X,Y)-ld(0)*ld(1)*ld(1)*(3-2*ld(1))")
+    channels = {"av." + c: f"{c}(X,Y)" for c in "rgb"}
+    channels["av." + screen] = cleaned
+    effect = ET.SubElement(chain, "filter")
+    properties(effect, mlt_service="avfilter.geq", **channels, **{"av.a": alpha, "av.i": "nearest"})
+    # Request RGBA from geq before the final composite, which ordinarily asks for YUV.
+    rgba = ET.SubElement(chain, "filter")
+    properties(rgba, mlt_service="qtblend", compositing=3, background_color=0)
+
+
 FRAMING_MOTIONS = ("zoom", "xMove", "yMove")
 
 
@@ -511,7 +541,7 @@ def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("ramp",
-                              "mask", "greenScreen", "dropShadow",
+                              "mask", "dropShadow",
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
     if transition is not None:
@@ -731,6 +761,7 @@ def load_timeline(room, saved=None):
             shown["grade"] = clip.get("grade")
             shown["hueSaturation"] = clip.get("hueSaturation")
             shown["levels"] = clip.get("levels")
+            shown["greenScreen"] = clip.get("greenScreen")
             shown["transition"] = clip.get("transitionIn")
             shown["canTransition"] = clip["id"] in neighbors
         display_tracks[track_id]["clips"].append(shown)
@@ -746,6 +777,8 @@ def load_timeline(room, saved=None):
                 adjustment = (hue_saturation, levels)
         if grade and kind != "video":
             raise ValueError(f"Clip {clip['id']} cannot use a color grade")
+        green_screen = (green_screen_settings(clip.get("greenScreen"))
+                        if clip["kind"] in ("video", "image", "solid") else None)
         transform = clip.get("transform") or {}
         framing = framing_settings(transform)
         motions = {key: framing_motion(transform[key], key)
@@ -802,6 +835,8 @@ def load_timeline(room, saved=None):
                 entry["grade"] = grade
             if adjustment:
                 entry["colorAdjustment"] = adjustment
+            if green_screen:
+                entry["greenScreen"] = green_screen
             if framing:
                 entry["framing"] = framing
             entry.update(motions)
@@ -860,6 +895,7 @@ def load_timeline(room, saved=None):
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
     composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip or "wipe" in clip
+                    or "greenScreen" in clip
                     for track in active_tracks for clip in track["clips"])
     markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
                     tint=marker.get("tint", "yellow"))
@@ -1180,12 +1216,12 @@ def clip_grade_copy(room, destination, clip_id, value):
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
-def clip_color_adjustment_copy(room, destination, clip_id, value, key, validate, label):
+def clip_effect_copy(room, destination, clip_id, value, key, validate, kinds, label):
     validate_copy_path(destination)
     saved = read_room(room)
     clip = editable_clip(saved["project"], clip_id, "video")
-    if clip["kind"] not in ("video", "image"):
-        raise ValueError(f"{label} needs a video or image clip")
+    if clip["kind"] not in kinds:
+        raise ValueError(f"{label} cannot be applied to this kind of clip")
     effect = json.loads(value)
     validate(effect)
     if effect is None:
@@ -2501,6 +2537,8 @@ def write_mlt(timeline, destination):
             else:
                 chain = ET.SubElement(root, "chain", id=identifier)
                 properties(chain, mlt_service="avformat", resource=clip["path"])
+            if "greenScreen" in clip:
+                green_screen_filter(chain, *clip["greenScreen"])
             if "grade" in clip:
                 settings = clip["grade"]
                 if settings not in grades:
@@ -2599,6 +2637,14 @@ def playback_profile(timeline):
                 height=max(2, 2 * int(height * scale / 2)))
 
 
+def require_key_filters(melt, environment):
+    filters = subprocess.run([melt, "-query", "filters"], env=environment, check=True,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+    available = (filters.stdout + filters.stderr).splitlines()
+    if not all(any(line.strip() == "- " + name for line in available) for name in ("avfilter.geq", "qtblend")):
+        raise ValueError("Green screen requires an MLT build with the avfilter and Qt modules")
+
+
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False):
     if timeline["frames"] == 0:
         raise ValueError("The timeline is empty")
@@ -2631,7 +2677,14 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
-        subprocess.run(command, cwd=working, check=True)
+        environment = None
+        if any("greenScreen" in clip for track in timeline["tracks"] for clip in track["clips"]):
+            environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            if sys.platform.startswith("linux"):
+                # Older MLT validates the presence of DISPLAY even with Qt offscreen.
+                environment.setdefault("DISPLAY", "")
+            require_key_filters(melt, environment)
+        subprocess.run(command, cwd=working, env=environment, check=True)
         if not result.is_file() or result.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
         publish_new_file(result, output)
@@ -2667,6 +2720,7 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
     edits.add_argument("--clip-levels", metavar="JSON", help="Set black, white and gamma levels on video or images")
     edits.add_argument("--clip-hue-saturation", metavar="JSON", help="Set Hue/Saturation on video or images")
     edits.add_argument("--clip-grade", metavar="JSON", help="Set color adjustments on a visual clip")
@@ -2767,6 +2821,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_green_screen is not None:
+        operation = "clip-green-screen"
     if args.clip_levels is not None:
         operation = "clip-levels"
     if args.clip_hue_saturation is not None:
@@ -2806,7 +2862,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -2850,12 +2906,16 @@ def main():
         elif operation == "clip-grade":
             timeline = clip_grade_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_grade)
         elif operation == "clip-hue-saturation":
-            timeline = clip_color_adjustment_copy(room, args.save_copy.resolve(), args.selected_clip,
-                                                  args.clip_hue_saturation, "hueSaturation",
-                                                  hue_saturation_settings, "Hue/Saturation")
+            timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                        args.clip_hue_saturation, "hueSaturation", hue_saturation_settings,
+                                        ("video", "image"), "Hue/Saturation")
         elif operation == "clip-levels":
-            timeline = clip_color_adjustment_copy(room, args.save_copy.resolve(), args.selected_clip,
-                                                  args.clip_levels, "levels", levels_settings, "Levels")
+            timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                        args.clip_levels, "levels", levels_settings, ("video", "image"), "Levels")
+        elif operation == "clip-green-screen":
+            timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                        args.clip_green_screen, "greenScreen", green_screen_settings,
+                                        ("video", "image", "solid"), "Green screen")
         elif operation == "clip-transition":
             timeline = clip_transition_copy(room, args.save_copy.resolve(), args.selected_clip, *args.clip_transition)
         elif operation == "clip-axis":

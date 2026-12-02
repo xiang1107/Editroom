@@ -55,7 +55,9 @@ jobs:
             cmake:p
             ninja:p
             qt6-base:p
+            qt6-5compat:p
             qt6-multimedia:p
+            qt6-svg:p
             python:p
             ffmpeg:p
             mlt:p
