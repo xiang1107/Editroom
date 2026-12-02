@@ -1365,6 +1365,17 @@ def load_timeline(room, saved=None):
                 offlineClips=offline_clips, **points)
 
 
+def rebase_grade_lut(grade, original_dir, destination_dir):
+    location = grade_lut_location(grade, original_dir, include_missing=True) if grade else None
+    if location is None:
+        return
+    grade["look"] = str(location)
+    try:
+        grade["lookRelativePath"] = Path(os.path.relpath(location, destination_dir)).as_posix()
+    except ValueError:
+        grade.pop("lookRelativePath", None)
+
+
 def rebase_media(project, original_dir, destination_dir):
     moved = []
     for entries, exists in ((project.get("folders") or [], Path.is_dir),
@@ -1391,15 +1402,7 @@ def rebase_media(project, original_dir, destination_dir):
                 entry["relativePath"] = Path(relative).as_posix()
 
     for clip in project["clips"]:
-        grade = clip.get("grade")
-        location = grade_lut_location(grade, original_dir, include_missing=True) if grade else None
-        if location is None:
-            continue
-        grade["look"] = str(location)
-        try:
-            grade["lookRelativePath"] = Path(os.path.relpath(location, destination_dir)).as_posix()
-        except ValueError:
-            grade.pop("lookRelativePath", None)
+        rebase_grade_lut(clip.get("grade"), original_dir, destination_dir)
 
     if project.get("hiddenMedia"):
         moved.sort(key=lambda pair: len(pair[0]), reverse=True)
@@ -1652,6 +1655,23 @@ def make_transition_room(project, incoming, outgoing, seconds, fps):
         fit_framing(clip)
         limit_fades(clip)
     pull_track_left(project, incoming["trackID"].lower(), previous_end, removed)
+
+
+def paste_grade_copy(room, destination, source, source_id, destination_id):
+    validate_copy_path(destination)
+    source_clip = editable_clip(read_room(source)["project"], source_id, "video")
+    saved = read_room(room)
+    target = editable_clip(saved["project"], destination_id, "video")
+    if any(clip["kind"] not in ("video", "image") for clip in (source_clip, target)):
+        raise ValueError("Select a video or image clip to copy or paste a color grade")
+    for key in ("grade", "hueSaturation", "levels"):
+        settings = source_clip.get(key)
+        if settings is None:
+            target.pop(key, None)
+        else:
+            target[key] = dict(settings)
+    rebase_grade_lut(target.get("grade"), source.parent, room.parent)
+    return dict(write_project_copy(saved, room, destination), focusClip=target["id"])
 
 
 def clip_grade_copy(room, destination, clip_id, value):
@@ -4053,6 +4073,8 @@ def main():
     edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
     edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
     edits.add_argument("--clip-levels", metavar="JSON", help="Set black, white and gamma levels on video or images")
+    edits.add_argument("--paste-grade", nargs=2, metavar=("SOURCE", "CLIP"),
+                       help="Paste color grade, Hue/Saturation and Levels from another clip")
     edits.add_argument("--clip-hue-saturation", metavar="JSON", help="Set Hue/Saturation on video or images")
     edits.add_argument("--clip-grade", metavar="JSON", help="Set color adjustments on a visual clip")
     edits.add_argument("--clip-transition", nargs=2, metavar=("KIND", "SECONDS"),
@@ -4147,6 +4169,8 @@ def main():
         operation = "speed"
     if args.reverse_clip:
         operation = "reverse"
+    if args.paste_grade:
+        operation = "paste-grade"
     if args.paste_clips:
         operation = "paste"
     if args.sequence:
@@ -4230,7 +4254,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -4280,6 +4304,10 @@ def main():
             else:
                 raise ValueError("Track state must be on or off")
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
+        elif operation == "paste-grade":
+            source_path, source_clip = args.paste_grade
+            timeline = paste_grade_copy(room, args.save_copy.resolve(), Path(source_path).resolve(), source_clip,
+                                        args.selected_clip)
         elif operation == "clip-grade":
             timeline = clip_grade_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_grade)
         elif operation == "clip-hue-saturation":

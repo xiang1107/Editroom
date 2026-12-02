@@ -571,6 +571,10 @@ private:
         transitionAction_ = edit->addAction(tr("Set incoming transition..."), this, [this] { setClipTransition(); });
         transitionAction_->setObjectName("setClipTransition");
         gradeAction_ = edit->addAction(tr("Color grade..."), this, [this] { setClipGrade(); });
+        copyGradeAction_ = edit->addAction(tr("Copy grade"), this, [this] { copyGrade(); });
+        copyGradeAction_->setObjectName("copyGrade");
+        pasteGradeAction_ = edit->addAction(tr("Paste grade"), this, [this] { pasteGrade(); });
+        pasteGradeAction_->setObjectName("pasteGrade");
         gradeAction_->setObjectName("setClipGrade");
         hueSaturationAction_ = edit->addAction(tr("Hue/Saturation..."), this, [this] { setClipHueSaturation(); });
         hueSaturationAction_->setObjectName("setClipHueSaturation");
@@ -2180,6 +2184,20 @@ private:
         updateActions();
     }
 
+
+    void copyGrade() {
+        if (!copyGradeAction_->isEnabled()) return;
+        gradeClipboard_ = {room_, timeline_->selectedClip()};
+        statusBar()->showMessage(tr("Copied clip grade"), 2000);
+        updateActions();
+    }
+
+    void pasteGrade() {
+        if (!pasteGradeAction_->isEnabled()) return;
+        applyTimelineEdit({"--paste-grade", gradeClipboard_.room, gradeClipboard_.clip,
+                           "--selected-clip", timeline_->selectedClip()});
+    }
+
     void rippleTrim(bool head) {
         const auto *action = head ? rippleHeadAction_ : rippleTailAction_;
         if (!action->isEnabled()) return;
@@ -2987,8 +3005,10 @@ private:
         transitionAction_->setEnabled(deleteButton_->isEnabled() && visual
                                       && (visual->canTransition || !visual->transition.isEmpty()));
         gradeAction_->setEnabled(deleteButton_->isEnabled() && visual);
-        hueSaturationAction_->setEnabled(gradeAction_->isEnabled()
-                                         && (visual->kind == "video" || visual->kind == "image"));
+        const bool colorGradeClip = gradeAction_->isEnabled() && (visual->kind == "video" || visual->kind == "image");
+        hueSaturationAction_->setEnabled(colorGradeClip);
+        copyGradeAction_->setEnabled(colorGradeClip);
+        pasteGradeAction_->setEnabled(colorGradeClip && !gradeClipboard_.clip.isEmpty());
         levelsAction_->setEnabled(hueSaturationAction_->isEnabled());
         greenScreenAction_->setEnabled(framingAction_->isEnabled());
         maskAction_->setEnabled(framingAction_->isEnabled());
@@ -3094,6 +3114,7 @@ private:
         quint64 document = 0;
     };
     Clipboard clipboard_;
+    Clipboard gradeClipboard_;
     quint64 documentSerial_ = 0;
     QAction *cutAction_;
     QAction *copyAction_;
@@ -3116,6 +3137,8 @@ private:
     QAction *yMoveAction_;
     QAction *transitionAction_;
     QAction *gradeAction_;
+    QAction *copyGradeAction_;
+    QAction *pasteGradeAction_;
     QAction *hueSaturationAction_;
     QAction *levelsAction_;
     QAction *greenScreenAction_;

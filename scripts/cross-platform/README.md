@@ -119,6 +119,8 @@ Choose **Export → MP4 framing** to output the sequence shape or crop to **Vert
 
 **Edit → Color grade** adjusts exposure, contrast, saturation, temperature and tint on the selected visual clip. Shadows, midtones and highlights have separate color and level controls. Choose a built-in Look and set its intensity to blend it with the original colors before correction. Use **Load LUT…** to select a 3D `.cube` file. Keep the file with the project when moving it between computers. If the LUT is unavailable, Editroom still applies the clip’s other color corrections. Turning the grade off keeps its settings for later.
 
+Use **Edit → Copy grade** and **Edit → Paste grade** to transfer Color grade, Hue/Saturation and Levels between video or image clips, including across projects. Pasting replaces those three effects to match the source. It retains a custom LUT reference when the destination is in another folder.
+
 Use **Edit → Hue/Saturation** on a video or still image. Master adjusts every color. Reds, yellows, greens, cyans, blues and magentas target their part of the color wheel. The effect runs after Color grade. Disable the effect to keep its settings while previewing or exporting the original hue, saturation and lightness.
 
 Use **Edit → Levels** to set the black and white input points and the midtone gamma of a video or still image. Gamma above 1 lifts midtones and gamma below 1 darkens them. Levels run after Hue/Saturation.

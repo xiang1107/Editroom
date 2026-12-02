@@ -2105,6 +2105,67 @@ def verify_export_framing(room, invocation, tool, probe=None, melt=None):
     require(source.read_bytes() == before, "Reframing changed the saved sequence")
 
 
+def verify_paste_grade(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    source_dir = room.with_name("grade-copy-source")
+    target_dir = room.with_name("grade-copy-target")
+    source_dir.mkdir()
+    target_dir.mkdir()
+    lut = source_dir / "Swapped.cube"
+    lut.write_text("LUT_3D_SIZE 2\n" + "".join(f"{blue} {green} {red}\n" for blue in range(2)
+                                             for green in range(2) for red in range(2)), encoding="ascii")
+    session = json.loads(room.read_text(encoding="utf-8"))
+    for asset in session["project"]["assets"]:
+        asset["relativePath"] = "../" + asset["relativePath"]
+    clip = session["project"]["clips"][0]
+    clip.update(grade=dict(look="Swapped.cube", lookIntensity=1),
+                hueSaturation=dict(shifts={"greens": dict(saturation=-50)}),
+                levels=dict(black=4, white=250, midtones=1.1))
+    source = source_dir / "graded.room"
+    source.write_text(json.dumps(session), encoding="utf-8")
+
+    destination = target_dir / "target.room"
+    target_data = json.loads(json.dumps(session))
+    target = target_data["project"]["clips"][0]
+    target.update(grade=dict(look="Mono"), hueSaturation=dict(shifts={"master": dict(lightness=35)}),
+                  levels=dict(black=40, white=200), transform=dict(scale=1.2, x=0.03, y=0))
+    destination.write_text(json.dumps(target_data), encoding="utf-8")
+
+    def paste(source, into, output, source_id, clip_id, check=True):
+        return subprocess.run([*command, str(into), "--paste-grade", str(source), source_id,
+                               "--selected-clip", clip_id, "--save-copy", str(output)],
+                              check=check, capture_output=True, encoding="utf-8")
+
+    output = target_dir / "pasted.room"
+    action = paste(source, destination, output, clip["id"], target["id"])
+    actual = json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+    old_source = clip["grade"]
+    expected = dict(target, grade=dict(look=str(lut), lookRelativePath="../grade-copy-source/Swapped.cube",
+                                      lookIntensity=old_source["lookIntensity"]),
+                    hueSaturation=clip["hueSaturation"], levels=clip["levels"])
+    require(actual[0] == expected and actual[1:] == target_data["project"]["clips"][1:]
+            and json.loads(action.stdout)["focusClip"] == target["id"],
+            "Grade paste did not replace matching effects or changed other clip settings")
+    ungraded = session["project"]["clips"][1]
+    cleared = target_dir / "cleared.room"
+    paste(source, output, cleared, ungraded["id"], target["id"])
+    empty = json.loads(cleared.read_text(encoding="utf-8"))["project"]["clips"][0]
+    require(all(key not in empty for key in ("grade", "hueSaturation", "levels"))
+            and empty["transform"] == target["transform"], "Pasting an ungraded clip did not clear only the grade")
+    rejected = target_dir / "rejected.room"
+    audio = session["project"]["clips"][2]["id"]
+    require(paste(source, destination, rejected, clip["id"], audio, check=False).returncode and not rejected.exists(),
+            "The grade clipboard wrote onto an audio clip")
+
+    if melt is not None:
+        still = target_dir / "fcp-grade-preview.png"
+        subprocess.run([*command, str(output), "--render", str(still), "--melt", melt, "--frame", "20"],
+                       check=True, capture_output=True)
+        values = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-frames:v", "1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        require(values[2] > 215 and values[0] < 20, "Pasted custom LUT did not render")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3614,6 +3675,8 @@ def main():
         verify_export_framing(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: MP4 shape, crop center, resolution, captions and marked playback duration", flush=True)
+        verify_paste_grade(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: copy clip grade across projects, custom LUT path and empty grade", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
