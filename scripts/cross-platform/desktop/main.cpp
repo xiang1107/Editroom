@@ -172,6 +172,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("framing").toObject(), clip.value("transition").toObject(),
                                    clip.value("grade").toObject(),
                                    clip.value("hueSaturation").toObject(),
+                                   clip.value("levels").toObject(),
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
@@ -415,6 +416,8 @@ private:
         gradeAction_->setObjectName("setClipGrade");
         hueSaturationAction_ = edit->addAction(tr("Hue/Saturation..."), this, [this] { setClipHueSaturation(); });
         hueSaturationAction_->setObjectName("setClipHueSaturation");
+        levelsAction_ = edit->addAction(tr("Levels..."), this, [this] { setClipLevels(); });
+        levelsAction_->setObjectName("setClipLevels");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -1194,6 +1197,62 @@ private:
         const QJsonObject effect{{"on", enabled->isChecked()}, {"shifts", values}};
         const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
         applyTimelineEdit({"--clip-hue-saturation", json, "--selected-clip", id});
+    }
+
+    void setClipLevels() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!levelsAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto existing = clip->levels;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Levels"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable levels"));
+        enabled->setObjectName("levelsEnabled");
+        enabled->setChecked(existing.value("on").toBool(true));
+        layout->addRow(enabled);
+
+        auto *black = new QDoubleSpinBox;
+        black->setObjectName("levelsBlack");
+        black->setRange(0, 254);
+        black->setValue(existing.value("black").toDouble(0));
+        layout->addRow(tr("Black point"), black);
+        auto *white = new QDoubleSpinBox;
+        white->setObjectName("levelsWhite");
+        white->setRange(1, 255);
+        white->setValue(existing.value("white").toDouble(255));
+        auto *gamma = new QDoubleSpinBox;
+        gamma->setObjectName("levelsGamma");
+        gamma->setRange(0.01, 9.99);
+        gamma->setSingleStep(0.05);
+        gamma->setValue(existing.value("midtones").toDouble(1));
+        layout->addRow(tr("Midtone gamma"), gamma);
+        layout->addRow(tr("White point"), white);
+        const auto updateBounds = [=] {
+            black->setMaximum(white->value() - 1);
+            white->setMinimum(black->value() + 1);
+        };
+        connect(black, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, updateBounds);
+        connect(white, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, updateBounds);
+        updateBounds();
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [=] {
+            black->setValue(0);
+            white->setValue(255);
+            gamma->setValue(1);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        const QJsonObject effect{{"on", enabled->isChecked()}, {"black", black->value()}, {"white", white->value()},
+                                 {"midtones", gamma->value() == 1 ? QJsonValue(QJsonValue::Null)
+                                                                 : QJsonValue(gamma->value())}};
+        const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-levels", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -2152,6 +2211,7 @@ private:
         gradeAction_->setEnabled(deleteButton_->isEnabled() && visual);
         hueSaturationAction_->setEnabled(gradeAction_->isEnabled()
                                          && (visual->kind == "video" || visual->kind == "image"));
+        levelsAction_->setEnabled(hueSaturationAction_->isEnabled());
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -2257,6 +2317,7 @@ private:
     QAction *transitionAction_;
     QAction *gradeAction_;
     QAction *hueSaturationAction_;
+    QAction *levelsAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

@@ -99,6 +99,8 @@ Select a clip and use the ruler to move the playhead without clearing the select
 
 Use **Edit → Hue/Saturation** on a video or still image. Master adjusts every color. Reds, yellows, greens, cyans, blues and magentas target their part of the color wheel. The effect runs after Color grade. Disable the effect to keep its settings while previewing or exporting the original hue, saturation and lightness.
 
+Use **Edit → Levels** to set the black and white input points and the midtone gamma of a video or still image. Gamma above 1 lifts midtones and gamma below 1 darkens them. Levels run after Hue/Saturation.
+
 Use **Sequence → Sequence settings** to set the output dimensions and frame rate. Choose a frame-size preset or enter an even width and height. Changing the frame rate keeps clip and marker times. The playhead and in/out points move to the nearest frames at the new rate. **Sequence → Match selected video** sets both the frame size and the closest standard frame rate from the selected clip’s source. When the first imported video differs from an unlocked sequence, the import offers to match it or keep the current settings. Explicit sequence settings take priority.
 
 Press **M** to add a time marker at the playhead or edit one on that frame. Click a marker flag to jump to it, drag it to change its time, or double-click it to set its name and color. The **Markers** menu lists the project's markers and can clear them all. Marker edits support undo and are stored in the project.

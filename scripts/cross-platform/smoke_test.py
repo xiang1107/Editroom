@@ -1142,6 +1142,66 @@ def verify_hue_saturation(room, invocation, tool, melt=None):
             f"Hue/Saturation changed the still's alpha or failed to rotate its hue: {tuple(mixed)}")
 
 
+def verify_levels(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    original = room.read_bytes()
+    video, _, audio, _ = json.loads(original)["project"]["clips"]
+
+    def update(source, name, target, option, effect):
+        destination = room.with_name(name + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), option, json.dumps(effect), "--selected-clip", target["id"],
+             "--save-copy", str(destination)], encoding="utf-8"))
+        require(plan["focusClip"] == target["id"], "Levels changed the selected clip")
+        return destination
+
+    gray = update(room, "levels-gray", video, "--clip-grade", dict(saturation=-100, exposure=1))
+    settings = dict(on=True, black=32, white=230, midtones=2)
+    lifted = update(gray, "levels-lifted", video, "--clip-levels", settings)
+    linear = update(gray, "levels-linear", video, "--clip-levels", dict(settings, midtones=None))
+    white = update(gray, "levels-white", video, "--clip-levels", dict(settings, black=0, white=50))
+    black = update(gray, "levels-black", video, "--clip-levels", dict(settings, black=200, white=255))
+    bypassed = update(lifted, "levels-bypassed", video, "--clip-levels", dict(settings, on=False))
+    removed = update(bypassed, "levels-removed", video, "--clip-levels", None)
+    require(json.loads(bypassed.read_text(encoding="utf-8"))["project"]["clips"][0]["levels"]
+            == dict(settings, on=False), "Bypassing levels discarded the values")
+    require("levels" not in json.loads(removed.read_text(encoding="utf-8"))["project"]["clips"][0],
+            "Removing levels left its settings behind")
+
+    rejected = room.with_name("levels-rejected.room")
+    for target, value in ((audio, settings), (video, dict(settings, white=31)),
+                          (video, dict(settings, midtones=0))):
+        result = subprocess.run([*invocation, "--clip-levels", json.dumps(value), "--selected-clip",
+                                 target["id"], "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "Invalid levels were written to the project")
+    require(room.read_bytes() == original, "Levels changed the original project")
+
+    if melt is None:
+        return
+
+    def sample(source, name):
+        output = room.with_name(name + ".png")
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, "--frame", "22"], check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    reference = sample(gray, "levels-reference")
+    lowered = sample(linear, "levels-adjusted")
+    brightened = sample(lifted, "levels-brightened")
+    require(90 < reference[0] < 140 and 70 < lowered[0] < reference[0] - 3
+            and brightened[0] > reference[0] + 25 and max(brightened) - min(brightened) <= 5,
+            f"Levels did not remap the grade using black, white and gamma: {reference}, {lowered}, {brightened}")
+    require(min(sample(white, "levels-white-point")) >= 245 and max(sample(black, "levels-black-point")) <= 10,
+            "Levels did not clip values above white and below black")
+    require(sample(bypassed, "levels-disabled") == reference and sample(removed, "levels-clear") == reference,
+            "Bypassing or removing levels changed the clip grade")
+
+    muted_hue = update(room, "levels-hue", video, "--clip-hue-saturation",
+                       dict(shifts={"master": dict(lightness=-50)}))
+    muted_hue = update(muted_hue, "levels-after-hue", video, "--clip-levels", dict(black=150, white=255))
+    require(max(sample(muted_hue, "levels-hue-before-levels")) <= 10, "Levels ran ahead of Hue/Saturation")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2619,6 +2679,8 @@ def main():
         print("PASS: custom LUT parsing, interpolation, intensity, move, Save As, paste and offline fallback", flush=True)
         verify_hue_saturation(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: clip Hue/Saturation ranges, bypass, grade order and still alpha", flush=True)
+        verify_levels(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: clip Levels black and white points, gamma, bypass and effect order", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
