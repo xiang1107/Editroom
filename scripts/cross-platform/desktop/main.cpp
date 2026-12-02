@@ -24,6 +24,7 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QInputDialog>
+#include <QKeySequenceEdit>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -393,22 +394,9 @@ public:
         connectPlayback();
         levelTimer_.setInterval(40);
         connect(&levelTimer_, &QTimer::timeout, this, [this] { updateStereoMeter(); });
-        connect(new QShortcut(QKeySequence(Qt::Key_Space), this), &QShortcut::activated, this,
-                [this] { togglePlayback(); });
-        connect(new QShortcut(QKeySequence(Qt::Key_Left), this), &QShortcut::activated, this,
-                [this] { seek(position_ - 1); });
-        connect(new QShortcut(QKeySequence(Qt::Key_Right), this), &QShortcut::activated, this,
-                [this] { seek(position_ + 1); });
+        configureShortcuts();
         connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this,
                 [this] { timeline_->clearSelection(); });
-        connect(new QShortcut(QKeySequence(Qt::Key_I), this), &QShortcut::activated, this,
-                [this] { markIn(); });
-        connect(new QShortcut(QKeySequence(Qt::Key_O), this), &QShortcut::activated, this,
-                [this] { markOut(); });
-        connect(new QShortcut(QKeySequence(Qt::Key_Delete), this), &QShortcut::activated, this,
-                [this] { chooseDelete(); });
-        connect(new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete), this), &QShortcut::activated, this,
-                [this] { chooseDelete(true); });
         updateActions();
     }
 
@@ -498,8 +486,154 @@ protected:
     }
 
 private:
+
+    struct ShortcutBinding {
+        QString id;
+        QString label;
+        QAction *action;
+        QList<QKeySequence> defaults;
+    };
+
+    void registerShortcut(const QString &id, const QString &label, QAction *action) {
+        shortcuts_.push_back({id, label, action, action->shortcuts()});
+        const auto configured = QSettings().value("shortcuts/" + id);
+        if (configured.isValid())
+            action->setShortcut(QKeySequence::fromString(configured.toString(), QKeySequence::PortableText));
+    }
+
+    void configureShortcuts() {
+        const auto command = [&](const QString &id, const QString &label, const QList<QKeySequence> &keys,
+                                 std::function<void()> invoke) {
+            auto *action = new QAction(label, this);
+            action->setShortcuts(keys);
+            addAction(action);
+            connect(action, &QAction::triggered, this, std::move(invoke));
+            registerShortcut(id, label, action);
+        };
+        command("new", tr("New project"), QKeySequence::keyBindings(QKeySequence::New), [this] { chooseNewRoom(); });
+        command("open", tr("Open project"), QKeySequence::keyBindings(QKeySequence::Open), [this] { chooseRoom(); });
+        registerShortcut("save", tr("Save project"), saveAction_);
+        registerShortcut("save-as", tr("Save project as"), saveAsAction_);
+        command("import", tr("Import media"), {}, [this] { importButton_->click(); });
+        registerShortcut("undo", tr("Undo"), undoAction_);
+        registerShortcut("redo", tr("Redo"), redoAction_);
+        auto cutKeys = cutAction_->shortcuts();
+        cutKeys.removeAll(QKeySequence(Qt::SHIFT | Qt::Key_Delete));
+        cutAction_->setShortcuts(cutKeys);
+        registerShortcut("cut", tr("Cut clip"), cutAction_);
+        registerShortcut("copy", tr("Copy clip"), copyAction_);
+        registerShortcut("paste", tr("Paste clip"), pasteAction_);
+        command("play", tr("Play or pause"), {QKeySequence(Qt::Key_Space)}, [this] { togglePlayback(); });
+        command("previous-frame", tr("Previous frame"), {QKeySequence(Qt::Key_Left)}, [this] { seek(position_ - 1); });
+        command("next-frame", tr("Next frame"), {QKeySequence(Qt::Key_Right)}, [this] { seek(position_ + 1); });
+        command("split", tr("Split clip"), {}, [this] { splitButton_->click(); });
+        command("delete", tr("Delete"), {QKeySequence(Qt::Key_Delete)}, [this] { chooseDelete(); });
+        command("ripple-delete", tr("Ripple delete"), {QKeySequence(Qt::SHIFT | Qt::Key_Delete)},
+                [this] { chooseDelete(true); });
+        registerShortcut("ripple-head", tr("Ripple trim start"), rippleHeadAction_);
+        registerShortcut("ripple-tail", tr("Ripple trim end"), rippleTailAction_);
+        registerShortcut("duplicate", tr("Duplicate clip"), duplicateAction_);
+        registerShortcut("detach-audio", tr("Detach audio"), detachAudioAction_);
+        registerShortcut("freeze-frame", tr("Insert freeze frame"), freezeAction_);
+        registerShortcut("reverse", tr("Reverse clip"), reverseAction_);
+        registerShortcut("add-title", tr("Insert title"), addTitleAction_);
+        registerShortcut("copy-grade", tr("Copy grade"), copyGradeAction_);
+        registerShortcut("paste-grade", tr("Paste grade"), pasteGradeAction_);
+        registerShortcut("marker", tr("Add marker"), addMarkerAction_);
+        command("in", tr("Set in point"), {QKeySequence(Qt::Key_I)}, [this] { markIn(); });
+        command("out", tr("Set out point"), {QKeySequence(Qt::Key_O)}, [this] { markOut(); });
+        registerShortcut("clear-range", tr("Clear in and out points"), clearRange_);
+        registerShortcut("loop", tr("Loop playback"), loopAction_);
+    }
+
+    void editShortcuts() {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Keyboard shortcuts"));
+        dialog.resize(560, 510);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *scroller = new QScrollArea;
+        scroller->setWidgetResizable(true);
+        auto *content = new QWidget;
+        auto *form = new QFormLayout(content);
+        scroller->setWidget(content);
+        layout->addWidget(scroller);
+        std::vector<QKeySequenceEdit *> inputs;
+        for (const auto &shortcut : shortcuts_) {
+            auto *input = new QKeySequenceEdit(shortcut.action->shortcut());
+            input->setObjectName("shortcut-" + shortcut.id);
+            input->setAccessibleName(shortcut.label);
+            auto *row = new QHBoxLayout;
+            row->addWidget(input, 1);
+            auto *clear = new QPushButton(tr("Clear"));
+            clear->setAccessibleName(tr("Clear %1").arg(shortcut.label));
+            connect(clear, &QPushButton::clicked, input, &QKeySequenceEdit::clear);
+            row->addWidget(clear);
+            form->addRow(shortcut.label, row);
+            inputs.push_back(input);
+        }
+        auto *issue = new QLabel;
+        issue->setObjectName("shortcutConflict");
+        issue->setWordWrap(true);
+        issue->setMinimumHeight(issue->fontMetrics().height() * 2);
+        layout->addWidget(issue);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::RestoreDefaults);
+        layout->addWidget(buttons);
+
+        const auto keys = [&](size_t index) -> QList<QKeySequence> {
+            const auto typed = inputs[index]->keySequence();
+            const auto &defaults = shortcuts_[index].defaults;
+            if (typed == defaults.value(0)) return defaults;
+            return typed.isEmpty() ? QList<QKeySequence>{} : QList<QKeySequence>{typed};
+        };
+        const auto refresh = [&] {
+            QString conflict;
+            QList<QPair<QKeySequence, size_t>> used{{QKeySequence(Qt::Key_Escape), shortcuts_.size()}};
+            for (size_t index = 0; index < inputs.size() && conflict.isEmpty(); ++index) {
+                for (const auto &sequence : keys(index)) {
+                    const auto match = std::find_if(used.begin(), used.end(), [&](const auto &item) {
+                        return item.second != index
+                            && (item.first.matches(sequence) != QKeySequence::NoMatch
+                                || sequence.matches(item.first) != QKeySequence::NoMatch);
+                    });
+                    if (match != used.end()) {
+                        conflict = tr("%1 is already used by %2.").arg(sequence.toString(QKeySequence::NativeText),
+                            match->second == shortcuts_.size() ? tr("Clear selection") : shortcuts_[match->second].label);
+                        break;
+                    }
+                    used.append({sequence, index});
+                }
+            }
+            issue->setText(conflict);
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(conflict.isEmpty());
+        };
+        for (auto *input : inputs) connect(input, &QKeySequenceEdit::keySequenceChanged, &dialog, refresh);
+        connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, &dialog, [&] {
+            for (size_t index = 0; index < inputs.size(); ++index)
+                inputs[index]->setKeySequence(shortcuts_[index].defaults.value(0));
+            refresh();
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        refresh();
+        if (dialog.exec() != QDialog::Accepted || !issue->text().isEmpty()) return;
+
+        QSettings settings;
+        for (size_t index = 0; index < inputs.size(); ++index) {
+            const auto &shortcut = shortcuts_[index];
+            const auto chosen = keys(index);
+            shortcut.action->setShortcuts(chosen);
+            const auto setting = "shortcuts/" + shortcut.id;
+            if (chosen == shortcut.defaults) settings.remove(setting);
+            else settings.setValue(setting, chosen.value(0).toString(QKeySequence::PortableText));
+        }
+    }
+
     void buildUi() {
         auto *file = menuBar()->addMenu(tr("&File"));
+        auto *shortcutSettings = file->addAction(tr("Keyboard shortcuts..."), this, [this] { editShortcuts(); });
+        shortcutSettings->setObjectName("editKeyboardShortcuts");
+        file->addSeparator();
         saveAction_ = file->addAction(tr("&Save"), this, [this] { saveDocument(document_); });
         saveAction_->setShortcuts(QKeySequence::Save);
         saveAction_->setObjectName("saveProject");
@@ -735,12 +869,10 @@ private:
         bar->addWidget(exportButton_);
         layout->addLayout(bar);
         connect(newButton_, &QPushButton::clicked, this, [this] { chooseNewRoom(); });
-        connect(new QShortcut(QKeySequence::New, this), &QShortcut::activated, this, [this] { chooseNewRoom(); });
         connect(openButton_, &QPushButton::clicked, this, [this] { chooseRoom(); });
         connect(splitButton_, &QPushButton::clicked, this, [this] {
             editTimeline("--split-frame");
         });
-        connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, [this] { chooseRoom(); });
 
         auto *workspace = new QSplitter(Qt::Vertical);
         workspace->setChildrenCollapsible(false);
@@ -3099,6 +3231,7 @@ private:
     bool closing_ = false;
     bool closeAfterLoad_ = false;
     std::function<void()> afterSave_;
+    std::vector<ShortcutBinding> shortcuts_;
     Revision saved_;
     LoadMode loadMode_ = LoadMode::Open;
     Revision previous_;
