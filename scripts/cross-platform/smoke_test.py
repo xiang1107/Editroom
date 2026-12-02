@@ -16,7 +16,8 @@ from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
 
-from room_probe import find_tool, index_library_transcripts, search_project_transcripts, whisper_transcript
+from room_probe import (find_tool, index_library_transcripts, index_project_scenes,
+                        search_project_transcripts, whisper_transcript)
 
 
 WIDTH, HEIGHT, FPS = 160, 90, 30
@@ -309,6 +310,31 @@ def verify_magic_plan(room):
                             capture_output=True, encoding="utf-8")
     require(failed.returncode != 0 and "step 6" in failed.stderr and not invalid.exists()
             and room.read_bytes() == original, "A late plan error published partial edits")
+
+
+def verify_background_scene_index(room):
+    seen = set()
+
+    class FixtureMatcher:
+        def image_vectors(self, source, image, _duration, _ffmpeg, _cache, _active):
+            require(source.is_file() and not image, "Scene indexing received the wrong media")
+            created = source not in seen
+            seen.add(source)
+            return (), (), created
+
+    before = room.read_bytes()
+    active = room.with_name("scene-index-active")
+    active.touch()
+    with patch("room_probe.SceneMatcher", return_value=FixtureMatcher()) as model:
+        first = index_project_scenes(room, room.parent, sys.executable, active)
+        require(first["indexed"] == 2 and first["created"] == 2 and not first["failed"],
+                "Scene indexing did not prepare the two video sources")
+        again = index_project_scenes(room, room.parent, sys.executable, active)
+        require(again["indexed"] == 2 and not again["created"], "Scene indexing recreated cached samples")
+        active.unlink()
+        stopped = index_project_scenes(room, room.parent, sys.executable, active)
+        require(not stopped["indexed"] and model.call_count == 2, "A stopped scene job loaded the model")
+    require(room.read_bytes() == before, "Background scene indexing modified the project")
 
 
 def verify_transcript_index(room):
@@ -4225,6 +4251,8 @@ def main():
         print("PASS: generate and preview an edit from local model context without modifying the project", flush=True)
         verify_magic_plan(room)
         print("PASS: reviewed multi-step edit plans and rollback on late failure", flush=True)
+        verify_background_scene_index(room)
+        print("PASS: background visual source indexing, cache reuse and cancellation", flush=True)
         verify_transcript_index(room)
         print("PASS: background transcript cache, timeline search, cancellation and changed media", flush=True)
         verify_transcript_search(room)

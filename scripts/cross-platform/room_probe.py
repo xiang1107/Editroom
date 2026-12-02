@@ -3238,11 +3238,11 @@ def whisper_transcript(recognition):
     return dict(language=recognition.get("result", {}).get("language", "und"), words=words)
 
 
-def run_speech_tool(arguments, active_file):
+def run_index_tool(arguments, active_file):
     if active_file is None:
         return subprocess.run(arguments, capture_output=True)
     if not active_file.is_file():
-        raise InterruptedError("Background transcription stopped")
+        raise InterruptedError("Background media indexing stopped")
     with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         while True:
             try:
@@ -3252,7 +3252,7 @@ def run_speech_tool(arguments, active_file):
                 if not active_file.is_file():
                     process.kill()
                     process.communicate()
-                    raise InterruptedError("Background transcription stopped")
+                    raise InterruptedError("Background media indexing stopped")
 
 
 def recognize_transcript(room, asset, model, whisper, language, ffmpeg, active_file=None):
@@ -3266,12 +3266,12 @@ def recognize_transcript(room, asset, model, whisper, language, ffmpeg, active_f
     with TemporaryDirectory(prefix="editroom-speech-") as directory:
         wav = Path(directory) / "speech.wav"
         output = Path(directory) / "transcript"
-        decode = run_speech_tool([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media),
+        decode = run_index_tool([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media),
                                   "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
                                  active_file)
         if decode.returncode:
             raise ValueError("Could not decode the selected media's speech: " + process_details(decode))
-        inference = run_speech_tool([whisper, "--model", str(model), "--file", str(wav), "--language", language,
+        inference = run_index_tool([whisper, "--model", str(model), "--file", str(wav), "--language", language,
                                      "--max-len", "1", "--split-on-word", "--output-json", "--output-file", str(output)],
                                     active_file)
         result = output.with_suffix(".json")
@@ -3556,7 +3556,7 @@ class SceneMatcher:
         unit = rows.mean(axis=0)
         return unit / self.np.linalg.norm(unit)
 
-    def video_samples(self, source, image, duration, ffmpeg):
+    def video_samples(self, source, image, duration, ffmpeg, active_file=None):
         side = self.side
         # Keep the first frame and sample farther apart for long sources.
         interval = max(2, duration / 95)
@@ -3568,7 +3568,7 @@ class SceneMatcher:
                    "-threads", "2", "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn",
                    "-filter_threads", "2", "-vf", filters, "-fps_mode", "passthrough",
                    "-threads", "1", "-frames:v", "1" if image else "96", "-f", "rawvideo", "pipe:1"]
-        result = subprocess.run([ffmpeg, *options], capture_output=True)
+        result = run_index_tool([ffmpeg, *options], active_file)
         if result.returncode:
             raise ValueError(f"Could not sample {source.name}: {process_details(result)}")
         times = [float(m.group(1)) for m in re.finditer(rb"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([-\d.eE+]+)",
@@ -3578,16 +3578,22 @@ class SceneMatcher:
             raise ValueError(f"Could not recover sample times for {source.name}")
         return times, result.stdout
 
-    def image_vectors(self, source, image, duration, ffmpeg, cache):
+    def image_vectors(self, source, image, duration, ffmpeg, cache, active_file=None):
+        if active_file is not None and not active_file.is_file():
+            raise InterruptedError("Background media indexing stopped")
         settings = [self.recipe, image, duration]
         key = color_key(source, settings)
+        created = False
 
         def make_vectors(destination):
-            times, raw = self.video_samples(source, image, duration, ffmpeg)
+            nonlocal created
+            times, raw = self.video_samples(source, image, duration, ffmpeg, active_file)
             detector = self.encode([""])
             pixels = self.np.frombuffer(raw, dtype=self.np.uint8).reshape(-1, self.side, self.side, 3)
             chunks = []
             for first in range(0, len(times), 8):
+                if active_file is not None and not active_file.is_file():
+                    raise InterruptedError("Background media indexing stopped")
                 floating = pixels[first:first + 8].astype(self.np.float32) / 255
                 normal = (floating - self.mean) / self.std
                 inputs = dict(detector, pixel_values=self.np.ascontiguousarray(normal.transpose(0, 3, 1, 2)))
@@ -3597,10 +3603,43 @@ class SceneMatcher:
                 normalized = rows / self.np.maximum(self.np.linalg.norm(rows, axis=1, keepdims=True), 1e-8)
                 chunks.append(normalized)
             self.np.savez_compressed(destination, times=self.np.asarray(times), vectors=self.np.concatenate(chunks))
+            created = True
 
         prepared = with_color_cache_file(cache, f"scene-{key}.npz", make_vectors)
         with self.np.load(prepared, allow_pickle=False) as archive:
-            return archive["times"], archive["vectors"]
+            return archive["times"], archive["vectors"], created
+
+
+def scene_sources(room, project):
+    for asset in project["assets"]:
+        if asset["kind"] in ("video", "image"):
+            source = media_location(asset, room.parent)
+            if source is not None:
+                yield asset, source, asset["kind"] == "image", float(asset["duration"])
+
+
+def index_project_scenes(room, model_folder, ffmpeg, active_file=None):
+    project = read_room(room)["project"]
+    sources = list(scene_sources(room, project))
+    indexed = created = failed = 0
+    first_error = ""
+    if sources and (active_file is None or active_file.is_file()):
+        model = SceneMatcher(model_folder)
+        ffmpeg = find_tool(ffmpeg)
+        cache = color_cache_directory().parent / "scene-search"
+        for asset, source, image, duration in sources:
+            try:
+                _times, _vectors, new_entry = model.image_vectors(source, image, duration, ffmpeg, cache, active_file)
+            except InterruptedError:
+                break
+            except (OSError, ValueError) as error:
+                failed += 1
+                if not first_error:
+                    first_error = f"{asset.get('name', source.name)}: {error}"
+            else:
+                indexed += 1
+                created += new_entry
+    return dict(indexed=indexed, created=created, failed=failed, error=first_error)
 
 
 def search_project_scenes(room, text, model_folder, ffmpeg):
@@ -3620,16 +3659,9 @@ def search_project_scenes(room, text, model_folder, ffmpeg):
 
     matches, failures = [], []
     indexed = 0
-    for asset in project["assets"]:
-        if asset["kind"] not in ("video", "image"):
-            continue
-        source = media_location(asset, room.parent)
-        if source is None:
-            continue
-        image = asset["kind"] == "image"
-        duration = float(asset["duration"])
+    for asset, source, image, duration in scene_sources(room, project):
         try:
-            times, vectors = model.image_vectors(source, image, duration, ffmpeg, cache)
+            times, vectors, _created = model.image_vectors(source, image, duration, ffmpeg, cache)
         except (OSError, ValueError) as error:
             failures.append(str(error))
             continue
@@ -5476,6 +5508,9 @@ def main():
     parser.add_argument("--generate-magic-plan", type=Path, help="Suggest edits using an installed local Ollama model")
     parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
+    parser.add_argument("--index-scenes", action="store_true", help="Cache image embeddings without searching")
+    parser.add_argument("--scene-index-active", type=Path, metavar="FILE",
+                        help="Stop background scene indexing when this file is removed")
     parser.add_argument("--scene-model", type=Path, metavar="FOLDER", help="Path to the local TinyCLIP model")
     parser.add_argument("--find-transcript", metavar="PHRASE", help="Find spoken words in the project's transcripts")
     parser.add_argument("--index-transcripts", action="store_true", help="Cache source transcripts without editing the project")
@@ -5722,11 +5757,13 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
-    if (args.find_scene is None) != (args.scene_model is None):
-        parser.error("--find-scene and --scene-model must be supplied together")
+    if (args.find_scene is not None or args.index_scenes) != (args.scene_model is not None):
+        parser.error("Supply --scene-model with --find-scene or --index-scenes")
+    if args.scene_index_active is not None and not args.index_scenes:
+        parser.error("--scene-index-active needs --index-scenes")
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
                      args.find_scene is not None, args.preview_magic_plan is not None,
-                     args.generate_magic_plan is not None, args.index_transcripts))
+                     args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -5764,6 +5801,9 @@ def main():
             return 0
         if args.preview_magic_plan is not None:
             print(json.dumps(magic_plan_copy(room, args.preview_magic_plan.resolve())))
+            return 0
+        if args.index_scenes:
+            print(json.dumps(index_project_scenes(room, args.scene_model.resolve(), args.ffmpeg, args.scene_index_active)))
             return 0
         if args.find_scene is not None:
             print(json.dumps(search_project_scenes(room, args.find_scene, args.scene_model.resolve(), args.ffmpeg)))
