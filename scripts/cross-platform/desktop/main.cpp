@@ -379,9 +379,14 @@ public:
             || exportJob_.state() != QProcess::NotRunning || filename.isEmpty()) return;
         exporting_ = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(exporting_).fileName()));
-        QStringList arguments{room_, "--render", exporting_, "--melt", melt_};
-        if (const auto *target = loudnessTargets_->checkedAction(); target && target->data().isValid())
-            arguments << "--loudness-target" << target->data().toString() << "--ffmpeg" << ffmpeg_;
+        QStringList arguments{room_};
+        if (exporting_.endsWith(".fcpxml", Qt::CaseInsensitive)) {
+            arguments << "--export-fcpxml" << exporting_ << ("--project-title=" + QFileInfo(document_).completeBaseName());
+        } else {
+            arguments << "--render" << exporting_ << "--melt" << melt_;
+            if (const auto *target = loudnessTargets_->checkedAction(); target && target->data().isValid())
+                arguments << "--loudness-target" << target->data().toString() << "--ffmpeg" << ffmpeg_;
+        }
         if (rangeOnly) {
             arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
         }
@@ -606,6 +611,10 @@ private:
         auto *formats = new QMenu(exportButton_);
         formats->addAction(tr("MP4 video..."), this, [this] { chooseExport(".mp4", tr("MP4 video (*.mp4)")); });
         formats->addAction(tr("WAV audio..."), this, [this] { chooseExport(".wav", tr("WAV audio (*.wav)")); });
+        auto *fcpxml = formats->addAction(tr("Final Cut Pro XML..."), this, [this] {
+            chooseExport(".fcpxml", tr("Final Cut Pro XML (*.fcpxml)"));
+        });
+        fcpxml->setObjectName("exportFcpXml");
         formats->addSeparator();
         rangeVideo_ = formats->addAction(tr("Marked range as MP4..."), this, [this] {
             chooseExport(".mp4", tr("MP4 video (*.mp4)"), true);

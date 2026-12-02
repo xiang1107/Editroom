@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 from fractions import Fraction
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -3678,9 +3678,285 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         return levels
 
 
+FCP_EFFECTS = {
+    "transition": ("Cross Dissolve", "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"),
+    "text": ("Basic Title", ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"),
+    "solid": ("Custom", ".../Generators.localized/Solids.localized/Custom.localized/Custom.motn"),
+}
+
+
+def fcp_time(seconds):
+    value = Fraction(seconds).limit_denominator(1_000_000)
+    return f"{value}s"
+
+
+def fcp_text(value):
+    return "".join(char for char in value if char in "\t\r\n" or 0x20 <= ord(char) <= 0xD7FF
+                   or 0xE000 <= ord(char) <= 0xFFFD or 0x10000 <= ord(char) <= 0x10FFFF)
+
+
+def fcp_media_uri(asset, directory):
+    available = media_location(asset, directory)
+    if available is not None:
+        return available.as_uri()
+    relative = relative_media(asset, directory)
+    if relative is not None:
+        return relative.resolve().as_uri()
+    for path_type in (PureWindowsPath, PurePosixPath):
+        original = path_type(asset["path"])
+        if original.is_absolute():
+            return original.as_uri()
+    return (directory / asset["path"]).resolve().as_uri()
+
+
+def fcp_media_map(node, clip, asset, duration, fps, source_rate):
+    rate = playback_rate(clip.get("speed"))
+    ramp = clip_ramp(clip, rate)
+    backwards = bool(clip.get("reversed"))
+    frozen = bool(clip.get("freeze"))
+    start = Fraction(str(clip["sourceStart"]))
+    if not (frozen or backwards or ramp or rate != 1):
+        return
+    positions = {Fraction(0), duration}
+    if ramp:
+        for first, last in zip(ramp.marks[::2], ramp.marks[1::2]):
+            lower = max(0, math.floor(ramp.span(float(start), first) * fps))
+            upper = min(round(duration * fps), math.ceil(ramp.span(float(start), last) * fps))
+            if lower < upper:
+                positions.update(Fraction(position, fps) for position in range(lower, upper + 1,
+                                                                              max(1, (upper - lower) // 96)))
+                positions.add(Fraction(upper, fps))
+    mapping = ET.SubElement(node, "timeMap")
+    for at in sorted(positions):
+        value = start if frozen else clip_source_after(clip, at, rate)
+        if backwards and not frozen:
+            value = Fraction(str(asset["duration"])) - 1 / source_rate - value
+        ET.SubElement(mapping, "timept", time=fcp_time(at), value=fcp_time(max(0, value)), interp="linear")
+
+
+def fcp_linked_audio(clips):
+    videos = [clip for clip in clips if clip["kind"] == "video" and not clip.get("freeze") and clip.get("linkID")]
+    audio = {}
+    for clip in clips:
+        if clip["kind"] == "audio" and clip.get("linkID"):
+            audio.setdefault(clip["linkID"].lower(), []).append(clip)
+    linked, consumed = {}, set()
+    for video in videos:
+        for clip in audio.get(video["linkID"].lower(), ()):
+            if clip["id"] in consumed or clip["assetID"].lower() != video["assetID"].lower():
+                continue
+            timing = ("start", "duration", "sourceStart")
+            if (any(abs(float(clip[key]) - float(video[key])) > 0.0001 for key in timing)
+                    or abs(float(clip.get("speed") or 1) - float(video.get("speed") or 1)) > 0.0001
+                    or bool(clip.get("reversed")) != bool(video.get("reversed"))
+                    or clip.get("ramp") != video.get("ramp")):
+                continue
+            linked[video["id"]] = clip
+            consumed.add(clip["id"])
+            break
+    return linked, consumed
+
+
+def fcpxml_document(project, directory, name):
+    fps = Fraction(str(project["fps"])).limit_denominator(1001)
+    width, height = project["width"], project["height"]
+    if fps <= 0 or width <= 0 or height <= 0:
+        raise ValueError("Expected a positive frame rate and frame size")
+    root = ET.Element("fcpxml", version="1.10")
+    resources = ET.SubElement(root, "resources")
+    clip_times = {clip["id"]: clip_frames(clip, fps) for clip in project["clips"]}
+    duration = max((max(start + 1, end) for start, end in clip_times.values()), default=1)
+    time = lambda frames: fcp_time(Fraction(frames, fps))
+    formats = {}
+
+    def fmt_id(w, h, rate, color=None):
+        key = (w, h, rate, color)
+        if key not in formats:
+            formats[key] = f"r{len(resources) + 1}"
+            info = dict(id=formats[key], frameDuration=fcp_time(1 / rate), width=str(w), height=str(h))
+            if color:
+                info["colorSpace"] = color
+            ET.SubElement(resources, "format", info)
+        return formats[key]
+
+    hdr = bool(project.get("hdr"))
+    sequence_format = fmt_id(width, height, fps, "9-18-9 (Rec. 2020 HLG)" if hdr else "1-1-1 (Rec. 709)")
+    assets = {}
+    used = {(clip.get("assetID") or "").lower() for clip in project["clips"]}
+    for asset in project["assets"]:
+        identifier = asset["id"].lower()
+        if identifier not in used:
+            continue
+        video = asset["kind"] in ("video", "image")
+        source_rate = Fraction(str(asset.get("fps") or fps)).limit_denominator(1001)
+        attributes = {"start": "0s"}
+        if video:
+            w, h = int(asset.get("width", 0)), int(asset.get("height", 0))
+            fmt = sequence_format if (w, h, source_rate) == (width, height, fps) else fmt_id(max(2, w), max(2, h), source_rate)
+            attributes.update(hasVideo="1", format=fmt)
+        if asset["kind"] == "audio" or asset.get("hasAudio"):
+            attributes.update(hasAudio="1", audioSources="1", audioChannels=str(asset.get("audioChannels") or 2),
+                              audioRate=str(asset.get("audioRate") or 48000))
+        play = Fraction(0) if asset["kind"] == "image" else Fraction(max(1, frame(asset["duration"], source_rate)), source_rate)
+        identifier_ref = f"r{len(resources) + 1}"
+        entry = ET.SubElement(resources, "asset", id=identifier_ref, name=fcp_text(asset["name"]),
+                              duration=fcp_time(play), **attributes)
+        ET.SubElement(entry, "media-rep", kind="original-media", src=fcp_media_uri(asset, directory))
+        assets[identifier] = (identifier_ref, asset, source_rate)
+
+    effect_ids = {}
+    used_effects = {clip["kind"] for clip in project["clips"]}
+    if any(clip.get("transitionIn") for clip in project["clips"]):
+        used_effects.add("transition")
+    for kind, (label, uid) in FCP_EFFECTS.items():
+        if kind in used_effects:
+            effect_ids[kind] = f"r{len(resources) + 1}"
+            ET.SubElement(resources, "effect", id=effect_ids[kind], name=label, uid=uid)
+
+    library = ET.SubElement(root, "library", colorProcessing="wide-hdr" if hdr else "standard")
+    event = ET.SubElement(library, "event", name=name)
+    document = ET.SubElement(event, "project", name=name)
+    sequence = ET.SubElement(document, "sequence", format=sequence_format, duration=time(duration),
+                             tcStart="0s", tcFormat="NDF", audioLayout="stereo", audioRate="48k")
+    spine = ET.SubElement(sequence, "spine")
+    video_tracks = {track["id"].lower(): (index, track) for index, track in enumerate(project["videoTracks"])}
+    audio_tracks = {track["id"].lower(): (index, track) for index, track in enumerate(project["audioTracks"])}
+    solo = any(track.get("solo") for track in project["audioTracks"])
+    linked, consumed = fcp_linked_audio(project["clips"])
+
+    def audio_enabled(track):
+        return not track.get("muted") and (not solo or track.get("solo"))
+
+    def emit(parent, clip, offset, span, lane=None):
+        options = dict(offset=time(offset), duration=time(span), start="0s")
+        if lane is not None:
+            options["lane"] = str(lane)
+        kind = clip["kind"]
+        _, track = (audio_tracks if kind == "audio" else video_tracks)[clip["trackID"].lower()]
+        enabled = audio_enabled(track) if kind == "audio" else not track.get("hidden")
+        if not enabled:
+            options["enabled"] = "0"
+        anchor = Fraction(0)
+        mix = clip if kind == "audio" else linked.get(clip["id"])
+        if kind == "text":
+            style = clip["text"]
+            content = fcp_text(style["string"])
+            node = ET.SubElement(parent, "title", ref=effect_ids["text"], name=content, **options)
+            style_id = "title-" + str(clip["id"])
+            text = ET.SubElement(node, "text")
+            ET.SubElement(text, "text-style", ref=style_id).text = content
+            definition = ET.SubElement(node, "text-style-def", id=style_id)
+            ET.SubElement(definition, "text-style", font=fcp_text(style.get("fontName") or "Helvetica"),
+                          fontSize=str(style["size"]), fontColor=" ".join(str(style["color"][c]) for c in "rgba"),
+                          bold="1" if style.get("bold") else "0", alignment="center")
+        elif kind == "solid":
+            node = ET.SubElement(parent, "video", ref=effect_ids["solid"], name="Solid", **options)
+            color = " ".join(str(clip["color"][c]) for c in "rgba")
+            ET.SubElement(node, "param", name="Color", key="9999/999166631/999166633/5/999166635", value=color)
+        else:
+            asset_ref, asset, source_rate = assets[clip["assetID"].lower()]
+            if kind != "image":
+                speed = playback_rate(clip.get("speed"))
+                if not (speed != 1 or clip.get("reversed") or clip.get("freeze") or clip_ramp(clip, speed)):
+                    anchor = Fraction(frame(clip["sourceStart"], source_rate), source_rate)
+                options["start"] = fcp_time(anchor)
+                options["srcEnable"] = ("audio" if kind == "audio" else "all" if mix else "video")
+                if mix is not None:
+                    options["audioRole"] = "dialogue"
+            tag = "video" if kind == "image" else "asset-clip"
+            node = ET.SubElement(parent, tag, ref=asset_ref, name=fcp_text(asset["name"]), **options)
+            if kind != "image":
+                fcp_media_map(node, clip, asset, Fraction(span, fps), fps, source_rate)
+        transform = clip.get("transform") if kind != "audio" else None
+        if transform:
+            x, y = float(transform.get("x", 0)), float(transform.get("y", 0))
+            scale = float(transform.get("scale", 1))
+            ET.SubElement(node, "adjust-transform", position=f"{100 * x * width / height:.8g} {-100 * y:.8g}",
+                          scale=f"{scale:.8g} {scale:.8g}")
+        if mix:
+            _, audio_track = audio_tracks[mix["trackID"].lower()]
+            gain = float(mix.get("gainDB", 0)) + float(audio_track.get("gainDB", 0))
+            if not audio_enabled(audio_track):
+                gain = -96
+            if gain:
+                ET.SubElement(node, "adjust-volume", amount=f"{gain:.8g}dB")
+        return node, anchor
+
+    segments = []
+    connected = []
+    cursor = 0
+    for clip in sorted(project["clips"], key=lambda item: item["start"]):
+        start, end = clip_times[clip["id"]]
+        end = max(start + 1, end)
+        kind = clip["kind"]
+        track_id = clip["trackID"].lower()
+        if kind == "audio":
+            if clip["id"] not in consumed:
+                connected.append((start, end, -(audio_tracks[track_id][0] + 1), clip))
+        elif video_tracks[track_id][0] != 0:
+            connected.append((start, end, video_tracks[track_id][0], clip))
+        else:
+            if start < cursor:
+                raise ValueError("Overlapping clips on the primary storyline")
+            if start > cursor:
+                segments.append((cursor, start, None))
+            segments.append((start, end, clip))
+            cursor = end
+            duration = max(duration, end)
+    if cursor < duration:
+        segments.append((cursor, duration, None))
+    sequence.set("duration", time(duration))
+    anchors = []
+    for start, end, clip in segments:
+        if clip is None:
+            item = ET.SubElement(spine, "gap", name="Gap", offset=time(start), duration=time(end - start), start="0s")
+            anchor = Fraction(0)
+        else:
+            transition = clip.get("transitionIn")
+            if transition and anchors and segments[len(anchors) - 1][2] is not None:
+                length = max(1, frame(transition["duration"], fps))
+                shift = Fraction(length, 2)
+                node = ET.SubElement(spine, "transition", name="Cross Dissolve", offset=time(max(0, start - shift)),
+                                     duration=time(length))
+                ET.SubElement(node, "filter-video", ref=effect_ids["transition"], name="Cross Dissolve")
+            item, anchor = emit(spine, clip, start, end - start)
+        anchors.append((start, item, anchor))
+
+    starts = [start for start, _, _ in anchors]
+    for start, end, lane, clip in sorted(connected, key=lambda item: (item[0], item[2])):
+        segment, node, anchor = anchors[bisect_right(starts, start) - 1]
+        emit(node, clip, (anchor * fps) + start - segment, end - start, lane)
+    for marker in sorted(project.get("markers") or (), key=lambda item: item["time"]):
+        at = min(duration - 1, frame(marker["time"], fps))
+        start, node, anchor = anchors[bisect_right(starts, at) - 1]
+        ET.SubElement(node, "marker", start=fcp_time(anchor + Fraction(at - start, fps)),
+                      duration=time(1), value=fcp_text(marker.get("name") or "Marker"))
+    return root
+
+
+def export_fcpxml(room, destination, title=None):
+    destination = destination.resolve()
+    if destination.suffix.lower() != ".fcpxml":
+        raise ValueError("Use the .fcpxml extension for Final Cut Pro XML")
+    if destination.exists():
+        raise ValueError(f"Output already exists: {destination}")
+    saved = read_room(room)
+    if saved["version"] != 1:
+        raise ValueError(f"Unsupported .room version: {saved['version']}")
+    root = fcpxml_document(saved["project"], room.parent, fcp_text(title or room.stem))
+    ET.indent(root)
+    with TemporaryDirectory(prefix="editroom-fcpxml-", dir=destination.parent) as working:
+        temporary = Path(working) / "project.fcpxml"
+        temporary.write_bytes(b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n'
+                              + ET.tostring(root, encoding="utf-8") + b"\n")
+        publish_new_file(temporary, destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("room", type=Path)
+    parser.add_argument("--export-fcpxml", type=Path, help="Export the editable timeline to Final Cut Pro XML")
+    parser.add_argument("--project-title", help="Project name for --export-fcpxml")
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
@@ -3778,6 +4054,8 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if args.project_title is not None and args.export_fcpxml is None:
+        parser.error("--project-title requires --export-fcpxml")
     if args.playback_levels and not args.playback_preview:
         parser.error("--playback-levels requires --playback-preview")
     if args.waveform_clip and not args.waveforms:
@@ -3871,6 +4149,9 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
+    if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
+                                         or operation is not None or args.measure_loudness or args.waveforms):
+        parser.error("FCPXML export requires a project without rendering, saving or editing")
     if (args.measure_loudness or args.waveforms) and (args.render is not None or saving or args.new
                                                       or args.workspace_copy is not None or operation is not None):
         parser.error("Audio analysis requires a project without rendering, saving or editing")
@@ -3896,6 +4177,10 @@ def main():
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
+        if args.export_fcpxml is not None:
+            export_fcpxml(room, args.export_fcpxml, args.project_title)
+            print(args.export_fcpxml)
+            return 0
         if args.waveforms:
             print(json.dumps(read_waveforms(room, args.waveform_clip, args.ffmpeg)))
             return 0

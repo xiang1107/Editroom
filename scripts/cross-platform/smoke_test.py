@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from fractions import Fraction
 from hashlib import sha256
 import math
 import struct
@@ -10,6 +11,7 @@ import sys
 import wave
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
+from xml.etree import ElementTree as ET
 
 from room_probe import find_tool
 
@@ -1973,6 +1975,72 @@ def verify_playback_meter(room, invocation, tool, melt=None):
             "Marked playback did not start its meter at the correct offset")
 
 
+def verify_fcpxml(room, invocation, tool):
+    command = invocation[:-1]
+    session = json.loads(room.read_text(encoding="utf-8"))
+    project = session["project"]
+    project.update(fps=30000 / 1001)
+    video, overlay, audio, muted = project["clips"]
+    shared = next(asset for asset in project["assets"] if asset["id"] == video["assetID"])
+    filepath = room.with_name("media & clips") / "linked & café.mp4"
+    ffmpeg(tool, "-i", str(room.parent / shared["relativePath"]), "-f", "lavfi", "-i", "sine=duration=2",
+           "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-shortest", str(filepath))
+    shared.update(hasAudio=True, path=str(filepath), relativePath=filepath.relative_to(room.parent).as_posix())
+    video.update(duration=1, sourceStart=0.25, linkID=uid("xml-link"), transform=dict(x=0.1, y=-0.2, scale=0.8))
+    audio.update(assetID=video["assetID"], start=video["start"], duration=video["duration"],
+                 sourceStart=video["sourceStart"], gainDB=-6, linkID=video["linkID"])
+    project["audioTracks"][1]["muted"] = True
+    title = dict(video, id=uid("xml-title"), start=1.5, duration=0.5, kind="text", assetID=None, linkID=None,
+                 text=dict(string="Here & there", fontName="Sans", bold=True, size=60, x=0.5, y=0.5,
+                           color=dict(r=1, g=1, b=1, a=1)),
+                 transitionIn=dict(kind="dissolve", duration=0.3), transform=None)
+    solid = dict(video, id=uid("xml-solid"), start=2, duration=0.5, kind="solid", assetID=None, linkID=None)
+    project["clips"].extend([title, solid])
+    project["markers"] = [dict(id=uid("xml-marker"), time=0.25, name="Introduction & café")]
+    source = room.with_name("fcpxml-source.room")
+    source.write_text(json.dumps(session), encoding="utf-8")
+
+    def export(source, output):
+        path = room.with_name(output)
+        subprocess.run([*command, str(source), "--export-fcpxml", str(path), "--project-title", "Cut & café"],
+                       check=True, capture_output=True)
+        return path, ET.parse(path).getroot()
+
+    output, xml = export(source, "portable-edit.fcpxml")
+    require(xml.get("version") == "1.10" and b"<!DOCTYPE fcpxml>" in output.read_bytes(),
+            "FCPXML version or document type is missing")
+    require(xml.find("resources/format").get("frameDuration") == "1001/30000s",
+            "The sequence lost its fractional frame rate")
+    require(xml.find("library/event/project").get("name") == "Cut & café" and
+            xml.find(".//gap/marker").get("value") == "Introduction & café",
+            "The project name or marker did not survive XML escaping")
+    require(any(rep.get("src") == filepath.as_uri() for rep in xml.findall("resources/asset/media-rep")),
+            "The source media link is incorrect")
+    spine = xml.find("library/event/project/sequence/spine")
+    require([item.tag for item in spine] == ["gap", "asset-clip", "transition", "title", "video", "gap"],
+            "Primary clips, generators and gaps did not form the correct spine")
+    bundled = spine[1]
+    require(bundled.get("srcEnable") == "all" and bundled.find("adjust-volume").get("amount") == "-6dB"
+            and bundled.find("adjust-transform").get("scale") == "0.8 0.8"
+            and bundled.find("./asset-clip[@lane='1']") is not None,
+            "Linked audio, static framing or the overlay lane was lost")
+    audio_only = xml.findall(".//asset-clip[@srcEnable='audio']")
+    require(len(audio_only) == 1 and audio_only[0].get("enabled") == "0" and audio_only[0].get("lane") == "-2",
+            "Linked audio was duplicated or detached audio played picture")
+    require(spine.find("title/text/text-style").text == "Here & there", "Title text was not transferred")
+
+    for source_name, target, reversed_ in (("ramp-applied.room", "ramp-edit.fcpxml", False),
+                                           ("ramp-reversed.room", "ramp-reverse-edit.fcpxml", True)):
+        _, ramped = export(room.with_name(source_name), target)
+        points = ramped.find(".//timeMap").findall("timept")
+        values = [Fraction(point.get("value")[:-1]) for point in points]
+        require(len(values) > 4 and values == sorted(values, reverse=reversed_),
+                "The speed ramp did not preserve its source time and playback direction")
+    before = output.read_bytes()
+    overwrite = subprocess.run([*command, str(source), "--export-fcpxml", str(output)], capture_output=True)
+    require(overwrite.returncode and output.read_bytes() == before, "FCPXML export overwrote an existing document")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3477,6 +3545,8 @@ def main():
         print("PASS: source waveform peaks, move cache, trim, reverse and speed ramps", flush=True)
         verify_playback_meter(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: stereo playback peaks, silence and marked meter alignment", flush=True)
+        verify_fcpxml(room, invocation, tool)
+        print("PASS: FCPXML timeline, media paths, connected clips, titles, markers and time maps", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
