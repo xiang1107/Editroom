@@ -2,6 +2,7 @@
 
 import argparse
 from bisect import bisect_right
+import colorsys
 from hashlib import sha256
 import json
 import math
@@ -160,6 +161,23 @@ GRADE_LIMITS = dict(exposure=2, contrast=50, saturation=100, temperature=50, tin
                     shadowsLevel=100, midtonesLevel=100, highlightsLevel=100)
 
 
+def grade_recipe(exposure=0, contrast=0, saturation=0, temperature=0, tint=0,
+                 shadows=(0, 0, 0), midtones=(0, 0, 0), highlights=(0, 0, 0)):
+    return (2 ** exposure, contrast * 0.012 + 1, saturation / 100 + 1,
+            temperature * 0.0024, tint * 0.002, shadows, midtones, highlights)
+
+
+SIMPLE_LOOKS = {
+    "Warm film": (grade_recipe(contrast=8, saturation=-8, temperature=18), (0.02, 0, -0.02), 0.03),
+    "Teal and orange": (grade_recipe(contrast=12, saturation=10, shadows=(-0.05, 0.01, 0.05),
+                                     highlights=(0.06, 0.01, -0.05)), (0, 0, 0), 0),
+    "Mono": (grade_recipe(contrast=14, saturation=-100), (0, 0, 0), 0),
+    "Cool night": (grade_recipe(exposure=-0.25, contrast=6, saturation=-15, temperature=-22), (0, 0, 0), 0),
+    "Faded": (grade_recipe(contrast=-18, saturation=-20), (0, 0, 0), 0.07),
+}
+BUILTIN_LOOKS = frozenset(SIMPLE_LOOKS) | {"Golden hour", "Film print", "Pastel", "Bleach bypass"}
+
+
 def grade_settings(grade):
     if grade is None:
         return None
@@ -168,8 +186,14 @@ def grade_settings(grade):
     off = grade.get("off", False)
     if not isinstance(off, bool):
         raise ValueError("Choose whether the color grade is enabled")
-    if grade.get("look") and not off:
-        raise ValueError("Color looks are not supported")
+    look = grade.get("look") or None
+    intensity = float(grade.get("lookIntensity", 1))
+    if not math.isfinite(intensity) or not 0 <= intensity <= 1:
+        raise ValueError("Look intensity must be between 0% and 100%")
+    if off or not intensity:
+        look = None
+    if look is not None and (not isinstance(look, str) or look not in BUILTIN_LOOKS):
+        raise ValueError("This renderer supports the built-in color looks")
     values = {key: float(grade.get(key, 0)) for key in GRADE_LIMITS}
     if any(not -limit <= values[key] <= limit for key, limit in GRADE_LIMITS.items()):
         raise ValueError("Color adjustments must be within their supported ranges")
@@ -186,10 +210,11 @@ def grade_settings(grade):
         level = values[tonal_range + "Level"] * 0.002
         offsets.append(tuple(math.cos(angle + turn) * magnitude + level
                              for turn in (0, -2 * math.pi / 3, 2 * math.pi / 3)))
-    if off or (not any(values.values()) and not any(channel for offset in offsets for channel in offset)):
+    if off or (look is None and not any(values.values()) and not any(channel for offset in offsets for channel in offset)):
         return None
-    return (2 ** values["exposure"], values["contrast"] * 0.012 + 1, values["saturation"] / 100 + 1,
-            values["temperature"] * 0.0024, values["tint"] * 0.002, *offsets)
+    user = grade_recipe(*(values[key] for key in ("exposure", "contrast", "saturation", "temperature", "tint")),
+                        *offsets)
+    return user, look, intensity if look else 0
 
 
 def color_luma(rgb):
@@ -197,19 +222,87 @@ def color_luma(rgb):
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
 
-def grade_color(rgb, settings):
+def grade_color(rgb, settings, lift=(0, 0, 0), fade=0):
     gain, contrast, saturation, temperature, tint, shadows, midtones, highlights = settings
     red, green, blue = rgb
     exposed = (red * gain + temperature, green * gain - tint, blue * gain - temperature)
     luma = min(1, max(0, color_luma(exposed)))
     middle = 4 * luma * (1 - luma)
-    adjusted = tuple((channel + shadow * (1 - luma) + mid * middle + high * luma - 0.5) * contrast + 0.5
-                     for channel, shadow, mid, high in zip(exposed, shadows, midtones, highlights))
+    adjusted = tuple((channel + shadow * (1 - luma) + mid * middle + high * luma + raise_level - 0.5)
+                     * contrast + 0.5
+                     for channel, shadow, mid, high, raise_level in zip(exposed, shadows, midtones, highlights, lift))
+    if fade:
+        adjusted = tuple(channel * (1 - fade) + fade for channel in adjusted)
     luma = color_luma(adjusted)
-    return tuple(min(1, max(0, luma + (channel - luma) * saturation)) for channel in adjusted)
+    return tuple(luma + (channel - luma) * saturation for channel in adjusted)
+
+
+def unit(value):
+    return min(1, max(0, value))
+
+
+def tint_rgb(rgb, tint, amount=1):
+    return tuple(unit(channel + shift * amount) for channel, shift in zip(rgb, tint))
+
+
+def split_tone(rgb, shadows, highlights):
+    luma = unit(color_luma(rgb))
+    return tint_rgb(tint_rgb(rgb, shadows, (1 - luma) ** 2), highlights, luma ** 2)
+
+
+def look_contrast(rgb, strength):
+    def adjust(value):
+        x = unit(value)
+        return unit(x + strength * (x * x * (3 - 2 * x) - x) * 2)
+    return tuple(adjust(value) for value in rgb)
+
+
+def look_saturation(rgb, strength):
+    luma = color_luma(rgb)
+    return tuple(unit(luma + strength * (value - luma)) for value in rgb)
+
+
+def hue_band(rgb, center, width, shift, saturation, value=1):
+    hue, chroma, brightness = colorsys.rgb_to_hsv(*rgb)
+    hue *= 360
+    distance = abs((hue - center + 180) % 360 - 180)
+    if distance >= width:
+        return rgb
+    weight = (0.5 + 0.5 * math.cos(distance / width * math.pi)) * min(1, chroma * 2.5)
+    hue = (hue + shift * weight) % 360
+    return colorsys.hsv_to_rgb(hue / 360, unit(chroma * (1 + (saturation - 1) * weight)),
+                               unit(brightness * (1 + (value - 1) * weight)))
+
+
+def builtin_look(rgb, name):
+    if name in SIMPLE_LOOKS:
+        return grade_color(rgb, *SIMPLE_LOOKS[name])
+    if name == "Golden hour":
+        color = split_tone(rgb, (-0.012, 0, 0.03), (0.085, 0.04, -0.06))
+        return look_saturation(look_contrast(color, 0.08), 1.08)
+    if name == "Bleach bypass":
+        color = look_saturation(rgb, 0.42)
+        return tint_rgb(look_contrast(color, 0.42), (-0.01, 0, 0.008))
+    if name == "Pastel":
+        color = look_contrast(tuple(value ** 0.8 for value in rgb), -0.36)
+        color = tuple(0.14 + 0.86 * value for value in color)
+        color = split_tone(color, (0.03, 0, 0.05), (0.01, 0, 0.012))
+        return look_saturation(color, 0.8)
+    if name == "Film print":
+        color = tint_rgb(rgb, (0.1260, 0.0872, 0.1130))
+        color = tuple(value ** 0.9273 for value in color)
+        color = hue_band(color, 28, 22, 4.3723, 1.1754)
+        color = hue_band(color, 110, 60, -6.7912, 0.8993)
+        color = hue_band(color, 210, 45, -3.0058, 1.0943)
+        color = split_tone(color, (-0.2338, -0.1982, -0.2908), (-0.1016, -0.0275, -0.0710))
+        color = look_saturation(look_contrast(color, 0.1846), 0.8248)
+        color = hue_band(color, 356, 20, 0, 1.0324, 1.0304)
+        return tuple(0.035 + 0.965 * value for value in color)
+    raise ValueError("Unknown built-in look")
 
 
 def write_grade_cube(path, settings):
+    user, look, intensity = settings
     size = 32
     samples = [value / (size - 1) for value in range(size)]
     with path.open("w", encoding="ascii", newline="\n") as lut:
@@ -217,8 +310,12 @@ def write_grade_cube(path, settings):
         for blue in samples:
             for green in samples:
                 for red in samples:
-                    rgb = grade_color((red, green, blue), settings)
-                    lut.write("{:.8f} {:.8f} {:.8f}\n".format(*rgb))
+                    rgb = (red, green, blue)
+                    if look:
+                        styled = builtin_look(rgb, look)
+                        rgb = tuple(source + (target - source) * intensity for source, target in zip(rgb, styled))
+                    graded = tuple(unit(value) for value in grade_color(rgb, user))
+                    lut.write("{:.8f} {:.8f} {:.8f}\n".format(*graded))
 
 
 FRAMING_MOTIONS = ("zoom", "xMove", "yMove")

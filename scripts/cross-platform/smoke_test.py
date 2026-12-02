@@ -945,6 +945,63 @@ def verify_grade(room, invocation, tool, melt=None):
             f"Grade changed the still image's alpha channel: {tuple(mix)} over red, {tuple(bare)} over black")
 
 
+def verify_builtin_looks(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    document = json.loads(room.read_text(encoding="utf-8"))
+    clip = document["project"]["clips"][0]
+    solid = dict(clip, kind="solid", assetID=None, color=dict(r=0.45, g=0.45, b=0.45, a=1))
+    document["project"]["clips"] = [solid]
+    neutral = room.with_name("look-neutral.room")
+    neutral.write_text(json.dumps(document), encoding="utf-8")
+
+    def update(source, name, grade):
+        output = room.with_name(name + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--selected-clip", clip["id"], "--clip-grade", json.dumps(grade),
+             "--save-copy", str(output)], encoding="utf-8"))
+        require(plan["focusClip"] == clip["id"], "Setting a look moved selection")
+        return output
+
+    names = ("Warm film", "Golden hour", "Film print", "Teal and orange", "Pastel",
+             "Bleach bypass", "Mono", "Cool night", "Faded")
+    variants = {}
+    for index, name in enumerate(names):
+        grade = dict(look=name, lookIntensity=1)
+        variant = update(neutral, f"look-{index}", grade)
+        variants[name] = variant
+        require(json.loads(variant.read_text(encoding="utf-8"))["project"]["clips"] == [dict(solid, grade=grade)],
+                f"Look {name} did not round-trip in the project")
+    half = update(neutral, "look-half", dict(look="Warm film", lookIntensity=0.5))
+    off = update(neutral, "look-zero", dict(look="Warm film", lookIntensity=0))
+    mono = update(room, "look-mono", dict(look="Mono", lookIntensity=1))
+    warmer_mono = update(mono, "look-mono-grade", dict(temperature=40))
+
+    if melt is None:
+        return
+
+    def sample(project, label):
+        output = room.with_name(label + ".png")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--frame", "22"],
+                       check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    base = sample(neutral, "look-neutral-frame")
+    warm = sample(variants["Warm film"], "look-warm-frame")
+    cool = sample(variants["Cool night"], "look-cool-frame")
+    partial = sample(half, "look-half-frame")
+    require(warm[0] > partial[0] > base[0] and warm[0] - warm[2] > 20
+            and cool[2] - cool[0] > 15 and sample(off, "look-zero-frame") == base,
+            "Look intensity or color direction does not match the built-in recipe")
+    print_frame = sample(variants["Film print"], "look-print-frame")
+    require(len(print_frame) == 3 and sum(abs(a - b) for a, b in zip(print_frame, base)) > 30,
+            "Film print rendered as the original image")
+    monochrome = sample(mono, "look-mono-frame")
+    tinted = sample(warmer_mono, "look-mono-grade-frame")
+    require(max(monochrome) - min(monochrome) <= 5 and tinted[0] - tinted[2] > 20,
+            "The look was not applied before the clip's color adjustments")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2416,6 +2473,8 @@ def main():
         print("PASS: eased left-to-right wipe, shifted framing, linked audio and marked exports", flush=True)
         verify_grade(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: clip correction, tonal wheels, bypass, alpha and marked export", flush=True)
+        verify_builtin_looks(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: portable built-in looks, legacy Faded, intensity and correction order", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

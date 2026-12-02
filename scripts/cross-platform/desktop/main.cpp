@@ -1003,6 +1003,32 @@ private:
         enabled->setObjectName("gradeEnabled");
         enabled->setChecked(!existing.value("off").toBool());
         layout->addRow(enabled);
+        auto *look = new QComboBox;
+        look->setObjectName("gradeLook");
+        look->addItem(tr("None"), QString{});
+        look->addItem(tr("Warm film"), "Warm film");
+        look->addItem(tr("Golden hour"), "Golden hour");
+        look->addItem(tr("Film print"), "Film print");
+        look->addItem(tr("Teal and orange"), "Teal and orange");
+        look->addItem(tr("Pastel"), "Pastel");
+        look->addItem(tr("Bleach bypass"), "Bleach bypass");
+        look->addItem(tr("Mono"), "Mono");
+        look->addItem(tr("Cool night"), "Cool night");
+        const auto activeLook = existing.value("look").toString();
+        if (!activeLook.isEmpty() && look->findData(activeLook) < 0)
+            look->addItem(QFileInfo(activeLook).completeBaseName(), activeLook);
+        look->setCurrentIndex(std::max(0, look->findData(activeLook)));
+        layout->addRow(tr("Look"), look);
+        auto *intensity = new QDoubleSpinBox;
+        intensity->setObjectName("gradeLookIntensity");
+        intensity->setDecimals(1);
+        intensity->setRange(0, 100);
+        intensity->setSuffix("%");
+        intensity->setValue(100 * existing.value("lookIntensity").toDouble(1));
+        const auto refreshLook = [=] { intensity->setEnabled(!look->currentData().toString().isEmpty()); };
+        connect(look, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, refreshLook);
+        refreshLook();
+        layout->addRow(tr("Look intensity"), intensity);
 
         std::vector<std::pair<QString, QDoubleSpinBox *>> numbers;
         const auto valueField = [&](const QString &key, double limit, int decimals = 1) {
@@ -1065,6 +1091,8 @@ private:
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Reset);
         layout->addRow(buttons);
         connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            look->setCurrentIndex(0);
+            intensity->setValue(100);
             for (const auto &field : numbers) field.second->setValue(0);
             for (const auto &wheel : wheels) {
                 values[wheel.first] = QJsonObject{{"x", 0}, {"y", 0}};
@@ -1075,6 +1103,9 @@ private:
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         if (dialog.exec() != QDialog::Accepted) return;
         values["off"] = !enabled->isChecked();
+        const auto lookName = look->currentData().toString();
+        values["look"] = lookName.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(lookName);
+        values["lookIntensity"] = intensity->value() / 100;
         for (const auto &field : numbers) values[field.first] = field.second->value();
         const auto json = QString::fromUtf8(QJsonDocument(values).toJson(QJsonDocument::Compact));
         applyTimelineEdit({"--clip-grade", json, "--selected-clip", id});
