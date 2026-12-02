@@ -1,6 +1,7 @@
 """Read and render a basic Editroom timeline with MLT's melt command."""
 
 import argparse
+from array import array
 from bisect import bisect_right
 import colorsys
 from hashlib import sha256
@@ -178,7 +179,63 @@ SIMPLE_LOOKS = {
 BUILTIN_LOOKS = frozenset(SIMPLE_LOOKS) | {"Golden hour", "Film print", "Pastel", "Bleach bypass"}
 
 
-def grade_settings(grade):
+def grade_lut_location(grade, folder, *, include_missing=False):
+    look = grade.get("look")
+    if not isinstance(look, str) or not look or look in BUILTIN_LOOKS:
+        return None
+    entry = {"path": look, "relativePath": grade.get("lookRelativePath") or look}
+    location = media_location(entry, folder)
+    if location is None and include_missing:
+        location = relative_media(entry, folder)
+    return location
+
+
+def read_cube(path):
+    size = None
+    samples = array("f")
+    # Latin-1 keeps ASCII keywords and numbers intact even in files with legacy comments.
+    with path.open(encoding="latin-1") as cube:
+        for number, line in enumerate(cube, 1):
+            if number == 1:
+                line = line.removeprefix("\xef\xbb\xbf")
+            parts = line.partition("#")[0].split()
+            if not parts:
+                continue
+            if parts[0] == "LUT_3D_SIZE":
+                try:
+                    size = int(parts[1]) if size is None and len(parts) == 2 else 0
+                except ValueError:
+                    size = 0
+                if not 2 <= size <= 256:
+                    raise ValueError(f"{path.name}: LUT_3D_SIZE must be between 2 and 256")
+            elif len(parts) == 3:
+                try:
+                    rgb = tuple(float(part) for part in parts)
+                except ValueError:
+                    continue
+                if not all(math.isfinite(channel) and abs(channel) < 3.4e38 for channel in rgb):
+                    raise ValueError(f"{path.name}: invalid sample on line {number}")
+                if len(samples) >= 3 * (size or 256) ** 3:
+                    raise ValueError(f"{path.name}: too many samples")
+                samples.extend(rgb)
+    if size is None or len(samples) != 3 * size ** 3:
+        raise ValueError(f"{path.name}: the number of RGB samples must match LUT_3D_SIZE")
+    return size, samples
+
+
+def sample_cube(rgb, size, samples):
+    red, green, blue = (unit(value) * (size - 1) for value in rgb)
+    r, g, b = (min(size - 2, int(value)) for value in (red, green, blue))
+    fr, fg, fb = red - r, green - g, blue - b
+    start = 3 * ((b * size + g) * size + r)
+    row, layer = 3 * size, 3 * size ** 2
+    corners = (0, 3, row, row + 3, layer, layer + 3, layer + row, layer + row + 3)
+    weights = tuple(wb * wg * wr for wb in (1 - fb, fb) for wg in (1 - fg, fg) for wr in (1 - fr, fr))
+    return tuple(sum(samples[start + offset + channel] * weight for offset, weight in zip(corners, weights))
+                 for channel in range(3))
+
+
+def grade_settings(grade, folder):
     if grade is None:
         return None
     if not isinstance(grade, dict):
@@ -192,8 +249,12 @@ def grade_settings(grade):
         raise ValueError("Look intensity must be between 0% and 100%")
     if off or not intensity:
         look = None
-    if look is not None and (not isinstance(look, str) or look not in BUILTIN_LOOKS):
-        raise ValueError("This renderer supports the built-in color looks")
+    if look is not None:
+        if not isinstance(look, str):
+            raise ValueError("Choose a built-in look or a .cube file")
+        if look not in BUILTIN_LOOKS:
+            location = grade_lut_location(grade, folder)
+            look = str(location) if location else None
     values = {key: float(grade.get(key, 0)) for key in GRADE_LIMITS}
     if any(not -limit <= values[key] <= limit for key, limit in GRADE_LIMITS.items()):
         raise ValueError("Color adjustments must be within their supported ranges")
@@ -303,6 +364,7 @@ def builtin_look(rgb, name):
 
 def write_grade_cube(path, settings):
     user, look, intensity = settings
+    external = read_cube(Path(look)) if look and look not in BUILTIN_LOOKS else None
     size = 32
     samples = [value / (size - 1) for value in range(size)]
     with path.open("w", encoding="ascii", newline="\n") as lut:
@@ -312,7 +374,7 @@ def write_grade_cube(path, settings):
                 for red in samples:
                     rgb = (red, green, blue)
                     if look:
-                        styled = builtin_look(rgb, look)
+                        styled = sample_cube(rgb, *external) if external else builtin_look(rgb, look)
                         rgb = tuple(source + (target - source) * intensity for source, target in zip(rgb, styled))
                     graded = tuple(unit(value) for value in grade_color(rgb, user))
                     lut.write("{:.8f} {:.8f} {:.8f}\n".format(*graded))
@@ -599,7 +661,7 @@ def load_timeline(room, saved=None):
         if not enabled or start == end:
             continue
         speed = validate_clip(clip, kind)
-        grade = grade_settings(clip.get("grade"))
+        grade = grade_settings(clip.get("grade"), room.parent)
         if grade and kind != "video":
             raise ValueError(f"Clip {clip['id']} cannot use a color grade")
         transform = clip.get("transform") or {}
@@ -748,6 +810,17 @@ def rebase_media(project, original_dir, destination_dir):
                 entry.pop("relativePath", None)
             else:
                 entry["relativePath"] = Path(relative).as_posix()
+
+    for clip in project["clips"]:
+        grade = clip.get("grade")
+        location = grade_lut_location(grade, original_dir, include_missing=True) if grade else None
+        if location is None:
+            continue
+        grade["look"] = str(location)
+        try:
+            grade["lookRelativePath"] = Path(os.path.relpath(location, destination_dir)).as_posix()
+        except ValueError:
+            grade.pop("lookRelativePath", None)
 
     if project.get("hiddenMedia"):
         moved.sort(key=lambda pair: len(pair[0]), reverse=True)
@@ -1008,8 +1081,17 @@ def clip_grade_copy(room, destination, clip_id, value):
     updates = json.loads(value)
     if not isinstance(updates, dict):
         raise ValueError("Clip grade must be an object")
-    grade = dict(clip.get("grade") or {}, **updates)
-    grade_settings(grade)
+    previous = clip.get("grade") or {}
+    grade = dict(previous, **updates)
+    if grade.get("look") != previous.get("look"):
+        grade.pop("lookRelativePath", None)
+        look = grade.get("look")
+        if isinstance(look, str) and look and look not in BUILTIN_LOOKS:
+            location = grade_lut_location(grade, room.parent)
+            if location is None:
+                raise ValueError("Choose an existing .cube file")
+            read_cube(location)
+    grade_settings(grade, room.parent)
     clip["grade"] = grade
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
@@ -1449,11 +1531,11 @@ def paste_copy(room, destination, source_room, selected_clip, position, same_pro
         raise ValueError("The clipboard requires a version 1 project")
     source = source_saved["project"]
     project = saved["project"]
+    rebase_media(source, source_room.parent, room.parent)
     originals = selected_group(source, selected_clip)
     first = min(Fraction(str(clip["start"])) for clip in originals)
     copies = placed_clips(originals, position / fps - first)
     tracks = clipboard_tracks(project, source, copies, same_project)
-    rebase_media(source, source_room.parent, room.parent)
     assets = clipboard_assets(project, source, copies, room.parent)
     for clip in copies:
         clip["trackID"] = tracks[clip["trackID"].lower()]

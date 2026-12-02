@@ -1002,6 +1002,84 @@ def verify_builtin_looks(room, invocation, tool, melt=None):
             "The look was not applied before the clip's color adjustments")
 
 
+def verify_custom_lut(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    project = json.loads(room.read_text(encoding="utf-8"))
+    clip = project["project"]["clips"][0]
+    project["project"]["clips"] = [
+        dict(clip, kind="solid", assetID=None, color=dict(r=0.15, g=0.45, b=0.85, a=1))
+    ]
+    source = room.with_name("lut-original")
+    source.mkdir()
+    original = source / "original.room"
+    original.write_text(json.dumps(project), encoding="utf-8")
+    cube = source / "Swap channels.cube"
+    cube.write_text('# © example\nTITLE "Swapped"\nDOMAIN_MIN 0 0 0\nLUT_3D_SIZE\t2 # red fastest\n'
+                    + "".join(f"{blue} {green} {red}\n" for blue in range(2) for green in range(2)
+                              for red in range(2)), encoding="latin-1")
+    malformed = source / "Incomplete.cube"
+    malformed.write_text("LUT_3D_SIZE 2\n1 1 1\n", encoding="ascii")
+    for path, error in ((source / "absent.cube", "existing .cube"), (malformed, "RGB samples")):
+        rejected = subprocess.run(
+            [*command, str(original), "--selected-clip", clip["id"], "--clip-grade", json.dumps(dict(look=str(path))),
+             "--save-copy", str(source / "rejected.room")], capture_output=True, text=True)
+        require(rejected.returncode != 0 and error in rejected.stderr and not (source / "rejected.room").exists(),
+                "Invalid LUT created a project or failed without an explanation")
+
+    def update(project, output, **grade):
+        subprocess.run([*command, str(project), "--selected-clip", clip["id"], "--clip-grade", json.dumps(grade),
+                        "--save-copy", str(output)], capture_output=True, check=True)
+
+    graded = source / "graded.room"
+    update(original, graded, look=str(cube), lookIntensity=1)
+    half = source / "half.room"
+    update(graded, half, lookIntensity=0.5)
+    changed = source / "changed.room"
+    update(graded, changed, look="Film print")
+    cleared_grade = json.loads(changed.read_text(encoding="utf-8"))["project"]["clips"][0]["grade"]
+    require("lookRelativePath" not in cleared_grade and cleared_grade["look"] == "Film print",
+            "Changing to a built-in look kept the old file reference")
+
+    destination = room.with_name("lut-save-as")
+    destination.mkdir()
+    saved = destination / "saved.room"
+    subprocess.run([*command, str(graded), "--copy-project", str(saved)], check=True, capture_output=True)
+    saved_grade = json.loads(saved.read_text(encoding="utf-8"))["project"]["clips"][0]["grade"]
+    require(saved_grade == dict(look=str(cube), lookRelativePath="../lut-original/Swap channels.cube",
+                                lookIntensity=1), "Save As lost the relative LUT path")
+
+    pasted = destination / "pasted.room"
+    blank = destination / "blank.room"
+    subprocess.run([*command, str(blank), "--new"], capture_output=True, check=True)
+    subprocess.run([*command, str(blank), "--paste-clips", "0", str(graded), clip["id"], "other",
+                    "--save-copy", str(pasted)], capture_output=True, check=True)
+    pasted_grade = json.loads(pasted.read_text(encoding="utf-8"))["project"]["clips"][0]["grade"]
+    require(pasted_grade == saved_grade, "Cross-project paste changed the LUT reference")
+
+    relocated = room.with_name("lut-relocated")
+    relocated.mkdir()
+    new_source = source.rename(relocated / source.name)
+    new_destination = destination.rename(relocated / destination.name)
+
+    if melt is None:
+        return
+
+    def sample(project, output):
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--frame", "22"], check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    base = sample(new_source / original.name, relocated / "original.png")
+    swapped = sample(new_destination / saved.name, relocated / "swapped.png")
+    partial = sample(new_source / half.name, relocated / "half.png")
+    require(base[2] - base[0] > 140 and swapped[0] - swapped[2] > 140
+            and abs(swapped[1] - base[1]) < 10 and abs(partial[2] - partial[0]) < 10,
+            "The relocated .cube did not interpolate and blend red and blue correctly")
+    (new_source / cube.name).rename(new_source / "offline.cube")
+    require(sample(new_destination / saved.name, relocated / "offline.png") == base,
+            "A missing LUT blocked or changed the original image")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2475,6 +2553,8 @@ def main():
         print("PASS: clip correction, tonal wheels, bypass, alpha and marked export", flush=True)
         verify_builtin_looks(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: portable built-in looks, legacy Faded, intensity and correction order", flush=True)
+        verify_custom_lut(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: custom LUT parsing, interpolation, intensity, move, Save As, paste and offline fallback", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

@@ -1018,7 +1018,20 @@ private:
         if (!activeLook.isEmpty() && look->findData(activeLook) < 0)
             look->addItem(QFileInfo(activeLook).completeBaseName(), activeLook);
         look->setCurrentIndex(std::max(0, look->findData(activeLook)));
-        layout->addRow(tr("Look"), look);
+        auto *lookRow = new QHBoxLayout;
+        lookRow->addWidget(look, 1);
+        auto *browse = new QPushButton(tr("Load LUT…"));
+        browse->setObjectName("loadGradeLut");
+        lookRow->addWidget(browse);
+        layout->addRow(tr("Look"), lookRow);
+        connect(browse, &QPushButton::clicked, &dialog, [&dialog, look] {
+            const auto filename = QFileDialog::getOpenFileName(&dialog, tr("Load color lookup table"), {},
+                                                                tr("3D lookup tables (*.cube)"));
+            if (filename.isEmpty()) return;
+            const auto index = look->findData(filename);
+            if (index < 0) look->addItem(QFileInfo(filename).completeBaseName(), filename);
+            look->setCurrentIndex(index < 0 ? look->count() - 1 : index);
+        });
         auto *intensity = new QDoubleSpinBox;
         intensity->setObjectName("gradeLookIntensity");
         intensity->setDecimals(1);
