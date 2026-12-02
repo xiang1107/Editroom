@@ -1259,8 +1259,11 @@ def load_timeline(room, saved=None):
     if saved["version"] != 1:
         raise ValueError(f"Unsupported .room version: {saved['version']}")
     project = saved["project"]
-    if project.get("hdr"):
-        raise ValueError("The renderer currently supports SDR timelines")
+    hdr = project.get("hdr", False)
+    if hdr is None:
+        hdr = False
+    if not isinstance(hdr, bool):
+        raise ValueError("Choose a valid sequence color mode")
     captions = project.get("captions")
     if captions is not None and (not isinstance(captions, dict) or not isinstance(captions.get("hidden", False), bool)):
         raise ValueError("Caption track must have a valid visibility setting")
@@ -1530,7 +1533,7 @@ def load_timeline(room, saved=None):
     markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
                     tint=marker.get("tint", "yellow"))
                for marker in sorted(project.get("markers") or [], key=lambda marker: marker["time"])]
-    return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks, markers=markers,
+    return dict(width=width, height=height, fps=str(fps), hdr=hdr, frames=length, tracks=active_tracks, markers=markers,
                 composite=composite, captions=captions, captionSegments=segments, captionTexts=caption_texts,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
                 offlineClips=offline_clips, **points)
@@ -1703,6 +1706,13 @@ def sequence_copy(room, destination, width=None, height=None, rate=None, *, sele
     if fps <= 0 or not math.isfinite(fps):
         raise ValueError("Enter a finite, positive frame rate")
     project.update(width=width, height=height, fps=fps, settingsLocked=True)
+    return write_project_copy(saved, room, destination)
+
+
+def sequence_color_copy(room, destination, mode):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    saved["project"]["hdr"] = mode == "hlg"
     return write_project_copy(saved, room, destination)
 
 
@@ -2810,19 +2820,27 @@ def rec709_signal(value):
     return 4.5 * value if value < 0.018 else 1.099 * value ** 0.45 - 0.099
 
 
-def make_source_color_lut(mode, destination):
-    matrix = APPLE_WIDE_TO_709 if mode == "apple-log-2" else BT2020_TO_709
+def make_source_color_lut(mode, destination, target):
+    if target == "hlg":
+        matrix = (REC709_TO_BT2020 if mode == "sdr" else APPLE_WIDE_TO_BT2020 if mode == "apple-log-2"
+                  else ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+    else:
+        matrix = APPLE_WIDE_TO_709 if mode == "apple-log-2" else BT2020_TO_709
     hdr = mode in ("hlg", "pq")
     knee = 0.85 if hdr else 0.9
     size = 64
     # Match the SDR normalization curves and highlight shoulder of the original Editroom.
-    levels = [linear_source_value(i / (size - 1), mode) for i in range(size)]
+    levels = [rec709_linear(i / (size - 1)) if mode == "sdr" else linear_source_value(i / (size - 1), mode)
+              for i in range(size)]
     with destination.open("w", encoding="ascii", newline="\n") as cube:
         cube.write(f"LUT_3D_SIZE {size}\n")
         for blue in levels:
             for green in levels:
                 for red in levels:
                     converted = [max(0, x * red + y * green + z * blue) for x, y, z in matrix]
+                    if target == "hlg":
+                        cube.write("{:.8f} {:.8f} {:.8f}\n".format(*(hlg_signal(value) for value in converted)))
+                        continue
                     if hdr:
                         light = sum(component * weight for component, weight in zip(converted, (0.2126, 0.7152, 0.0722)))
                         if light > 1e-6:
@@ -2833,6 +2851,51 @@ def make_source_color_lut(mode, destination):
                         scale = (knee + (1 - knee) * -math.expm1(-(peak - knee) / (1 - knee))) / peak
                         converted = [value * scale for value in converted]
                     cube.write("{:.8f} {:.8f} {:.8f}\n".format(*(rec709_signal(value) for value in converted)))
+
+
+REC709_TO_BT2020 = ((0.6274038959, 0.3292830384, 0.0433130657),
+                   (0.0690972893, 0.9195403951, 0.0113623156),
+                   (0.0163914389, 0.0880133079, 0.8955952532))
+APPLE_WIDE_TO_BT2020 = ((1.0281009382, 0.0989788177, -0.1270797558),
+                       (0.0025203419, 1.1708496434, -0.1733699856),
+                       (-0.0220875732, -0.0640503834, 1.0861379566))
+
+
+def rec709_linear(value):
+    return value / 4.5 if value < 0.081 else ((value + 0.099) / 1.099) ** (1 / 0.45)
+
+
+def hlg_signal(linear):
+    scene = max(0.0, linear) * 0.2647
+    if scene <= 1 / 12:
+        return math.sqrt(3 * scene)
+    return min(1.0, 0.17883277 * math.log(12 * scene - 0.28466892) + 0.55991073)
+
+
+def hlg_graphic_color(color):
+    values = [rec709_linear(float(color[key])) for key in "rgb"]
+    channels = [hlg_signal(sum(component * coefficient for component, coefficient in zip(values, row)))
+                for row in REC709_TO_BT2020]
+    return dict(zip("rgba", [*channels, color["a"]]))
+
+
+def hlg_graphic(style):
+    converted = dict(style, color=hlg_graphic_color(style["color"]))
+    for key in ("outline", "shadow"):
+        effect = style.get(key)
+        if effect and effect.get("on"):
+            converted[key] = dict(effect, color=hlg_graphic_color(effect["color"]))
+    return converted
+
+
+def hlg_caption_segments(segments):
+    result = []
+    for segment in segments:
+        caption = segment["caption"]
+        settings = caption["style"]
+        mapped = {key: hlg_graphic_color(settings[key]) for key in CAPTION_COLORS}
+        result.append(dict(segment, caption=dict(caption, style=dict(settings, **mapped))))
+    return result
 
 
 def color_cache_directory():
@@ -2867,21 +2930,25 @@ def with_color_cache_file(cache, name, produce):
     return path
 
 
-def source_color_normalized(source, settings, ffmpeg, cache):
+def source_color_normalized(source, settings, ffmpeg, cache, target):
     mode = settings["mode"]
-    key = color_key(source, settings)
+    key = color_key(source, [target, settings])
 
     def make_proxy(destination):
-        cube = with_color_cache_file(cache, f"sdr-{mode}-v1.cube", lambda path: make_source_color_lut(mode, path))
+        cube = with_color_cache_file(cache, f"{target}-{mode}-v1.cube",
+                                     lambda path: make_source_color_lut(mode, path, target))
         # Run against a fixed, relative LUT path to avoid escaping Windows drive-letter paths in the filter.
         alpha = settings.get("alpha")
         rgb, output = ("gbrap16le", "yuva444p10le") if alpha else ("gbrp16le", "yuv444p10le")
-        matrix = settings.get("matrix") or "bt2020"
+        matrix = settings.get("matrix") or ("bt709" if mode == "sdr" else "bt2020")
         range_name = settings.get("range") or "auto"
+        space, primaries, transfer = ("bt2020", "bt2020", "arib-std-b67") if target == "hlg" else (
+            "bt709", "bt709", "bt709")
+        signal_matrix = "bt2020nc" if target == "hlg" else "bt709"
         filters = (f"scale=in_color_matrix={matrix}:in_range={range_name}:out_range=full,format={rgb},"
                    f"lut3d=file={cube.name}:interp=tetrahedral,"
-                   f"scale=out_color_matrix=bt709:out_range=limited,format={output},"
-                   "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+                   f"scale=out_color_matrix={space}:out_range=limited,format={output},"
+                   f"setparams=range=limited:color_primaries={primaries}:color_trc={transfer}:colorspace={signal_matrix}")
         command = [find_tool(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-copyts",
                    "-start_at_zero", "-i", str(source), "-map", f"0:{settings['stream']}", "-map_metadata", "-1",
                    "-an", "-sn", "-dn", "-filter_threads", "2", "-vf", filters, "-fps_mode", "passthrough",
@@ -2890,21 +2957,27 @@ def source_color_normalized(source, settings, ffmpeg, cache):
         if result.returncode:
             raise ValueError(f"Could not normalize the source colors of {source.name}: {process_details(result)}")
 
-    return with_color_cache_file(cache, f"sdr-{key}.mkv", make_proxy)
+    return with_color_cache_file(cache, f"{target}-{key}.mkv", make_proxy)
 
 
-def prepare_sdr_sources(timeline, ffmpeg, ffprobe, seek_frame=None):
+def prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame=None, *, hdr=False):
     cache = color_cache_directory()
     prepared = {}
+    target = "hlg" if hdr else "sdr"
 
     def normalize(clip):
+        if hdr and clip.get("still"):
+            source = Path(clip["path"])
+            settings = dict(mode="sdr", matrix="bt709", range="full", alpha=True, stream=0)
+            converted = source_color_normalized(source, settings, ffmpeg, cache, target)
+            return dict(clip, path=str(converted), frozenFrame=0)
         if "sourceColorMode" not in clip:
             return clip
         if seek_frame is not None and not clip["start"] <= seek_frame < clip["end"]:
             return clip
         source = Path(clip["path"])
         override = clip["sourceColorMode"]
-        if override == "sdr":
+        if not hdr and override == "sdr":
             return clip
         key = source, override
         if key not in prepared:
@@ -2917,10 +2990,10 @@ def prepare_sdr_sources(timeline, ffmpeg, ffprobe, seek_frame=None):
                 if known is None:
                     raise ValueError(f"No video color metadata was found in {source.name}")
             settings = dict(known, mode=override) if override != "auto" else known
-            if settings["mode"] == "sdr":
-                prepared[key] = clip["path"]
-            else:
-                prepared[key] = str(source_color_normalized(source, settings, ffmpeg, cache))
+            passthrough = (not hdr and settings["mode"] == "sdr") or (
+                hdr and settings["mode"] == known["mode"] == "hlg" and known.get("matrix") == "bt2020")
+            prepared[key] = clip["path"] if passthrough else str(
+                source_color_normalized(source, settings, ffmpeg, cache, target))
         return dict(clip, path=prepared[key])
 
     return dict(timeline, tracks=[dict(track, clips=[normalize(clip) for clip in track["clips"]])
@@ -3801,8 +3874,8 @@ def framing_at(clip, time):
     return scale, x, y
 
 
-def track_geometry(clips, width, height, fps):
-    default = f"0/0:{width}x{height}:100"
+def track_geometry(clips, width, height, fps, *, qt=False):
+    default = f"0 0 {width} {height} 1" if qt else f"0/0:{width}x{height}:100"
     if not any("framing" in clip or "wipe" in clip or clip.get("shadowOnly") for clip in clips):
         return default
 
@@ -3834,7 +3907,7 @@ def track_geometry(clips, width, height, fps):
                     positions.add(high)
                     if low > start:
                         positions.add(low - 1)
-        wipe = clip.get("wipe")
+        wipe = None if qt else clip.get("wipe")
         if wipe:
             first = max(start, start + wipe[0] - clip["source"])
             last = min(end, start + wipe[1] - clip["source"])
@@ -3857,7 +3930,8 @@ def track_geometry(clips, width, height, fps):
                     opacity = min(1, max(0, (progress * width - picture_left) / picture_width))
             if clip.get("shadowOnly"):
                 top += round(clip["dropShadow"][3] * height / 1080)
-            values[position] = f"{left}/{top}:{w}x{h}:{opacity:.8g}"
+            values[position] = (f"{left} {top} {w} {h} {opacity:.8g}" if qt
+                                else f"{left}/{top}:{w}x{h}:{opacity:.8g}")
     return ";".join(f"{position}={geometry}" for position, geometry in values.items())
 
 
@@ -3865,6 +3939,46 @@ def wipe_gradient(destination, width):
     columns = min(width, 4096)
     gradient = b"".join(round((i + 0.5) * 65535 / columns).to_bytes(2, "big") for i in range(columns))
     destination.write_bytes(f"P5\n{columns} 1\n65535\n".encode("ascii") + gradient)
+
+
+def hdr_wipe_progress(clips):
+    progress = {}
+    for clip in clips:
+        wipe = clip.get("wipe")
+        if not wipe:
+            continue
+        first, last = (clip["start"] + edge - clip["source"] for edge in wipe)
+        for position in range(max(clip["start"], first), min(clip["end"], last)):
+            progress[position] = fade_value((position - first) / (last - first), "smooth")
+    return progress
+
+
+def hdr_wipe_layer(root, number, length, width, height, rectangle, progress):
+    identifier = f"hdrWipe{number}"
+    bounds = {"in": "0", "out": str(length - 1)}
+    for suffix, color in (("Transparent", "0x00000000"), ("Mask", "0x000000ff")):
+        producer = ET.SubElement(root, "producer", id=identifier + suffix, **bounds)
+        properties(producer, mlt_service="color", resource=color, length=length, eof="pause")
+    layer = ET.SubElement(root, "tractor", id=identifier, **bounds)
+    ET.SubElement(layer, "track", producer=identifier + "Transparent")
+    ET.SubElement(layer, "track", producer=f"track{number}")
+    ET.SubElement(layer, "track", producer=identifier + "Mask")
+    blend = ET.SubElement(layer, "transition", **bounds)
+    properties(blend, mlt_service="qtblend", a_track=0, b_track=1, rect=rectangle)
+
+    invisible = f"0 0 1 {height} 0"
+    geometry = {0: invisible, length - 1: invisible}
+    for position, fraction in progress.items():
+        edge = round(fraction * width)
+        geometry[position] = f"{edge} 0 {max(1, width - edge)} {height} {int(edge < width)}"
+        for neighbor in (position - 1, position + 1):
+            if 0 <= neighbor < length and neighbor not in progress:
+                geometry[neighbor] = invisible
+    mask = ET.SubElement(layer, "transition", **bounds)
+    rectangles = ";".join(f"{position}={geometry[position]}" for position in sorted(geometry))
+    # The destination-out operator removes the unrevealed part of the incoming picture in place.
+    properties(mask, mlt_service="qtblend", a_track=0, b_track=2, rect=rectangles, compositing=8, distort=1)
+    return identifier
 
 
 def slice_clip(clip, start, end, timeline_start=0):
@@ -3950,7 +4064,7 @@ def shadow_lanes(tracks):
         yield track
 
 
-def write_mlt(timeline, destination, *, draw_captions=True):
+def write_mlt(timeline, destination, *, draw_captions=True, hdr=False):
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
     aspect = Fraction(width, height)
@@ -3961,7 +4075,7 @@ def write_mlt(timeline, destination, *, draw_captions=True):
     root = ET.Element("mlt", producer="timeline")
     ET.SubElement(root, "profile", width=str(width), height=str(height), progressive="1",
                   frame_rate_num=str(fps.numerator), frame_rate_den=str(fps.denominator),
-                  sample_aspect_num="1", sample_aspect_den="1", colorspace="709",
+                  sample_aspect_num="1", sample_aspect_den="1", colorspace="2020" if hdr else "709",
                   display_aspect_num=str(aspect.numerator), display_aspect_den=str(aspect.denominator))
     duration = {"in": "0", "out": str(length - 1)}
     background = ET.SubElement(root, "producer", id="black", **duration)
@@ -3974,10 +4088,14 @@ def write_mlt(timeline, destination, *, draw_captions=True):
             identifier = f"source{number}_{index}"
             if "color" in clip:
                 chain = ET.SubElement(root, "producer", id=identifier)
-                properties(chain, mlt_service="color", resource=clip["color"], length=clip["generatorLength"],
-                           eof="pause")
+                color = clip["color"]
+                if hdr:
+                    rgba = dict(zip("rgba", (int(color[i:i + 2], 16) / 255 for i in range(2, 10, 2))))
+                    color = solid_color(hlg_graphic_color(rgba))
+                properties(chain, mlt_service="color", resource=color, length=clip["generatorLength"], eof="pause")
             elif "title" in clip:
-                chain = title_producer(root, identifier, clip["title"], clip["generatorLength"], width, height)
+                style = hlg_graphic(clip["title"]) if hdr else clip["title"]
+                chain = title_producer(root, identifier, style, clip["generatorLength"], width, height)
             elif "frozenFrame" in clip:
                 media_id = identifier + "_media"
                 media = ET.SubElement(root, "chain", id=media_id)
@@ -4062,17 +4180,31 @@ def write_mlt(timeline, destination, *, draw_captions=True):
             effect = ET.SubElement(playlist, "filter", **duration)
             properties(effect, mlt_service="volume", level=track["duckLevels"])
 
+    wipe_tracks = {}
+    if hdr and timeline["composite"]:
+        for number, track in enumerate(tracks, 1):
+            progress = hdr_wipe_progress(track["clips"])
+            if progress:
+                rectangle = track_geometry(track["clips"], width, height, float(fps), qt=True)
+                wipe_tracks[number] = hdr_wipe_layer(root, number, length, width, height, rectangle, progress)
     tractor = ET.SubElement(root, "tractor", id="timeline", **duration)
     ET.SubElement(tractor, "track", producer="background")
     for number, track in enumerate(tracks, 1):
         hide = "video" if track["kind"] == "audio" else "audio"
-        ET.SubElement(tractor, "track", producer=f"track{number}", hide=hide)
+        producer = wipe_tracks.get(number, f"track{number}")
+        ET.SubElement(tractor, "track", producer=producer, hide=hide)
     for number, track in enumerate(tracks, 1):
         if track["kind"] == "audio":
             transition = ET.SubElement(tractor, "transition", **duration)
             properties(transition, mlt_service="mix", a_track=0, b_track=number, always_active=1, sum=1)
         elif timeline["composite"]:
             transition = ET.SubElement(tractor, "transition", **duration)
+            if hdr:
+                properties(transition, mlt_service="qtblend", a_track=0, b_track=number)
+                if number not in wipe_tracks:
+                    rectangle = track_geometry(track["clips"], width, height, float(fps), qt=True)
+                    properties(transition, rect=rectangle)
+                continue
             properties(transition, mlt_service="composite", a_track=0, b_track=number,
                        geometry=track_geometry(track["clips"], width, height, float(fps)), progressive=1, fill=1,
                        halign="centre", valign="middle")
@@ -4135,6 +4267,18 @@ def mlt_environment(melt):
         if directory.is_dir():
             environment.setdefault(key, str(directory))
     return environment
+
+
+def require_hdr_rendering(melt, environment):
+    version = subprocess.run([melt, "--version"], env=environment, check=True, capture_output=True,
+                             text=True, encoding="utf-8", errors="replace")
+    match = re.search(r"\bmelt(?:-\d+)?(?:\.exe)?\s+(\d+)\.(\d+)\.(\d+)", version.stdout + version.stderr, re.IGNORECASE)
+    if match is None or tuple(map(int, match.groups())) < (7, 38, 0):
+        raise ValueError("10-bit HDR export requires MLT 7.38 or newer")
+    transitions = subprocess.run([melt, "-query", "transitions"], env=environment, check=True,
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if "- qtblend" not in transitions.stdout + transitions.stderr:
+        raise ValueError("10-bit HDR export needs the MLT Qt module and its qtblend transition")
 
 
 def require_filters(melt, environment, required):
@@ -4297,7 +4441,7 @@ def ebur128_report(ffmpeg, source_options, stdin=None, filters=()):
     return dict(lufs=integrated, peakDB=peak, truePeakDB=true_peak)
 
 
-def finalize_export(ffmpeg, draft, output, target, duration, picture_filters):
+def finalize_export(ffmpeg, draft, output, target, duration, picture_filters, *, hdr=False):
     video = output.suffix == ".mp4"
     audio = ["-i", str(draft)]
     filters = []
@@ -4325,10 +4469,18 @@ def finalize_export(ffmpeg, draft, output, target, duration, picture_filters):
     options = []
     if video:
         options = ["-map", "0:v:0", "-movflags", "+faststart"]
-        options += (["-vf", ",".join(picture_filters), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                     "-fps_mode", "passthrough"]
-                    if picture_filters else ["-c:v", "copy"])
+        if picture_filters:
+            options += ["-vf", ",".join(picture_filters)]
+        if hdr:
+            options += ["-c:v", "libx265", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p10le",
+                        "-tag:v", "hvc1", "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
+                        "-color_trc", "arib-std-b67", "-color_range", "tv", "-fps_mode", "passthrough",
+                        "-x265-params", "pools=2:frame-threads=2:log-level=error"]
+        elif picture_filters:
+            options += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709", "-fps_mode", "passthrough"]
+        else:
+            options += ["-c:v", "copy"]
     codec = "aac" if video else "pcm_s16le"
     if filters:
         options += ["-af", ",".join(filters)]
@@ -4422,22 +4574,33 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
     melt = find_tool(melt)
+    hdr = timeline["hdr"] and output.suffix.lower() == ".mp4" and not playback_preview
+    environment = mlt_environment(melt)
+    if hdr:
+        environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
+        if sys.platform.startswith("linux"):
+            environment.setdefault("DISPLAY", "")
+        require_hdr_rendering(melt, environment)
     if output.suffix.lower() != ".wav":
-        timeline = prepare_sdr_sources(timeline, ffmpeg, ffprobe, seek_frame)
+        timeline = prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame, hdr=hdr)
     normalize = loudness_target is not None and any(track["kind"] == "audio" for track in timeline["tracks"])
     resize = export_framing(timeline["width"], timeline["height"], framing) if framing else None
-    if normalize or resize:
+    staged = hdr or normalize or resize
+    if staged:
         ffmpeg = find_tool(ffmpeg)
         encoding = [value for value in encoding if not value.startswith(("f=", "acodec="))]
         encoding.extend(("f=matroska", "acodec=pcm_f32le"))
-    if resize:
+    if hdr:
+        encoding = [value for value in encoding if not value.startswith(("vcodec=", "pix_fmt="))]
+        encoding.extend(("vcodec=ffv1", "pix_fmt=yuv420p10le", "mlt_image_format=rgba64",
+                         "color_trc=arib-std-b67", "color_primaries=bt2020"))
+    elif resize:
         encoding.extend(("preset=ultrafast", "crf=0"))
     with TemporaryDirectory(prefix="editroom-", dir=output.parent) as working:
         xml = Path(working) / "timeline.mlt"
         result = Path(working) / ("render" + output.suffix.lower())
-        draft = Path(working) / "draft.mkv" if normalize or resize else result
-        draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"]) and not resize
-        environment = mlt_environment(melt)
+        draft = Path(working) / "draft.mkv" if staged else result
+        draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"]) and not (resize or hdr)
         if seek_frame is None:
             isolation_cache = {}
             timeline = prepare_isolated_audio(timeline, Path(working), ffmpeg, isolation_cache)
@@ -4445,7 +4608,7 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
                 offset = export_range[0] if export_range is not None else 0
                 timeline = prepare_ducking(timeline, source, offset, Path(working), melt, environment, ffmpeg,
                                            isolation_cache)
-        write_mlt(timeline, xml, draw_captions=draw_captions)
+        write_mlt(timeline, xml, draw_captions=draw_captions, hdr=hdr)
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{draft.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
@@ -4467,19 +4630,20 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         subprocess.run(command, cwd=working, env=environment, check=True)
         if not draft.is_file() or draft.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
-        if normalize or resize:
+        if staged:
             picture_filters = []
             rate = Fraction(timeline["fps"])
+            output_width, output_height = timeline["width"], timeline["height"]
             if resize:
                 (width, height, left, top), (output_width, output_height) = resize
                 picture_filters.extend(("setpts=PTS-STARTPTS", f"crop={width}:{height}:{left}:{top}",
                                         f"scale={output_width}:{output_height}:flags=lanczos", "setsar=1"))
-                if timeline["captionSegments"]:
-                    write_captions(Path(working) / "reframed-captions.ass", timeline["captionSegments"],
-                                   output_width, output_height, rate)
-                    picture_filters.append("ass=reframed-captions.ass")
+            if (hdr or resize) and timeline["captionSegments"]:
+                segments = hlg_caption_segments(timeline["captionSegments"]) if hdr else timeline["captionSegments"]
+                write_captions(Path(working) / "reframed-captions.ass", segments, output_width, output_height, rate)
+                picture_filters.append("ass=reframed-captions.ass")
             target = loudness_target if normalize else None
-            finalize_export(ffmpeg, draft, result, target, float(timeline["frames"] / rate), picture_filters)
+            finalize_export(ffmpeg, draft, result, target, float(timeline["frames"] / rate), picture_filters, hdr=hdr)
         levels = None
         if show_levels and any(track["kind"] == "audio" for track in timeline["tracks"]):
             try:
@@ -4847,6 +5011,7 @@ def main():
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
     edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
                        help="Set the sequence dimensions and frame rate")
+    edits.add_argument("--sequence-color", choices=("sdr", "hlg"), help="Choose Rec.709 SDR or Rec.2020 HLG")
     edits.add_argument("--source-color", choices=SOURCE_COLOR_MODES, help="Set source color handling for the selected video")
     edits.add_argument("--match-sequence", action="store_true",
                        help="Match sequence dimensions and frame rate to the selected video")
@@ -4940,6 +5105,8 @@ def main():
         operation = "match-sequence"
     if args.source_color is not None:
         operation = "source-color"
+    if args.sequence_color is not None:
+        operation = "sequence-color"
     if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
         operation = "marker"
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
@@ -5018,7 +5185,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap", "captions-visible", "caption-style", "caption-text"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
@@ -5131,6 +5298,8 @@ def main():
             timeline = sequence_copy(room, args.save_copy.resolve(), int(width), int(height), rate)
         elif args.match_sequence:
             timeline = sequence_copy(room, args.save_copy.resolve(), selected_clip=args.selected_clip)
+        elif operation == "sequence-color":
+            timeline = sequence_color_copy(room, args.save_copy.resolve(), args.sequence_color)
         elif operation == "source-color":
             timeline = source_color_copy(room, args.save_copy.resolve(), args.selected_clip, args.source_color)
         elif operation == "marker":

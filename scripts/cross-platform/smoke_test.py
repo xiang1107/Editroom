@@ -1891,6 +1891,112 @@ def verify_caption_text(room, invocation, tool, melt=None):
             "Changing or clearing the caption did not update the preview")
 
 
+def verify_hlg_sequence(room, tool, probe, melt=None):
+    source = room.with_name("sequence for HLG export.room")
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    width, height = 896, HEIGHT
+    chart = room.with_name("10 bit HLG sequence ramp.mkv")
+    expression = f"nullsrc=s={width}x{height}:r=30:d=0.4,format=yuv420p10le,geq=lum='64+min(X,876)':cb=512:cr=512"
+    ffmpeg(tool, "-f", "lavfi", "-i", expression, "-c:v", "ffv1", "-color_primaries", "bt2020",
+           "-colorspace", "bt2020nc", "-color_trc", "arib-std-b67", "-color_range", "tv", str(chart))
+    asset = dict(project["assets"][0], id=uid("10-bit HLG source"), path=str(chart),
+                 relativePath=chart.name, width=width, height=height, duration=0.4)
+    base, overlay = project["clips"][:2]
+    base.update(assetID=asset["id"], start=0, duration=0.4, sourceStart=0)
+    overlay.update(assetID=project["assets"][0]["id"], start=0, duration=0.4, sourceStart=0,
+                   transform=dict(x=0, y=0, scale=0.55))
+    overlay.pop("linkID", None)
+    white = dict(base, id=uid("HLG SDR reference white"), kind="solid", assetID=None, start=0.4, duration=0.4,
+                 color=dict(r=1, g=1, b=1, a=1))
+    project.update(width=width, height=height, assets=[asset, project["assets"][0]], clips=[base, overlay, white])
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    destination = room.with_name("HLG sequence.room")
+    args = [sys.executable, str(PROBE)]
+    plan = json.loads(subprocess.check_output([*args, str(source), "--sequence-color", "hlg", "--save-copy",
+                                              str(destination)], encoding="utf-8"))
+    require(plan["hdr"] and plan["frames"] == 24 and
+            json.loads(destination.read_text(encoding="utf-8"))["project"]["hdr"],
+            "The HLG setting changed the picture edits or was not saved")
+
+    if melt is None:
+        return
+    invocation = [*args, str(destination), "--ffmpeg", tool, "--ffprobe", probe, "--melt", melt]
+    preview = room.with_name("HLG project SDR preview.mp4")
+    subprocess.run([*invocation, "--playback-preview", "--render", str(preview)], check=True,
+                   stdout=subprocess.DEVNULL)
+
+    def picture_stream(media):
+        return json.loads(subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0",
+                                                  "-show_streams", "-of", "json", str(media)]))["streams"][0]
+
+    stream = picture_stream(preview)
+    require(stream["codec_name"] == "h264" and stream["color_transfer"] == "bt709",
+            "The SDR playback preview of an HDR timeline used the wrong transfer")
+
+    version = subprocess.run([melt, "--version"], check=True, capture_output=True, encoding="utf-8")
+    version_text = (version.stdout + version.stderr).splitlines()
+    mlt_version = next(line.split()[1] for line in version_text if line.startswith("melt"))
+    master = room.with_name("HLG sequence.mp4")
+    export = subprocess.run([*invocation, "--render", str(master)], capture_output=True, encoding="utf-8")
+    if tuple(map(int, mlt_version.split(".")[:3])) < (7, 38, 0):
+        require(export.returncode != 0 and "MLT 7.38" in export.stderr and not master.exists(),
+                "An older MLT produced a file labeled as a 10-bit HDR master")
+        return
+    require(export.returncode == 0, f"Could not export the HLG sequence: {export.stderr}")
+
+    def check_master(filename, expected_size, count):
+        signal = picture_stream(filename)
+        require((signal["codec_name"], signal["codec_tag_string"], signal["pix_fmt"], signal["color_space"],
+                 signal["color_transfer"], signal["color_primaries"], signal["color_range"],
+                 signal["width"], signal["height"], signal["nb_frames"]) ==
+                ("hevc", "hvc1", "yuv420p10le", "bt2020nc", "arib-std-b67", "bt2020", "tv", *expected_size, str(count)),
+                f"Wrong HDR MP4 tags, layout or precision: {signal}")
+
+    check_master(master, (width, height), 24)
+
+    def signal_at(seek):
+        data = ffmpeg(tool, "-ss", str(seek), "-i", str(master), "-frames:v", "1",
+                      "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-threads", "1", "-")
+        return [sample for sample, in struct.iter_unpack("<H", data[:width * height * 2])]
+
+    step = signal_at(0.15)
+    top = step[8 * width:9 * width]
+    require(len(set(top)) > 450 and abs(top[830] - 894) <= 12
+            and abs(step[(height // 2) * width + width // 2] - top[width // 2]) > 35,
+            f"HDR compositing lost source depth, its bright step, or its inset SDR picture: {len(set(top))}")
+    white_signal = signal_at(0.62)[(height // 2) * width + width // 2]
+    require(abs(white_signal - 721) < 9, f"SDR graphic white exceeded the HLG reference: {white_signal}")
+    marked = room.with_name("square marked HDR sequence.mp4")
+    subprocess.run([*invocation, "--render", str(marked), "--export-range", "4", "16",
+                    "--video-framing", "square", "90", "0.5", "0.5"], check=True, stdout=subprocess.DEVNULL)
+    check_master(marked, (90, 90), 12)
+
+    wipe_room = make_fixture(room.parent / "10-bit wipe material", tool)
+    wipe_args = [sys.executable, str(PROBE), str(wipe_room)]
+    verify_wipe(wipe_room, wipe_args, tool)
+    framed = wipe_room.with_name("wipe-framed.room")
+    hdr_wipe = wipe_room.with_name("HLG framed wipe.room")
+    subprocess.run([*args, str(framed), "--sequence-color", "hlg", "--save-copy", str(hdr_wipe)], check=True,
+                   stdout=subprocess.DEVNULL)
+    wipe_video = wipe_room.with_name("HLG framed wipe.mp4")
+    subprocess.run([*args, str(hdr_wipe), "--melt", melt, "--ffmpeg", tool, "--ffprobe", probe,
+                    "--render", str(wipe_video), "--export-range", "37", "49"], check=True,
+                   stdout=subprocess.DEVNULL)
+    wipe_pixels = ffmpeg(tool, "-i", str(wipe_video), "-vf", "scale=in_color_matrix=bt2020:out_range=full",
+                         "-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", "-")
+
+    def wipe_rgb(index, x):
+        start = (index * HEIGHT * WIDTH + (HEIGHT // 2) * WIDTH + x) * 3
+        return wipe_pixels[start:start + 3]
+
+    entering = wipe_rgb(4, 94)
+    unrevealed = wipe_rgb(4, 130)
+    require(len(wipe_pixels) == 12 * WIDTH * HEIGHT * 3 and entering[1] > entering[0] + 20
+            and unrevealed[0] > unrevealed[1] + 60,
+            "The HDR wipe did not respect the shifted clip or its marked position")
+
+
 def verify_source_colors(room, tool, probe, melt=None):
     source = room.with_name("source tone charts.room")
     saved = json.loads(room.read_text(encoding="utf-8"))
@@ -3983,6 +4089,8 @@ def main():
         print("PASS: caption style colors, text size, placement, highlighting and visibility", flush=True)
         verify_caption_text(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: caption text edits, source-level fixes, merged timing and redraw", flush=True)
+        verify_hlg_sequence(room, tool, probe, None if args.prepare_only else melt)
+        print("PASS: HLG sequence and SDR playback, with 10-bit masters checked on modern MLT", flush=True)
         verify_source_colors(room, tool, probe, None if args.prepare_only else melt)
         print("PASS: SDR processing of tagged HLG/PQ and Apple Log, legacy sources and Rec.709 encoding", flush=True)
         verify_voice_isolation(room, tool, None if args.prepare_only else melt)

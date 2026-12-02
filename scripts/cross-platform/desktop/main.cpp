@@ -232,6 +232,7 @@ struct ProjectView {
     int frames = 0;
     int width = 0;
     int height = 0;
+    bool hdr = false;
     double fps = 0;
     QString frameRate;
     int inPoint = -1;
@@ -263,6 +264,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.width = root.value("width").toInt();
     project.height = root.value("height").toInt();
     project.frameRate = root.value("fps").toString();
+    project.hdr = root.value("hdr").toBool();
     project.fps = framesPerSecond(project.frameRate);
     if (project.frames < 0 || project.fps <= 0 || project.width <= 0 || project.height <= 0)
         return {};
@@ -757,6 +759,8 @@ private:
         auto *sequence = menuBar()->addMenu(tr("&Sequence"));
         sequenceAction_ = sequence->addAction(tr("Sequence settings..."), this, [this] { editSequence(); });
         sequenceAction_->setObjectName("sequenceSettings");
+        sequenceColorAction_ = sequence->addAction(tr("Sequence color space..."), this, [this] { selectSequenceColor(); });
+        sequenceColorAction_->setObjectName("sequenceColorSpace");
         matchSequenceAction_ = sequence->addAction(tr("Match selected video"), this, [this] {
             applyTimelineEdit({"--match-sequence", "--selected-clip", timeline_->selectedClip()});
         });
@@ -2294,6 +2298,16 @@ private:
         applyTimelineEdit(arguments);
     }
 
+    void selectSequenceColor() {
+        const QStringList modes{tr("SDR · Rec.709"), tr("HDR · HLG (Rec.2020)")};
+        bool accepted = false;
+        const auto choice = QInputDialog::getItem(this, tr("Sequence color space"), tr("Color space"), modes,
+                                                   hdrSequence_ ? 1 : 0, false, &accepted);
+        if (!accepted) return;
+        const bool hdr = choice == modes.last();
+        if (hdr != hdrSequence_) applyTimelineEdit({"--sequence-color", hdr ? "hlg" : "sdr"});
+    }
+
     void setSourceColor() {
         const auto *clip = timeline_->selectedClipOfKind(true);
         if (!sourceColorAction_->isEnabled() || !clip) return;
@@ -3062,6 +3076,7 @@ private:
         fps_ = project.fps;
         frameSize_ = QSize(project.width, project.height);
         frameRate_ = project.frameRate;
+        hdrSequence_ = project.hdr;
         mediaList_->clear();
         for (const auto &asset : project.media) {
             auto *item = new QListWidgetItem(asset.offline ? tr("%1 (offline)").arg(asset.name) : asset.name,
@@ -3539,6 +3554,7 @@ private:
         audioFadesAction_->setEnabled(clipGainAction_->isEnabled());
         videoFadesAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(true));
         sequenceAction_->setEnabled(saveAsAction_->isEnabled());
+        sequenceColorAction_->setEnabled(sequenceAction_->isEnabled());
         const auto *matched = timeline_->selectedClipOfKind(true, true);
         matchSequenceAction_->setEnabled(sequenceAction_->isEnabled() && matched && matched->canMatchSequence);
         addMarkerAction_->setEnabled(saveAsAction_->isEnabled());
@@ -3619,6 +3635,7 @@ private:
     double fps_ = 0;
     QSize frameSize_;
     QString frameRate_;
+    bool hdrSequence_ = false;
     quint64 requested_ = 0;
     quint64 rendering_ = 0;
     bool closing_ = false;
@@ -3683,6 +3700,7 @@ private:
     QAction *audioFadesAction_;
     QAction *videoFadesAction_;
     QAction *sequenceAction_;
+    QAction *sequenceColorAction_;
     QAction *matchSequenceAction_;
     QAction *addMarkerAction_;
     QAction *beatMarkersAction_;

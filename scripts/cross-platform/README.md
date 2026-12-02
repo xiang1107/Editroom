@@ -1,6 +1,6 @@
 # Editroom cross-platform media prototype
 
-This command-line prototype reads a version 1 `.room` project and renders a basic SDR timeline with MLT. Inspection and rendering read from the project and its media. It supports video and audio cuts, source trims, track ordering, gaps, video track visibility, audio mute and solo, and audio mixing. It reports unsupported active effects such as speed ramps. It exports H.264/AAC MP4, 48 kHz stereo PCM WAV, or a PNG of an individual timeline frame.
+The backend reads a version 1 `.room` project and renders its timeline with MLT. It exports SDR H.264 or HDR HLG HEVC in MP4, 48 kHz stereo PCM WAV, and PNG frames. HLG export requires a compatible MLT and FFmpeg build.
 
 Media resolves relative to the project first, then by its original absolute path. Copy the project and media with their relative layout intact. The prototype ignores macOS bookmarks and cached transcodes. Missing source files stay in the library and on the timeline as offline clips. Previews omit their picture and sound. An export that includes offline clips on enabled tracks reports the missing media. Double-click an offline item in the Media panel or choose **Relink media** from its context menu. Relinking preserves the asset identity and all clip edits, and requires a replacement that covers the existing clips.
 
@@ -136,6 +136,8 @@ Use **Edit → Green screen** to remove a green or blue background from a video,
 Use **Edit → Mask** to keep the inside or outside of a rectangle on a video, still image or solid. Center, width and height are percentages of the sequence frame. The mask supports rotation, rounded corners and feathering. It moves and scales along with the clip framing.
 
 Use **Edit → Drop shadow** to set a clip’s shadow color, opacity, blur and distance. A shadow follows the visible shape, including green screen and mask cutouts. Set **Shadow** in the Mask dialog to give that mask its own soft shadow.
+
+Use **Sequence → Sequence color space** to switch between SDR Rec.709 and HDR HLG Rec.2020. HDR MP4 exports use 10-bit HEVC with HLG delivery tags. Still-frame and playback previews use Rec.709. The export needs MLT 7.38 or newer with its Qt module and FFmpeg with the `libx265` encoder. Use `--melt` to select a newer installation when the system package is older.
 
 Use **Sequence → Sequence settings** to set the output dimensions and frame rate. Choose a frame-size preset or enter an even width and height. Changing the frame rate keeps clip and marker times. The playhead and in/out points move to the nearest frames at the new rate. **Sequence → Match selected video** sets both the frame size and the closest standard frame rate from the selected clip’s source. When the first imported video differs from an unlocked sequence, the import offers to match it or keep the current settings. Explicit sequence settings take priority.
 
