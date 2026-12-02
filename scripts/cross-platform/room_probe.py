@@ -3433,6 +3433,160 @@ def transcript_timeline_location(clips, asset_length, start, end, fps):
     return dict(frame=position, clip=clip_id)
 
 
+class SceneMatcher:
+    side = 224
+    embed_size = 512
+    pixel_count = side * side * 3
+
+    def __init__(self, folder):
+        try:
+            import numpy
+            import onnxruntime
+            from tokenizers import Tokenizer
+        except ImportError as error:
+            raise ValueError("Scene search needs a Python with NumPy, ONNX Runtime and Tokenizers") from error
+
+        tokenizer_path = folder / "tokenizer.json"
+        model_path = folder / "onnx" / "model_quantized.onnx"
+        if not model_path.is_file():
+            model_path = folder / "model_quantized.onnx"
+        if not model_path.is_file() or not tokenizer_path.is_file():
+            raise ValueError("Choose the TinyCLIP folder containing model_quantized.onnx and tokenizer.json")
+        self.np = numpy
+        self.recipe = [1, sha256(model_path.read_bytes()).hexdigest()]
+        self.mean = numpy.asarray([0.48145466, 0.4578275, 0.40821073], dtype=numpy.float32)
+        self.std = numpy.asarray([0.26862954, 0.26130258, 0.27577711], dtype=numpy.float32)
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = min(os.cpu_count() or 1, 4)
+        try:
+            self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
+            self.tokenizer.enable_truncation(max_length=77)
+            end_token = "<|endoftext|>"
+            self.tokenizer.enable_padding(pad_id=self.tokenizer.token_to_id(end_token), pad_token=end_token)
+            self.session = onnxruntime.InferenceSession(str(model_path), sess_options=options,
+                                                        providers=["CPUExecutionProvider"])
+        except Exception as error:
+            raise ValueError(f"Could not open the TinyCLIP model: {error}") from error
+
+    def encode(self, texts):
+        encoded = self.tokenizer.encode_batch(texts)
+        return dict(input_ids=self.np.asarray([part.ids for part in encoded], dtype=self.np.int64),
+                    attention_mask=self.np.asarray([part.attention_mask for part in encoded], dtype=self.np.int64))
+
+    def vector(self, query):
+        blank = self.np.zeros((1, 3, self.side, self.side), dtype=self.np.float32)
+        inputs = self.encode([query, "a photo of " + query])
+        rows, = self.session.run(["text_embeds"], dict(inputs, pixel_values=blank))
+        unit = rows.mean(axis=0)
+        return unit / self.np.linalg.norm(unit)
+
+    def video_samples(self, source, image, duration, ffmpeg):
+        side = self.side
+        # Keep the first frame and sample farther apart for long sources.
+        interval = max(2, duration / 95)
+        filters = (f"scale={side}:{side}:force_original_aspect_ratio=increase:flags=bicubic,"
+                   f"crop={side}:{side},setsar=1,format=rgb24,showinfo")
+        if not image:
+            filters = f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval:.10g})," + filters
+        options = ["-hide_banner", "-loglevel", "info", "-nostdin", "-copyts", "-start_at_zero",
+                   "-threads", "2", "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn",
+                   "-filter_threads", "2", "-vf", filters, "-fps_mode", "passthrough",
+                   "-threads", "1", "-frames:v", "1" if image else "96", "-f", "rawvideo", "pipe:1"]
+        result = subprocess.run([ffmpeg, *options], capture_output=True)
+        if result.returncode:
+            raise ValueError(f"Could not sample {source.name}: {process_details(result)}")
+        times = [float(m.group(1)) for m in re.finditer(rb"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([-\d.eE+]+)",
+                                                       result.stderr)]
+        pictures = len(result.stdout) // self.pixel_count
+        if len(times) != pictures or not pictures:
+            raise ValueError(f"Could not recover sample times for {source.name}")
+        return times, result.stdout
+
+    def image_vectors(self, source, image, duration, ffmpeg, cache):
+        settings = [self.recipe, image, duration]
+        key = color_key(source, settings)
+
+        def make_vectors(destination):
+            times, raw = self.video_samples(source, image, duration, ffmpeg)
+            detector = self.encode([""])
+            pixels = self.np.frombuffer(raw, dtype=self.np.uint8).reshape(-1, self.side, self.side, 3)
+            chunks = []
+            for first in range(0, len(times), 8):
+                floating = pixels[first:first + 8].astype(self.np.float32) / 255
+                normal = (floating - self.mean) / self.std
+                inputs = dict(detector, pixel_values=self.np.ascontiguousarray(normal.transpose(0, 3, 1, 2)))
+                rows, = self.session.run(["image_embeds"], inputs)
+                if rows.shape != (len(floating), self.embed_size):
+                    raise ValueError("The scene model did not return valid image embeddings")
+                normalized = rows / self.np.maximum(self.np.linalg.norm(rows, axis=1, keepdims=True), 1e-8)
+                chunks.append(normalized)
+            self.np.savez_compressed(destination, times=self.np.asarray(times), vectors=self.np.concatenate(chunks))
+
+        prepared = with_color_cache_file(cache, f"scene-{key}.npz", make_vectors)
+        with self.np.load(prepared, allow_pickle=False) as archive:
+            return archive["times"], archive["vectors"]
+
+
+def search_project_scenes(room, text, model_folder, ffmpeg):
+    saved = read_room(room)
+    project = saved["project"]
+    if not text.strip():
+        return dict(indexed=0, matches=[], truncated=False)
+    model = SceneMatcher(model_folder)
+    ffmpeg = find_tool(ffmpeg)
+    query = model.vector(text.strip())
+    fps = Fraction(str(project["fps"])).limit_denominator(1001)
+    cache = color_cache_directory().parent / "scene-search"
+    by_asset = {}
+    for clip in project["clips"]:
+        if clip["kind"] in ("video", "image") and clip.get("assetID"):
+            by_asset.setdefault(clip["assetID"].lower(), []).append(clip)
+
+    matches, failures = [], []
+    indexed = 0
+    for asset in project["assets"]:
+        if asset["kind"] not in ("video", "image"):
+            continue
+        source = media_location(asset, room.parent)
+        if source is None:
+            continue
+        image = asset["kind"] == "image"
+        duration = float(asset["duration"])
+        try:
+            times, vectors = model.image_vectors(source, image, duration, ffmpeg, cache)
+        except (OSError, ValueError) as error:
+            failures.append(str(error))
+            continue
+        indexed += 1
+        scores = vectors @ query
+        # Nearby frames of a scene contribute one result.
+        chosen = []
+        for index in model.np.argsort(-scores, kind="stable"):
+            position = max(0.0, float(times[index]))
+            score = float(scores[index])
+            if score < 0.16 or len(chosen) >= 4:
+                break
+            if any(abs(position - earlier) < 3.5 for earlier in chosen):
+                continue
+            chosen.append(position)
+            clips = by_asset.get(asset["id"].lower(), [])
+            if image:
+                first = min((clip_frames(clip, fps)[0], clip["id"]) for clip in clips) if clips else None
+                placement = dict(frame=first[0], clip=first[1]) if first is not None else {}
+            else:
+                placement = transcript_timeline_location([clip for clip in clips if plays_source(clip)],
+                                                         duration, position, position + 1 / float(fps), fps)
+            matches.append(dict(asset=asset["id"], name=asset["name"], path=source.as_posix(),
+                                start=position, video=not image, image=image, score=score, **placement))
+    if not indexed and failures:
+        raise ValueError(failures[0])
+    matches.sort(key=lambda item: (-item["score"], item["name"].casefold(), item["start"]))
+    if matches:
+        minimum = matches[0]["score"] - 0.10
+        matches = [match for match in matches if match["score"] >= minimum]
+    return dict(indexed=indexed, matches=matches[:60], truncated=len(matches) > 60, skipped=len(failures))
+
+
 def search_project_transcripts(room, text):
     project = read_room(room)["project"]
     query = transcript_tokens(text)
@@ -4939,6 +5093,8 @@ def main():
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
+    parser.add_argument("--scene-model", type=Path, metavar="FOLDER", help="Path to the local TinyCLIP model")
     parser.add_argument("--find-transcript", metavar="PHRASE", help="Find spoken words in the project's transcripts")
     parser.add_argument("--waveforms", action="store_true", help="Read source audio peaks for the timeline")
     parser.add_argument("--waveform-clip", action="append", default=[], metavar="CLIP")
@@ -5166,7 +5322,10 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
-    read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None))
+    if (args.find_scene is None) != (args.scene_model is None):
+        parser.error("--find-scene and --scene-model must be supplied together")
+    read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
+                     args.find_scene is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -5198,6 +5357,9 @@ def main():
         if args.export_fcpxml is not None:
             export_fcpxml(room, args.export_fcpxml, args.project_title)
             print(args.export_fcpxml)
+            return 0
+        if args.find_scene is not None:
+            print(json.dumps(search_project_scenes(room, args.find_scene, args.scene_model.resolve(), args.ffmpeg)))
             return 0
         if args.find_transcript is not None:
             print(json.dumps(search_project_transcripts(room, args.find_transcript)))

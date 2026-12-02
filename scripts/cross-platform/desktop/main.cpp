@@ -783,6 +783,11 @@ private:
         });
         clearMarkerAction_->setObjectName("clearTimelineMarkers");
 
+        auto *mediaMenu = menuBar()->addMenu(tr("&Media"));
+        findSceneAction_ = mediaMenu->addAction(tr("Find by picture content..."), this,
+                                              [this] { findMedia(true); });
+        findSceneAction_->setObjectName("findScenes");
+
         auto *captions = menuBar()->addMenu(tr("&Captions"));
         attachTranscriptAction_ = captions->addAction(tr("Import timed transcript..."), this,
                                                       [this] { attachTranscript(); });
@@ -790,7 +795,7 @@ private:
         transcribeAction_ = captions->addAction(tr("Transcribe selected clip..."), this, [this] { transcribeClip(); });
         transcribeAction_->setObjectName("transcribeClip");
         findTranscriptAction_ = captions->addAction(tr("Find in transcripts..."), this,
-                                                   [this] { findInTranscripts(); });
+                                                   [this] { findMedia(false); });
         findTranscriptAction_->setObjectName("findInTranscripts");
         findTranscriptAction_->setShortcuts(QKeySequence::Find);
         showCaptionsAction_ = captions->addAction(tr("Show captions"), this, [this](bool visible) {
@@ -1222,32 +1227,71 @@ private:
                            "--selected-clip", id});
     }
 
-    void findInTranscripts() {
-        if (!findTranscriptAction_->isEnabled()) return;
+    void findMedia(bool scenes) {
+        if (!(scenes ? findSceneAction_ : findTranscriptAction_)->isEnabled()) return;
         pausePlayback(false);
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("Find in transcripts"));
+        dialog.setWindowTitle(scenes ? tr("Find by picture content") : tr("Find in transcripts"));
         dialog.resize(660, 430);
         auto *layout = new QVBoxLayout(&dialog);
+        QSettings settings;
+        QLineEdit *model = nullptr;
+        QLineEdit *interpreter = nullptr;
+        if (scenes) {
+            auto *config = new QFormLayout;
+            interpreter = new QLineEdit(settings.value("sceneSearch/python", python_).toString());
+            interpreter->setObjectName("scenePython");
+            auto *choosePython = new QPushButton(tr("Browse..."));
+            auto *pythonRow = new QHBoxLayout;
+            pythonRow->addWidget(interpreter, 1);
+            pythonRow->addWidget(choosePython);
+            config->addRow(tr("Python command"), pythonRow);
+            connect(choosePython, &QPushButton::clicked, &dialog, [&] {
+                const auto file = QFileDialog::getOpenFileName(&dialog, tr("Choose a Python executable"),
+                                                                interpreter->text());
+                if (!file.isEmpty()) interpreter->setText(file);
+            });
+            model = new QLineEdit(settings.value("sceneSearch/model").toString());
+            model->setObjectName("sceneModel");
+            auto *choose = new QPushButton(tr("Browse..."));
+            auto *row = new QHBoxLayout;
+            row->addWidget(model, 1);
+            row->addWidget(choose);
+            config->addRow(tr("TinyCLIP model folder"), row);
+            connect(choose, &QPushButton::clicked, &dialog, [&] {
+                const auto folder = QFileDialog::getExistingDirectory(&dialog, tr("Choose the TinyCLIP model folder"),
+                                                                       model->text());
+                if (!folder.isEmpty()) model->setText(folder);
+            });
+            layout->addLayout(config);
+        }
+
         auto *searchRow = new QHBoxLayout;
         auto *query = new QLineEdit;
-        query->setObjectName("transcriptQuery");
-        query->setPlaceholderText(tr("Spoken word or phrase"));
-        query->setAccessibleName(tr("Spoken word or phrase"));
+        query->setObjectName(scenes ? "sceneQuery" : "transcriptQuery");
+        const auto prompt = scenes ? tr("Describe a scene or object") : tr("Spoken word or phrase");
+        query->setPlaceholderText(prompt);
+        query->setAccessibleName(prompt);
         auto *submit = new QPushButton(tr("Search"));
-        submit->setObjectName("runTranscriptSearch");
+        submit->setObjectName(scenes ? "runSceneSearch" : "runTranscriptSearch");
         searchRow->addWidget(query, 1);
         searchRow->addWidget(submit);
         layout->addLayout(searchRow);
         auto *hits = new QListWidget;
-        hits->setObjectName("transcriptMatches");
-        hits->setAccessibleName(tr("Transcript matches"));
+        hits->setObjectName(scenes ? "sceneMatches" : "transcriptMatches");
+        hits->setAccessibleName(scenes ? tr("Scene matches") : tr("Transcript matches"));
         layout->addWidget(hits, 1);
         auto *status = new QLabel;
-        status->setObjectName("transcriptSearchStatus");
+        status->setObjectName(scenes ? "sceneSearchStatus" : "transcriptSearchStatus");
         status->setWordWrap(true);
         layout->addWidget(status);
 
+        auto *photo = scenes ? new Preview : nullptr;
+        if (photo) {
+            photo->setObjectName("sceneImagePreview");
+            layout->addWidget(photo);
+            photo->hide();
+        }
         auto *video = new QVideoWidget;
         video->setMinimumHeight(155);
         layout->addWidget(video);
@@ -1262,11 +1306,11 @@ private:
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
         auto *play = buttons->addButton(tr("Play source"), QDialogButtonBox::ActionRole);
-        play->setObjectName("playTranscriptSource");
+        play->setObjectName(scenes ? "previewSceneSource" : "playTranscriptSource");
         auto *stop = buttons->addButton(tr("Stop"), QDialogButtonBox::ActionRole);
         stop->setEnabled(false);
         auto *jump = buttons->addButton(tr("Go to timeline"), QDialogButtonBox::ActionRole);
-        jump->setObjectName("jumpToTranscript");
+        jump->setObjectName(scenes ? "jumpToScene" : "jumpToTranscript");
         layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
@@ -1278,8 +1322,11 @@ private:
         };
         const auto refresh = [&] {
             const auto match = selected();
-            submit->setEnabled(!query->text().trimmed().isEmpty() && search.state() == QProcess::NotRunning);
+            const bool configured = !scenes || (!model->text().trimmed().isEmpty() && !interpreter->text().trimmed().isEmpty());
+            submit->setEnabled(configured && !query->text().trimmed().isEmpty()
+                               && search.state() == QProcess::NotRunning);
             play->setEnabled(!match.value("path").toString().isEmpty());
+            play->setText(match.value("image").toBool() ? tr("Show source image") : tr("Play source"));
             jump->setEnabled(match.contains("frame"));
         };
         const auto cue = [&] {
@@ -1299,7 +1346,14 @@ private:
         });
         connect(play, &QPushButton::clicked, &dialog, [&] {
             const auto match = selected();
-            const auto candidate = QUrl::fromLocalFile(match.value("path").toString());
+            const auto filename = match.value("path").toString();
+            if (photo && match.value("image").toBool()) {
+                QPixmap picture(filename);
+                photo->showFrame(picture, tr("Could not show the source image."));
+                photo->show();
+                return;
+            }
+            const auto candidate = QUrl::fromLocalFile(filename);
             pending = qRound64(match.value("start").toDouble() * 1000);
             video->setVisible(match.value("video").toBool());
             if (source == candidate && player->isSeekable()) {
@@ -1327,18 +1381,33 @@ private:
         connect(hits, &QListWidget::currentItemChanged, &dialog, [&] {
             stopSource();
             video->hide();
+            if (photo) photo->hide();
             refresh();
         });
 
         const auto startSearch = [&] {
             if (!submit->isEnabled()) return;
             hits->clear();
-            status->setText(tr("Searching transcripts..."));
-            run(search, {room_, "--find-transcript=" + query->text().trimmed()});
+            if (scenes) {
+                const auto folder = model->text().trimmed();
+                const auto executable = interpreter->text().trimmed();
+                settings.setValue("sceneSearch/model", folder);
+                settings.setValue("sceneSearch/python", executable);
+                status->setText(tr("Searching pictures and video frames..."));
+                run(search, {room_, "--find-scene=" + query->text().trimmed(), "--scene-model", folder,
+                             "--ffmpeg", ffmpeg_}, executable);
+            } else {
+                status->setText(tr("Searching transcripts..."));
+                run(search, {room_, "--find-transcript=" + query->text().trimmed()});
+            }
             refresh();
         };
         submit->setDefault(true);
         connect(query, &QLineEdit::textChanged, &dialog, refresh);
+        if (scenes) {
+            connect(model, &QLineEdit::textChanged, &dialog, refresh);
+            connect(interpreter, &QLineEdit::textChanged, &dialog, refresh);
+        }
         connect(submit, &QPushButton::clicked, &dialog, startSearch);
         connectJob(search, [&](bool ok) {
             const auto results = QJsonDocument::fromJson(search.readAllStandardOutput()).object();
@@ -1348,20 +1417,27 @@ private:
                 const auto entries = results.value("matches").toArray();
                 for (const auto &entry : entries) {
                     const auto match = entry.toObject();
-                    auto *row = new QListWidgetItem(tr("%1 · %2 s\n%3")
-                        .arg(match.value("name").toString())
-                        .arg(match.value("start").toDouble(), 0, 'f', 3)
-                        .arg(match.value("excerpt").toString()), hits);
+                    const auto name = match.value("name").toString();
+                    const auto time = match.value("start").toDouble();
+                    const auto title = match.value("image").toBool() ? name : tr("%1 · %2 s").arg(name).arg(time, 0, 'f', 3);
+                    const auto text = scenes ? title : title + "\n" + match.value("excerpt").toString();
+                    auto *row = new QListWidgetItem(text, hits);
                     row->setData(Qt::UserRole, match);
                 }
                 if (entries.isEmpty()) {
-                    status->setText(results.value("indexed").toInt() > 0 ? tr("No matching words.")
-                                                                 : tr("No media in this project has a transcript."));
+                    const bool indexed = results.value("indexed").toInt() > 0;
+                    if (scenes)
+                        status->setText(indexed ? tr("No matching scenes.") : tr("No available pictures or videos."));
+                    else
+                        status->setText(indexed ? tr("No matching words.") : tr("No media in this project has a transcript."));
                 } else {
                     status->setText(results.value("truncated").toBool() ? tr("Showing the first %1 matches.").arg(entries.size())
                                                                        : tr("%n match(es)", nullptr, entries.size()));
                     hits->setCurrentRow(0);
                 }
+                const auto skipped = results.value("skipped").toInt();
+                if (scenes && skipped)
+                    status->setText(status->text() + "\n" + tr("%n source(s) could not be read.", nullptr, skipped));
             }
             refresh();
         });
@@ -2921,7 +2997,7 @@ private:
         exportTo(filename, rangeOnly);
     }
 
-    void run(QProcess &process, const QStringList &arguments) {
+    void run(QProcess &process, const QStringList &arguments, const QString &python = {}) {
         const QDir executable(QCoreApplication::applicationDirPath());
         auto script = executable.filePath("room_probe.py");
 #ifdef EDITROOM_INSTALLED_BACKEND
@@ -2930,7 +3006,7 @@ private:
 #endif
         QStringList parameters{"-B", script};
         parameters << arguments;
-        process.start(python_, parameters, QIODevice::ReadOnly);
+        process.start(python.isEmpty() ? python_ : python, parameters, QIODevice::ReadOnly);
     }
 
     void connectJob(QProcess &process, std::function<void(bool)> complete) {
@@ -3516,6 +3592,7 @@ private:
         attachTranscriptAction_->setEnabled(speedAction_->isEnabled() && (source->kind == "audio" || source->linked));
         transcribeAction_->setEnabled(attachTranscriptAction_->isEnabled() && !source->offline);
         findTranscriptAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
+        findSceneAction_->setEnabled(findTranscriptAction_->isEnabled());
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
@@ -3673,6 +3750,7 @@ private:
     QAction *attachTranscriptAction_;
     QAction *transcribeAction_;
     QAction *findTranscriptAction_;
+    QAction *findSceneAction_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
     QAction *editCaptionAction_;
