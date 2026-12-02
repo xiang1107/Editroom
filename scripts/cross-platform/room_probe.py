@@ -618,11 +618,96 @@ def playback_rate(value):
     return rate
 
 
+class SpeedRamp:
+    fields = ("inFrom", "inTo", "outFrom", "outTo")
+
+    def __init__(self, effect, middle):
+        if not isinstance(effect, dict):
+            raise ValueError("Speed ramp must be an object")
+        self.marks = tuple(float(effect[key]) for key in self.fields)
+        if any(not math.isfinite(value) for value in self.marks) or list(self.marks) != sorted(self.marks):
+            raise ValueError("Speed ramp points must be finite and in order")
+        self.start = float(playback_rate(effect["startSpeed"]))
+        self.middle = float(middle)
+        self.end = float(playback_rate(effect["endSpeed"]))
+
+    @staticmethod
+    def blend(first, second, progress):
+        eased = progress * progress * (3 - 2 * progress)
+        return first * (second / first) ** eased
+
+    def speed_at(self, seconds):
+        in_start, in_end, out_start, out_end = self.marks
+        if seconds < in_end:
+            if seconds <= in_start:
+                return self.start
+            return self.blend(self.start, self.middle, (seconds - in_start) / (in_end - in_start))
+        if seconds > out_start:
+            if seconds >= out_end:
+                return self.end
+            return self.blend(self.middle, self.end, (seconds - out_start) / (out_end - out_start))
+        return self.middle
+
+    def timeline_piece(self, first, last):
+        length = last - first
+        low = self.speed_at(first + length * 1e-10)
+        high = self.speed_at(last - length * 1e-10)
+        middle = self.speed_at((first + last) / 2)
+        if abs(low - high) < 1e-12 and abs(low - middle) < 1e-12:
+            return length / low
+        step = length / 24
+        total = 1 / low + 1 / high
+        total += sum((4 if index % 2 else 2) / self.speed_at(first + index * step)
+                     for index in range(1, 24))
+        return total * step / 3
+
+    def span(self, first, last):
+        if last < first:
+            return -self.span(last, first)
+        stops = [first, *(point for point in self.marks if first < point < last), last]
+        return sum(self.timeline_piece(a, b) for a, b in zip(stops, stops[1:]) if a < b)
+
+    def source(self, first, elapsed):
+        if not elapsed:
+            return first
+        forward = elapsed > 0
+        left = abs(elapsed)
+        stops = (self.marks if forward else reversed(self.marks))
+        for last in stops:
+            if (forward and last <= first) or (not forward and last >= first):
+                continue
+            duration = abs(self.span(first, last))
+            if left < duration:
+                low, high = 0, 1
+                for _ in range(34):
+                    fraction = (low + high) / 2
+                    position = first + (last - first) * fraction
+                    if abs(self.span(first, position)) < left:
+                        low = fraction
+                    else:
+                        high = fraction
+                return first + (last - first) * (low + high) / 2
+            left -= duration
+            first = last
+        return first + math.copysign(left, elapsed) * self.speed_at(first + math.copysign(1e-9, elapsed))
+
+
+def clip_ramp(clip, speed):
+    effect = clip.get("ramp")
+    return SpeedRamp(effect, speed) if effect is not None and plays_source(clip) else None
+
+
+def clip_source_after(clip, elapsed, speed=None):
+    speed = playback_rate(clip.get("speed")) if speed is None else speed
+    source = Fraction(str(clip["sourceStart"]))
+    ramp = clip_ramp(clip, speed)
+    return Fraction(str(ramp.source(float(source), float(elapsed)))) if ramp else source + elapsed * speed
+
+
 def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
-    defaults = dict.fromkeys(("ramp",
-                              "voiceIsolation"))
+    defaults = {"voiceIsolation": None}
     transition = clip.get("transitionIn")
     if transition is not None:
         valid = (kind == "video" and isinstance(transition, dict) and transition.get("kind") in ("dipToBlack", "dissolve", "wipe"))
@@ -678,6 +763,12 @@ def media_handles(clip, length, assets, fps):
     if asset is None:
         return 0, 0
     speed = playback_rate(clip.get("speed"))
+    ramp = clip_ramp(clip, speed)
+    if ramp:
+        initial = float(clip["sourceStart"])
+        end = ramp.source(initial, float(length / fps))
+        return (frame(max(0, ramp.span(0, initial)), fps),
+                frame(max(0, ramp.span(end, float(asset["duration"]))), fps))
     head = frame(Fraction(str(clip["sourceStart"])) / speed, fps)
     available = frame(Fraction(str(asset["duration"])) / speed, fps)
     return head, max(0, available - head - length)
@@ -689,7 +780,7 @@ def transition_layout(project, neighbors, assets, fps):
         return layout
     audio = {}
     for clip in project["clips"]:
-        if clip["kind"] == "audio" and clip.get("linkID") and not clip.get("reversed") and not clip.get("ramp"):
+        if clip["kind"] == "audio" and clip.get("linkID") and not clip.get("reversed"):
             audio.setdefault(clip["linkID"].lower(), {})[clip["trackID"].lower()] = clip
 
     def plan(clip):
@@ -825,10 +916,14 @@ def load_timeline(room, saved=None):
         shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
                      gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")),
                      freeze=bool(clip.get("freeze")), speed=clip.get("speed") or 1,
+                     ramp=clip.get("ramp") if plays_source(clip) else None,
                      reversed=bool(clip.get("reversed") or clip.get("reversedFrom")),
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
+        if plays_source(clip):
+            shown["sourceStart"] = clip["sourceStart"]
+            shown["sourceEnd"] = float(clip["sourceStart"]) + float(clip["duration"]) * float(shown["speed"])
         if clip["kind"] in ("video", "image", "solid"):
             shown["framing"] = clip.get("transform")
         if clip["kind"] == "text":
@@ -850,6 +945,7 @@ def load_timeline(room, saved=None):
         if not enabled or start == end:
             continue
         speed = validate_clip(clip, kind)
+        ramp = clip_ramp(clip, speed)
         grade = grade_settings(clip.get("grade"), room.parent)
         adjustment = None
         if clip["kind"] in ("video", "image"):
@@ -882,7 +978,7 @@ def load_timeline(room, saved=None):
         if not (solid or still or title):
             source_time = Fraction(str(clip["sourceStart"]))
             asset_duration = Fraction(str(asset["duration"]))
-            source = frame(source_time / speed, fps)
+            source = 0 if ramp else frame(source_time / speed, fps)
             available = max(1, frame(asset_duration / speed, fps))
             tolerance = Fraction(1, 1_000_000)
             if speed != 1:
@@ -891,6 +987,12 @@ def load_timeline(room, saved=None):
                 if source_time > asset_duration:
                     raise ValueError(f"Freeze clip {clip['id']} is past its source")
                 frozen_frame, source = min(source, available - 1), 0
+            elif ramp:
+                reach = ramp.source(float(source_time), float(clip_duration))
+                shown["sourceEnd"] = reach
+                tolerance = 1e-6 + ramp.speed_at(reach) / (2 * float(fps))
+                if source_time < 0 or source_time >= asset_duration or reach > float(asset_duration) + tolerance:
+                    raise ValueError(f"Clip {clip['id']} extends past its ramped source")
             elif source + end - start > available:
                 # Timeline boundaries and source times snap independently when changing frame rate.
                 # Retain the intended edit and fill a single rounded tail frame when necessary.
@@ -904,7 +1006,7 @@ def load_timeline(room, saved=None):
         if shown["offline"]:
             offline_clips.append(dict(name=shown["name"], start=render_start, end=render_end))
         else:
-            render_source = source - lead if plays_source(clip) else source
+            render_source = source - lead if plays_source(clip) and not ramp else source
             render_length = render_end - render_start
             entry = dict(id=clip["id"], start=render_start, end=render_end, source=render_source, path=shown["path"])
             if lead or tail:
@@ -934,6 +1036,10 @@ def load_timeline(room, saved=None):
                 entry["sourceLimit"] = source_limit
             if frozen_frame is not None:
                 entry.update(frozenFrame=frozen_frame, generatorLength=render_length)
+            if ramp:
+                entry["timeRamp"] = dict(effect=clip["ramp"], speed=float(speed), sourceStart=float(source_time),
+                                         phase=-lead, assetDuration=float(asset_duration), duration=render_length,
+                                         reversed=bool(clip.get("reversed")))
             if speed != 1 or clip.get("reversed"):
                 entry["speed"] = -float(speed) if clip.get("reversed") else float(speed)
             fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
@@ -1099,9 +1205,8 @@ def edit_clips(project, targets, cut, fps, operation):
             continue
         right_edge = dict(start=float(cut), duration=float(end - cut))
         if plays_source(clip):
-            source_time = Fraction(str(clip["sourceStart"]))
             shift = Fraction(frame_number - frame(start, fps), 1) / fps
-            right_edge["sourceStart"] = float(source_time + shift * speed)
+            right_edge["sourceStart"] = float(clip_source_after(clip, shift, speed))
         if operation == "trim-head":
             clip.update(right_edge)
             fit_framing(clip, float(cut - start))
@@ -1276,8 +1381,7 @@ def make_transition_room(project, incoming, outgoing, seconds, fps):
     removed = Fraction(space, 1) / fps
     previous_end = Fraction(str(incoming["start"])) + Fraction(str(incoming["duration"]))
     for clip in linked:
-        speed = playback_rate(clip.get("speed"))
-        clip["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + removed * speed)
+        clip["sourceStart"] = float(clip_source_after(clip, removed))
         clip["duration"] = float(Fraction(str(clip["duration"])) - removed)
         fit_framing(clip)
         limit_fades(clip)
@@ -1513,8 +1617,7 @@ def overwrite_clips(project, inserted):
                 tail = dict(clip, start=float(last), duration=float(end - last))
                 tail.pop("transitionIn", None)
                 if plays_source(tail):
-                    speed = playback_rate(clip.get("speed"))
-                    tail["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + (last - start) * speed)
+                    tail["sourceStart"] = float(clip_source_after(clip, last - start))
                 if keep_head:
                     tail["id"] = new_id()
                     if tail.get("fadeIn"):
@@ -1561,6 +1664,17 @@ def placed_clips(clips, offset):
 
 
 def speed_copy(room, destination, selected_clip, rate):
+    return retime_copy(room, destination, selected_clip, {"speed": float(playback_rate(rate))})
+
+
+def speed_ramp_copy(room, destination, selected_clip, value):
+    effect = json.loads(value)
+    if effect is not None:
+        SpeedRamp(effect, 1)
+    return retime_copy(room, destination, selected_clip, {"ramp": effect})
+
+
+def retime_copy(room, destination, selected_clip, settings):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -1569,7 +1683,6 @@ def speed_copy(room, destination, selected_clip, rate):
     edit_ids = {clip["id"] for clip in group if plays_source(clip)}
     if selected["id"] not in edit_ids:
         raise ValueError("Select a moving video or audio clip")
-    speed = playback_rate(rate)
     fps = Fraction(load_timeline(room, saved)["fps"])
     affected = {clip["trackID"].lower() for clip in group if clip["id"] in edit_ids}
     for track in affected:
@@ -1580,13 +1693,26 @@ def speed_copy(room, destination, selected_clip, rate):
             start, duration = (Fraction(str(clip[key])) for key in ("start", "duration"))
             if clip["id"] in edit_ids:
                 start += offset
-                old_speed = playback_rate(clip.get("speed"))
-                if old_speed != speed:
-                    span = duration * old_speed / speed
+                updates = dict(settings)
+                if updates.get("ramp") is not None:
+                    shift = float(clip["sourceStart"]) - float(selected["sourceStart"])
+                    updates["ramp"] = dict(updates["ramp"])
+                    for key in SpeedRamp.fields:
+                        updates["ramp"][key] = float(updates["ramp"][key]) + shift
+                if any(clip.get(key) != value for key, value in updates.items()):
+                    source = Fraction(str(clip["sourceStart"]))
+                    last = clip_source_after(clip, duration)
+                    clip.update(updates)
+                    speed = playback_rate(clip.get("speed"))
+                    ramp = clip_ramp(clip, speed)
+                    span = ramp.span(float(source), float(last)) if ramp else (last - source) / speed
                     snapped = Fraction(max(1, frame(span, fps)), 1) / fps
                     offset += snapped - duration
                     duration = snapped
-                    clip.update(duration=float(duration), speed=float(speed))
+                    clip["duration"] = float(duration)
+                    if clip.get("ramp") is None:
+                        clip.pop("ramp", None)
+                    fit_framing(clip)
                     limit_fades(clip)
             start = max(start, previous_end)
             clip["start"] = float(start)
@@ -1614,9 +1740,13 @@ def reverse_copy(room, destination, selected_clip):
             if not plays_source(clip) or clip.get("reversedFrom") or bool(clip.get("reversed")) == backwards:
                 continue
             duration = durations[clip["assetID"].lower()]
-            start = Fraction(str(clip["sourceStart"]))
-            span = Fraction(str(clip["duration"])) * playback_rate(clip.get("speed"))
-            clip["sourceStart"] = float(max(0, duration - start - span))
+            source_end = clip_source_after(clip, Fraction(str(clip["duration"])))
+            clip["sourceStart"] = float(max(0, duration - source_end))
+            effect = clip.get("ramp")
+            if effect:
+                original = [float(effect[key]) for key in SpeedRamp.fields]
+                mirror = dict(zip(SpeedRamp.fields, (float(duration) - point for point in reversed(original))))
+                clip["ramp"] = dict(effect, **mirror, startSpeed=effect["endSpeed"], endSpeed=effect["startSpeed"])
             if backwards:
                 clip["reversed"] = True
             else:
@@ -1644,13 +1774,21 @@ def freeze_copy(room, destination, selected_clip, position, seconds):
     if selected["kind"] != "video" or selected.get("freeze") or not frame(start, fps) <= position < frame(finish, fps):
         raise ValueError("Select a moving video clip at the playhead")
     speed = playback_rate(selected.get("speed"))
-    source = frame(Fraction(str(selected["sourceStart"])) / speed, fps) + position - frame(start, fps)
-    if selected.get("reversed"):
-        asset = next(asset for asset in project["assets"] if asset["id"].lower() == selected["assetID"].lower())
-        available = frame(Fraction(str(asset["duration"])) / speed, fps)
-        source = max(0, available - 1 - source)
+    displacement = Fraction(position - frame(start, fps), 1) / fps
+    if clip_ramp(selected, speed):
+        clock = clip_source_after(selected, displacement, speed)
+        if selected.get("reversed"):
+            asset = next(asset for asset in project["assets"] if asset["id"].lower() == selected["assetID"].lower())
+            clock = max(0, Fraction(str(asset["duration"])) - 1 / fps - clock)
+    else:
+        source = frame(Fraction(str(selected["sourceStart"])) / speed, fps) + position - frame(start, fps)
+        if selected.get("reversed"):
+            asset = next(asset for asset in project["assets"] if asset["id"].lower() == selected["assetID"].lower())
+            available = frame(Fraction(str(asset["duration"])) / speed, fps)
+            source = max(0, available - 1 - source)
+        clock = source * speed / fps
     frozen = dict(make_clip("video", selected["trackID"], float(cut), float(hold)),
-                  assetID=selected["assetID"], sourceStart=float(source * speed / fps), freeze=True)
+                  assetID=selected["assetID"], sourceStart=float(clock), freeze=True)
     for key in ("grade", "transform"):
         if key in selected:
             frozen[key] = selected[key]
@@ -2253,12 +2391,12 @@ def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
     duration = Fraction(str(fresh["duration"]))
     tolerance = Fraction(1, 1_000_000)
     for clip in clips:
-        if clip.get("ramp") or clip.get("reversed") or clip.get("reversedFrom"):
+        if clip.get("reversed") or clip.get("reversedFrom"):
             required = Fraction(str(asset["duration"]))
         else:
             required = Fraction(str(clip.get("sourceStart", 0)))
             if not clip.get("freeze"):
-                required += Fraction(str(clip["duration"])) * Fraction(str(clip.get("speed", 1)))
+                required = clip_source_after(clip, Fraction(str(clip["duration"])))
         if asset["kind"] != "image" and required > duration + tolerance:
             raise ValueError("The replacement is too short for an existing timeline clip")
 
@@ -2579,6 +2717,45 @@ def playback_lanes(tracks):
             yield dict(track, clips=lane)
 
 
+def remap_link(chain, clip, fps, audio):
+    values = clip["timeRamp"]
+    ramp = SpeedRamp(values["effect"], values["speed"])
+    rate = float(fps)
+    start, phase, asset_duration = (values[key] for key in ("sourceStart", "phase", "assetDuration"))
+    first, last = clip["source"], clip["source"] + clip["end"] - clip["start"]
+    duration = values["duration"]
+    positions = {first, last}
+    for point in ramp.marks:
+        nearest = round(ramp.span(start, point) * rate - phase)
+        if first < nearest < last:
+            positions.add(nearest)
+    for lower, upper in zip((ramp.marks[0], ramp.marks[2]), (ramp.marks[1], ramp.marks[3])):
+        lo = max(first, math.floor(ramp.span(start, lower) * rate - phase))
+        hi = min(last, math.ceil(ramp.span(start, upper) * rate - phase))
+        if lo < hi:
+            positions.update(range(lo, hi, max(1, math.ceil((hi - lo) / 1000))))
+            positions.add(hi)
+    complete = sorted(positions)
+    source_times = [ramp.source(start, (position + phase) / rate) for position in complete]
+    if values["reversed"]:
+        source_times = [asset_duration - 1 / rate - position for position in source_times]
+    source_times = [min(max(0, position), max(0, asset_duration - 1e-8)) for position in source_times]
+    mapping = ";".join(f"{position}={time:.10f}" for position, time in zip(complete, source_times))
+    properties(chain, length=duration, eof="pause")
+    chain.set("in", "0")
+    chain.set("out", str(duration - 1))
+    link = ET.SubElement(chain, "link")
+    properties(link, mlt_service="timeremap", time_map=mapping, image_mode="nearest")
+    if audio:
+        compensation = []
+        for left, right, source_left, source_right in zip(complete, complete[1:], source_times, source_times[1:]):
+            speed = abs(source_right - source_left) * rate / (right - left)
+            inverse = 1 / speed if speed > 1e-8 else 1
+            compensation.append(f"{left}={inverse:.10f}")
+        correction = ET.SubElement(chain, "filter")
+        properties(correction, mlt_service="rbpitch", pitchscale=";".join(compensation))
+
+
 def shadow_lanes(tracks):
     for track in playback_lanes(tracks):
         shadows = [dict(clip, shadowOnly=True) for clip in track["clips"] if "dropShadow" in clip]
@@ -2623,6 +2800,10 @@ def write_mlt(timeline, destination):
                 sample = str(clip["frozenFrame"])
                 ET.SubElement(chain, "entry", producer=media_id, repeat=str(clip["generatorLength"]),
                               **{"in": sample, "out": sample})
+            elif "timeRamp" in clip:
+                chain = ET.SubElement(root, "chain", id=identifier)
+                properties(chain, mlt_service="avformat", resource=clip["path"])
+                remap_link(chain, clip, fps, track["kind"] == "audio")
             elif "speed" in clip:
                 chain = ET.SubElement(root, "producer", id=identifier)
                 speed = format(clip["speed"], ".12g")
@@ -2848,6 +3029,7 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
     edits.add_argument("--clip-drop-shadow", metavar="JSON", help="Set a visual clip shadow")
     edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
     edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
@@ -2951,6 +3133,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.speed_ramp is not None:
+        operation = "speed-ramp"
     if args.clip_drop_shadow is not None:
         operation = "clip-drop-shadow"
     if args.clip_mask is not None:
@@ -2996,7 +3180,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -3095,6 +3279,8 @@ def main():
             timeline = reverse_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif operation == "speed":
             timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed)
+        elif operation == "speed-ramp":
+            timeline = speed_ramp_copy(room, args.save_copy.resolve(), args.selected_clip, args.speed_ramp)
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)

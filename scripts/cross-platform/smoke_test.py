@@ -1407,6 +1407,105 @@ def verify_drop_shadow(room, invocation, tool, melt=None):
             f"The mask shadow did not override the clip's green shadow: {tuple(gray_shadow)}")
 
 
+def verify_speed_ramp(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    document = json.loads(room.read_text(encoding="utf-8"))
+    project = document["project"]
+    _, picture, audio, _ = project["clips"]
+    picture = dict(picture, start=0, sourceStart=0, duration=1.5)
+    audio = dict(audio, start=0, duration=1.5)
+    project["clips"] = [picture, audio]
+    original = room.with_name("ramp-original.room")
+    original.write_text(json.dumps(document), encoding="utf-8")
+    values = dict(inFrom=0.25, inTo=0.65, outFrom=0.95, outTo=1.35, startSpeed=0.5, endSpeed=2)
+
+    def edit(source, label, *options):
+        output = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), *options, "--selected-clip", picture["id"], "--save-copy", str(output)],
+            encoding="utf-8"))
+        clips = json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+        return output, plan, clips
+
+    ramped, plan, clips = edit(original, "ramp-applied", "--speed-ramp", json.dumps(values))
+    require(all(clip["ramp"] == values and clip["duration"] == clips[0]["duration"] for clip in clips)
+            and 48 <= plan["frames"] <= 61 and plan["focusClip"] == picture["id"],
+            "Applying the ramp failed to retime linked audio and video together")
+    split, _, pieces = edit(ramped, "ramp-split", "--split-frame", "23")
+    right = [clip for clip in pieces if clip["start"] > 0]
+    require(len(right) == 2 and all(0.3 < clip["sourceStart"] < 0.5 and clip["ramp"] == values for clip in right)
+            and len({clip["linkID"] for clip in right}) == 1,
+            "Splitting lost the source-time ramp or broke the linked pair")
+    head, _, head_clips = edit(ramped, "ramp-head", "--trim-head", "23")
+    require(all(abs(clip["sourceStart"] - right[0]["sourceStart"]) < 1e-8 for clip in head_clips),
+            "Head trim did not use the same source time as a split")
+    reversed_room, _, reversed_clips = edit(ramped, "ramp-reversed", "--reverse-clip")
+    require(all(clip["reversed"] and clip["ramp"]["startSpeed"] == 2 and clip["ramp"]["endSpeed"] == 0.5
+                and clip["ramp"]["inTo"] > clip["ramp"]["inFrom"] for clip in reversed_clips),
+            "Reversing failed to mirror the speed curve")
+    _, fast_plan, fast_clips = edit(ramped, "ramp-faster-middle", "--clip-speed", "1.5")
+    require(fast_plan["frames"] < plan["frames"] and all(clip["ramp"] == values and clip["speed"] == 1.5
+                                                        for clip in fast_clips),
+            "Changing the middle speed discarded the curve or did not retime the footage")
+    frozen, _, frozen_clips = edit(ramped, "ramp-freeze", "--freeze-frame", "23", "0.2")
+    held = next(clip for clip in frozen_clips if clip.get("freeze"))
+    require(abs(held["sourceStart"] - right[0]["sourceStart"]) < 1e-8 and "ramp" not in held,
+            "Freeze held a different source frame from the ramped cut")
+    cleared, clear_plan, clear_clips = edit(ramped, "ramp-cleared", "--speed-ramp", "null")
+    require(all("ramp" not in clip for clip in clear_clips) and abs(clear_plan["frames"] - 45) <= 1,
+            "Removing the ramp failed to restore the footage span at constant speed")
+    rejected = room.with_name("ramp-rejected.room")
+    for invalid in (dict(values, startSpeed=0), dict(values, outFrom=0.3), dict(values, inTo="nan")):
+        result = subprocess.run([*command, str(original), "--speed-ramp", json.dumps(invalid),
+                                 "--selected-clip", picture["id"], "--save-copy", str(rejected)],
+                                capture_output=True)
+        require(result.returncode and not rejected.exists(), "Invalid ramp points or rates were written")
+
+    if melt is None:
+        return
+
+    def sample(project, label, position):
+        output = room.with_name(label + ".png")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--frame", str(position)],
+                       check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    before_cut = sample(ramped, "ramp-twenty-three", 23)
+    require(before_cut[1] > 100 and max(before_cut[0], before_cut[2]) < 25,
+            "The eased slow start did not retain the first part of the source")
+    verify_pixel(45, sample(original, "ramp-original-frame", 23))
+    verify_pixel(45, sample(ramped, "ramp-after-change", 33))
+    verify_pixel(45, sample(reversed_room, "ramp-reversed-head", 2))
+    terminal = sample(reversed_room, "ramp-reversed-tail", plan["frames"] - 2)
+    require(terminal[1] > 100 and max(terminal[0], terminal[2]) < 25,
+            "The reversed ramp did not end on the initial source footage")
+    require(sample(split, "ramp-split-seek", 23) == before_cut == sample(head, "ramp-head-seek", 23),
+            "Split or trim changed the displayed source frame")
+    held_pixel = sample(frozen, "ramp-held-frame", 25)
+    require(held_pixel[1] > 100 and max(held_pixel[0], held_pixel[2]) < 25,
+            "Freeze lost the ramped source image")
+
+    marked = room.with_name("ramp-marked.mp4")
+    subprocess.run([*command, str(ramped), "--render", str(marked), "--melt", melt, "--export-range", "22", "36"],
+                   check=True)
+    pixels = ffmpeg(tool, "-i", str(marked), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-threads", "1", "-")
+    require(len(pixels) == 42 and pixels[1] > 100 and pixels[-1] > 200,
+            "Marked export restarted the ramp at the wrong source time")
+
+    sound = room.with_name("ramp-pitch.wav")
+    subprocess.run([*command, str(ramped), "--render", str(sound), "--melt", melt], check=True)
+    with wave.open(str(sound)) as pcm:
+        require(pcm.getframerate() == 48000 and pcm.getnchannels() == 2, "Unexpected retimed audio format")
+        waveform = [pair[0] for pair in struct.iter_unpack("<hh", pcm.readframes(pcm.getnframes()))]
+    for start in (4000, 54000, 68000):
+        segment = waveform[start:start + 4800]
+        count = sum(a < 0 <= b for a, b in zip(segment, segment[1:]))
+        require(40 <= count <= 49 and max(segment) > 120,
+                f"Variable speed changed the 440 Hz source pitch near sample {start}: {count * 10} Hz")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2892,6 +2991,8 @@ def main():
         print("PASS: rotated, rounded and feathered masks, keep outside, framing and image alpha", flush=True)
         verify_drop_shadow(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
+        verify_speed_ramp(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

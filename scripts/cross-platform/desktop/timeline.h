@@ -36,6 +36,9 @@ struct TimelineClip {
     bool frozen;
     double speed;
     bool reversed;
+    QJsonObject ramp;
+    double sourceStart;
+    double sourceEnd;
 };
 
 struct TimelineTrack {

@@ -179,7 +179,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
-                                   clip.value("reversed").toBool()});
+                                   clip.value("reversed").toBool(), clip.value("ramp").toObject(),
+                                   clip.value("sourceStart").toDouble(), clip.value("sourceEnd").toDouble()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -401,6 +402,8 @@ private:
         freezeAction_->setObjectName("freezeFrame");
         speedAction_ = edit->addAction(tr("Set clip speed..."), this, [this] { setClipSpeed(); });
         speedAction_->setObjectName("setClipSpeed");
+        speedRampAction_ = edit->addAction(tr("Set speed ramp..."), this, [this] { setClipSpeedRamp(); });
+        speedRampAction_->setObjectName("setClipSpeedRamp");
         reverseAction_ = edit->addAction(tr("Reverse clip"), this, [this] {
             applyTimelineEdit({"--reverse-clip", "--selected-clip", timeline_->selectedClip()});
         });
@@ -795,6 +798,72 @@ private:
         if (const auto *video = timeline_->selectedClipOfKind(true))
             return video->kind == "video" && !video->frozen ? video : nullptr;
         return timeline_->selectedClipOfKind(false);
+    }
+
+    void setClipSpeedRamp() {
+        const auto *clip = selectedSourceClip();
+        if (!clip || !speedRampAction_->isEnabled()) return;
+        const auto id = clip->id;
+        const auto effect = clip->ramp;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Speed ramp"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable speed ramp"));
+        enabled->setObjectName("speedRampEnabled");
+        enabled->setChecked(true);
+        layout->addRow(enabled);
+        layout->addRow(tr("Source range"),
+                       new QLabel(tr("%1–%2 s").arg(clip->sourceStart, 0, 'f', 3).arg(clip->sourceEnd, 0, 'f', 3)));
+        const auto range = clip->sourceEnd - clip->sourceStart;
+        const QStringList keys{"inFrom", "inTo", "outFrom", "outTo", "startSpeed", "endSpeed"};
+        const QStringList labels{tr("Ease-in starts"), tr("Ease-in ends"), tr("Ease-out starts"),
+                                 tr("Ease-out ends"), tr("Starting speed"), tr("Ending speed")};
+        const std::vector<double> defaults{clip->sourceStart + range * 0.1, clip->sourceStart + range * 0.3,
+                                           clip->sourceEnd - range * 0.3, clip->sourceEnd - range * 0.1,
+                                           clip->speed, clip->speed};
+        std::vector<QDoubleSpinBox *> inputs;
+        for (int index = 0; index < keys.size(); ++index) {
+            auto *input = new QDoubleSpinBox;
+            input->setObjectName(QStringLiteral("speedRamp-") + keys[index]);
+            const bool time = index < 4;
+            input->setDecimals(time ? 3 : 2);
+            input->setRange(time ? -864000 : 5, time ? 864000 : 10000);
+            input->setSuffix(time ? tr(" s") : tr("%"));
+            input->setSingleStep(time ? 0.05 : 5);
+            input->setValue(effect.value(keys[index]).toDouble(defaults[index]) * (time ? 1 : 100));
+            inputs.push_back(input);
+            layout->addRow(labels[index], input);
+        }
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        const auto refresh = [&] {
+            const bool active = enabled->isChecked();
+            for (auto *input : inputs) input->setEnabled(active);
+            const bool ordered = std::is_sorted(inputs.begin(), inputs.begin() + 4,
+                                                 [](auto *a, auto *b) { return a->value() < b->value(); });
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!active || ordered);
+        };
+        connect(enabled, &QCheckBox::toggled, &dialog, refresh);
+        for (auto *input : inputs)
+            connect(input, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, refresh);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            for (int index = 0; index < keys.size(); ++index)
+                inputs[index]->setValue(defaults[index] * (index < 4 ? 1 : 100));
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        refresh();
+        if (dialog.exec() != QDialog::Accepted) return;
+        QString json = "null";
+        if (enabled->isChecked()) {
+            QJsonObject ramp;
+            for (int index = 0; index < keys.size(); ++index)
+                ramp[keys[index]] = inputs[index]->value() / (index < 4 ? 1 : 100);
+            json = QString::fromUtf8(QJsonDocument(ramp).toJson(QJsonDocument::Compact));
+        }
+        applyTimelineEdit({"--speed-ramp", json, "--selected-clip", id});
     }
 
     void setClipSpeed() {
@@ -2379,6 +2448,7 @@ private:
         closeGapsAction_->setEnabled(openButton_->isEnabled() && timeline_->canCloseAllGaps());
         const auto *source = selectedSourceClip();
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);
+        speedRampAction_->setEnabled(speedAction_->isEnabled());
         reverseAction_->setEnabled(speedAction_->isEnabled());
         reverseAction_->setText(source && source->reversed ? tr("Play clip forward") : tr("Reverse clip"));
         updatePlayheadActions();
@@ -2501,6 +2571,7 @@ private:
     QAction *detachAudioAction_;
     QAction *freezeAction_;
     QAction *speedAction_;
+    QAction *speedRampAction_;
     QAction *reverseAction_;
     QAction *framingAction_;
     QAction *zoomAction_;
