@@ -216,7 +216,7 @@ def validate_clip(clip, kind):
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
     if transition is not None:
-        valid = (kind == "video" and isinstance(transition, dict) and transition.get("kind") in ("dipToBlack", "dissolve"))
+        valid = (kind == "video" and isinstance(transition, dict) and transition.get("kind") in ("dipToBlack", "dissolve", "wipe"))
         if not valid:
             raise ValueError(f"Clip {clip['id']} uses an unsupported transition")
         duration = float(transition["duration"])
@@ -305,7 +305,7 @@ def transition_layout(project, neighbors, assets, fps):
             first, last = cut - half, cut + half
             plan(outgoing)["fades"].append((False, first, cut, False))
             plan(incoming)["fades"].append((True, cut, last, False))
-        elif kind == "dissolve":
+        elif kind in ("dissolve", "wipe"):
             want = frame(min(seconds, float(min(out_length, in_length) / fps)), fps)
             head, _ = media_handles(incoming, in_length, assets, fps)
             _, end_room = media_handles(outgoing, out_length, assets, fps)
@@ -318,7 +318,10 @@ def transition_layout(project, neighbors, assets, fps):
                 tail = min(want, end_room)
                 plan(outgoing)["tail"] = tail
             first, last = cut - lead, cut + tail
-            plan(incoming)["fades"].append((True, first, last, False))
+            if kind == "wipe":
+                plan(incoming)["wipe"] = (first, last)
+            else:
+                plan(incoming)["fades"].append((True, first, last, False))
         else:
             continue
 
@@ -333,7 +336,7 @@ def transition_layout(project, neighbors, assets, fps):
             if before_end != cut or after_start != cut:
                 continue
             outgoing_plan, incoming_plan = plan(before), plan(after)
-            if kind == "dissolve":
+            if kind != "dipToBlack":
                 head, _ = media_handles(after, after_end - cut, assets, fps)
                 _, end_room = media_handles(before, cut - before_start, assets, fps)
                 outgoing_plan["tail"] = min(tail, end_room)
@@ -342,7 +345,7 @@ def transition_layout(project, neighbors, assets, fps):
             else:
                 out_end, in_start = cut, cut
             out_begin, in_end = max(first, before_start), min(last, after_end)
-            power = kind == "dissolve"
+            power = kind != "dipToBlack"
             if out_begin < out_end:
                 outgoing_plan["fades"].append((False, out_begin, out_end, power))
             if in_start < in_end:
@@ -476,6 +479,12 @@ def load_timeline(room, saved=None):
             entry = dict(id=clip["id"], start=render_start, end=render_end, source=render_source, path=shown["path"])
             if lead or tail:
                 entry.update(cutStart=start, cutEnd=end)
+            if "wipe" in transition_plan:
+                first, last = transition_plan["wipe"]
+                origin = render_source - render_start
+                entry["wipe"] = (first + origin, last + origin)
+                if asset and asset.get("width", 0) > 0 and asset.get("height", 0) > 0:
+                    entry["wipeAspect"] = asset["width"] / asset["height"]
             if lead and motions:
                 entry["framingOffset"] = -lead
             if framing:
@@ -535,7 +544,7 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
-    composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip
+    composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip or "wipe" in clip
                     for track in active_tracks for clip in track["clips"])
     markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
                     tint=marker.get("tint", "yellow"))
@@ -830,7 +839,7 @@ def clip_transition_copy(room, destination, clip_id, kind, seconds):
     clip = editable_clip(project, clip_id, "video")
     if kind == "none":
         clip.pop("transitionIn", None)
-    elif kind in ("dipToBlack", "dissolve"):
+    elif kind in ("dipToBlack", "dissolve", "wipe"):
         duration = float(seconds)
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("Transition duration must be finite and positive")
@@ -839,7 +848,7 @@ def clip_transition_copy(room, destination, clip_id, kind, seconds):
         if previous is None:
             raise ValueError("The selected clip needs a touching clip before it on the same track")
         clip["transitionIn"] = dict(clip.get("transitionIn") or {}, kind=kind, duration=duration)
-        if kind == "dissolve":
+        if kind != "dipToBlack":
             make_transition_room(project, clip, previous, duration, fps)
     else:
         raise ValueError("Choose a supported transition")
@@ -1981,7 +1990,7 @@ def framing_at(clip, time):
 
 def track_geometry(clips, width, height, fps):
     default = f"0/0:{width}x{height}:100"
-    if not any("framing" in clip for clip in clips):
+    if not any("framing" in clip or "wipe" in clip for clip in clips):
         return default
 
     def origin(position, canvas, extent):
@@ -2012,14 +2021,35 @@ def track_geometry(clips, width, height, fps):
                     positions.add(high)
                     if low > start:
                         positions.add(low - 1)
+        wipe = clip.get("wipe")
+        if wipe:
+            first = max(start, start + wipe[0] - clip["source"])
+            last = min(end, start + wipe[1] - clip["source"])
+            if first <= last:
+                positions.update(range(first, last + 1, max(1, math.ceil((last - first) / 512))))
+                positions.add(last)
         for position in sorted(positions):
-            geometry = default
+            w, h, left, top = width, height, 0, 0
             if "framing" in clip:
                 scale, x, y = framing_at(clip, (position - start + offset) / fps)
                 w, h = max(1, round(width * scale)), max(1, round(height * scale))
-                geometry = f"{origin(x, width, w)}/{origin(y, height, h)}:{w}x{h}:100"
-            values[position] = geometry
+                left, top = origin(x, width, w), origin(y, height, h)
+            opacity = 1
+            if wipe:
+                source_frame = clip["source"] + position - start
+                progress = fade_value((source_frame - wipe[0]) / (wipe[1] - wipe[0]), "smooth")
+                if progress < 1:
+                    picture_width = max(1, min(w, h * clip.get("wipeAspect", width / height)))
+                    picture_left = left + (w - picture_width) / 2
+                    opacity = min(1, max(0, (progress * width - picture_left) / picture_width))
+            values[position] = f"{left}/{top}:{w}x{h}:{opacity:.8g}"
     return ";".join(f"{position}={geometry}" for position, geometry in values.items())
+
+
+def wipe_gradient(destination, width):
+    columns = min(width, 4096)
+    gradient = b"".join(round((i + 0.5) * 65535 / columns).to_bytes(2, "big") for i in range(columns))
+    destination.write_bytes(f"P5\n{columns} 1\n65535\n".encode("ascii") + gradient)
 
 
 def slice_clip(clip, start, end, timeline_start=0):
@@ -2063,6 +2093,7 @@ def write_mlt(timeline, destination):
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
     aspect = Fraction(width, height)
     tracks = list(playback_lanes(timeline["tracks"]))
+    wipe_mask = None
     root = ET.Element("mlt", producer="timeline")
     ET.SubElement(root, "profile", width=str(width), height=str(height), progressive="1",
                   frame_rate_num=str(fps.numerator), frame_rate_den=str(fps.denominator),
@@ -2148,6 +2179,11 @@ def write_mlt(timeline, destination):
             properties(transition, mlt_service="composite", a_track=0, b_track=number,
                        geometry=track_geometry(track["clips"], width, height, float(fps)), progressive=1, fill=1,
                        halign="centre", valign="middle")
+            if any("wipe" in clip for clip in track["clips"]):
+                if wipe_mask is None:
+                    wipe_mask = destination.parent / "wipe.pgm"
+                    wipe_gradient(wipe_mask, width)
+                properties(transition, luma=wipe_mask.as_posix(), softness=0)
     ET.ElementTree(root).write(destination, encoding="utf-8", xml_declaration=True)
 
 
@@ -2250,7 +2286,7 @@ def main():
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--clip-transition", nargs=2, metavar=("KIND", "SECONDS"),
-                       help="Set a transition into the selected clip (dipToBlack, dissolve, or none)")
+                       help="Set a transition into the selected clip (dipToBlack, dissolve, wipe, or none)")
     edits.add_argument("--clip-axis", nargs=2, metavar=("AXIS", "JSON"),
                        help="Animate a visual clip's x or y position, or set null to remove the move")
     edits.add_argument("--clip-zoom", metavar="JSON", help="Set a visual clip's zoom animation, or null to remove it")

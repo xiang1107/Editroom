@@ -814,6 +814,68 @@ def verify_dissolve(room, invocation, tool, melt=None):
             f"Linked sound did not use an equal-power crossfade: {before:.0f}, {after:.0f}, {cross_left:.0f}, {cross_right:.0f}")
 
 
+def verify_wipe(room, invocation, tool, melt=None):
+    source = room.with_name("wipe-source.room")
+    document = touching_fixture(room)
+    source.write_text(json.dumps(document), encoding="utf-8")
+    incoming = document["project"]["clips"][1]
+    command = invocation[:-1]
+
+    def change(project, name, *options):
+        output = room.with_name(name + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(project), *options, "--selected-clip", incoming["id"], "--save-copy", str(output)],
+            encoding="utf-8"))
+        return output, plan
+
+    wipe, plan = change(source, "wipe-edit", "--clip-transition", "wipe", "0.4")
+    clips = json.loads(wipe.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips[1] == dict(incoming, transitionIn=dict(kind="wipe", duration=0.4))
+            and clips[::2] == document["project"]["clips"][::2] and plan["frames"] == 75,
+            "Wipe changed the sound or cut position")
+    wipe_video = next(track["clips"][1] for track in plan["tracks"] if track["kind"] == "video")
+    require(wipe_video["start"] == 33 and "wipe" in wipe_video and "videoFades" not in wipe_video,
+            "Wipe did not use the incoming handle")
+    framed, _ = change(wipe, "wipe-framed", "--clip-framing", "0.5", "0.2", "0")
+    if melt is None:
+        return
+
+    def render(project, name, *options):
+        output = room.with_name(name)
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, *options], check=True)
+        return output
+
+    def rgb(output):
+        return ffmpeg(tool, "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+
+    def pixels(data, x, n=0):
+        offset = ((n * HEIGHT + HEIGHT // 2) * WIDTH + x) * 3
+        return data[offset:offset + 3]
+
+    def green(pixel):
+        return len(pixel) == 3 and pixel[1] > 75 and pixel[0] < 65 and pixel[2] < 65
+
+    before = rgb(render(wipe, "wipe-before.png", "--frame", "33"))
+    middle = rgb(render(wipe, "wipe-middle.png", "--frame", "39"))
+    after = rgb(render(wipe, "wipe-after.png", "--frame", "47"))
+    verify_pixel(15, pixels(before, 20))
+    require(green(pixels(middle, 25)), "Wipe did not reveal the left of the incoming picture")
+    verify_pixel(15, pixels(middle, 130))
+    verify_pixel(45, pixels(after, 130))
+
+    offset = rgb(render(framed, "wipe-framed-middle.png", "--frame", "41"))
+    require(green(pixels(offset, 94)), "Wipe did not reveal the shifted clip before the sequence wipe edge")
+    verify_pixel(15, pixels(offset, 130))
+    cut = rgb(render(wipe, "wipe-range.mp4", "--export-range", "37", "49"))
+    require(len(cut) == 12 * WIDTH * HEIGHT * 3 and green(pixels(cut, 25, 2)),
+            "Marked export shifted the wipe relative to the cut")
+    verify_pixel(15, pixels(cut, 130, 2))
+
+    samples = mono_samples(tool, render(wipe, "wipe-sound.wav"))
+    slow, high = tone_amplitude(samples, 1.25, 440), tone_amplitude(samples, 1.25, 880)
+    require(slow > 400 and high > 400 and 0.75 < slow / high < 1.25, "Wipe did not preserve the linked audio crossfade")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2281,6 +2343,8 @@ def main():
         print("PASS: dip-to-black picture and aligned audio through the cut and marked export", flush=True)
         verify_dissolve(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: dissolve using incoming or outgoing handles, linked audio and marked exports", flush=True)
+        verify_wipe(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: eased left-to-right wipe, shifted framing, linked audio and marked exports", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
