@@ -591,6 +591,64 @@ def verify_zoom(room, invocation, tool, melt=None):
         verify_pixel(expected, pixel)
 
 
+def verify_axis_motion(room, invocation, tool, melt=None):
+    original = json.loads(room.read_text(encoding="utf-8"))["project"]["clips"]
+    video = original[1]
+    command = invocation[:-1]
+
+    def change(source, name, *options):
+        target = room.with_name(name + ".room")
+        subprocess.run([*command, str(source), *options, "--selected-clip", video["id"], "--save-copy", str(target)],
+                       check=True, capture_output=True)
+        return target
+
+    x_move = dict(mode="in", **{"from": -0.33}, p1=0, p2=0.4, p3=1, p4=1, smooth=False)
+    y_move = dict(mode="inOut", **{"from": -0.25}, p1=0, p2=0.4, p3=0.7, p4=0.95, smooth=True)
+    static = ("--clip-framing", "0.45", "0.33", "0.25")
+    framed = change(room, "axes-framed", *static)
+    horizontal = change(framed, "axes-horizontal", "--clip-axis", "x", json.dumps(x_move))
+    both = change(horizontal, "axes-both", "--clip-axis", "y", json.dumps(y_move))
+    zoom = dict(mode="in", **{"from": 0.55}, p1=0.05, p2=0.4, p3=1, p4=1, smooth=True)
+    zoomed = change(both, "axes-with-zoom", "--clip-zoom", json.dumps(zoom))
+    composed = change(zoomed, "axes-composed", *static)
+    clips = json.loads(composed.read_text(encoding="utf-8"))["project"]["clips"]
+    expected = dict(scale=0.45, x=0.33, y=0.25, xMove=x_move, yMove=y_move, zoom=zoom)
+    require(clips == [original[0], dict(video, transform=expected), *original[2:]],
+            "Axis animation changed the linked clip or discarded another move")
+    disabled = change(composed, "axes-horizontal-disabled", "--clip-axis", "x", "null")
+    transform = json.loads(disabled.read_text(encoding="utf-8"))["project"]["clips"][1]["transform"]
+    require(transform == {key: value for key, value in expected.items() if key != "xMove"},
+            "Removing a move cleared independent framing settings")
+    split = change(composed, "axes-split", "--split-frame", "45")
+    parts = [clip for clip in json.loads(split.read_text(encoding="utf-8"))["project"]["clips"]
+             if clip["trackID"] == video["trackID"]]
+    move = parts[1]["transform"]["yMove"]
+    require(move["from"] == -0.25 and abs(move["p3"] - 0.2) < 1e-9 and abs(move["p4"] - 0.45) < 1e-9,
+            "Axis keyframes did not move with the split")
+    rejected = room.with_name("axes-rejected.room")
+    for axis, data in (("z", x_move), ("x", dict(x_move, **{"from": "nan"}))):
+        invalid = subprocess.run([*invocation, "--clip-axis", axis, json.dumps(data),
+                                  "--selected-clip", video["id"], "--save-copy", str(rejected)], capture_output=True)
+        require(invalid.returncode != 0 and not rejected.exists(), "Invalid axis animation was saved")
+
+    if melt is None:
+        return
+
+    def proof(source, filename, coordinates, *options):
+        output = room.with_name(filename)
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, *options], check=True)
+        pixels = ffmpeg(tool, "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+        for frame, x, y, expected_color in coordinates:
+            index = ((frame * HEIGHT + y) * WIDTH + x) * 3
+            verify_pixel(expected_color, pixels[index:index + 3])
+
+    proof(composed, "axes-start.png", ((0, 25, 22, 45), (0, 130, 65, 15)), "--frame", "31")
+    proof(composed, "axes-target.png", ((0, 25, 22, 15), (0, 130, 65, 45)), "--frame", "44")
+    proof(composed, "axes-end.png", ((0, 130, 22, 45), (0, 130, 65, 15)), "--frame", "59")
+    proof(composed, "axes-range.mp4", ((3, 25, 22, 45), (16, 130, 65, 45), (31, 130, 22, 45)),
+          "--export-range", "28", "60")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2052,6 +2110,8 @@ def main():
         print("PASS: static clip framing, transparent stills, reset, seek and marked export", flush=True)
         verify_zoom(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: native zoom animations, split timing, seek and marked export", flush=True)
+        verify_axis_motion(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: independent horizontal and vertical animation with zoom and marked exports", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

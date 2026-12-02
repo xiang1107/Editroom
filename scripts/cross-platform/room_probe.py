@@ -133,38 +133,50 @@ def plays_source(clip):
     return clip["kind"] in ("video", "audio") and not clip.get("freeze")
 
 
+FRAMING_MOTIONS = ("zoom", "xMove", "yMove")
+
+
 def framing_settings(transform):
     values = transform or {}
-    if any(values.get(key) is not None for key in ("xMove", "yMove")):
-        raise ValueError("Animated clip framing is not supported")
     scale, x, y = (float(values.get(key, default)) for key, default in (("scale", 1), ("x", 0), ("y", 0)))
     if not all(math.isfinite(value) for value in (scale, x, y)) or not 0.05 <= scale <= 10:
         raise ValueError("Clip framing needs finite positions and a scale from 5% to 1,000%")
-    return (scale, x, y) if values.get("zoom") is not None or (scale, x, y) != (1, 0, 0) else None
+    animated = any(values.get(key) is not None for key in FRAMING_MOTIONS)
+    return (scale, x, y) if animated or (scale, x, y) != (1, 0, 0) else None
 
 
-def zoom_settings(zoom):
-    if zoom is None:
-        return None
-    if not isinstance(zoom, dict) or zoom.get("mode") not in ("in", "out", "inOut"):
-        raise ValueError("Choose a zoom mode")
-    points = [float(zoom[key]) for key in ("p1", "p2", "p3", "p4")]
+def framing_motion(move, field):
+    if not isinstance(move, dict) or move.get("mode") not in ("in", "out", "inOut"):
+        raise ValueError("Choose a framing animation mode")
+    points = [float(move[key]) for key in ("p1", "p2", "p3", "p4")]
     if any(not math.isfinite(value) or value < 0 for value in points) or points != sorted(points):
-        raise ValueError("Zoom times must be finite, nonnegative and in order")
-    start_scale = 1 if zoom.get("from") is None else float(zoom["from"])
-    if not 0.05 <= start_scale <= 10 or not isinstance(zoom.get("smooth", True), bool):
-        raise ValueError("Zoom needs a starting scale from 5% to 1,000% and a valid easing setting")
-    return dict(mode=zoom["mode"], startScale=start_scale, points=points, smooth=zoom.get("smooth", True))
+        raise ValueError("Animation times must be finite, nonnegative and in order")
+    smooth = move.get("smooth", True)
+    if not isinstance(smooth, bool):
+        raise ValueError("Choose a valid easing setting")
+    if field == "zoom":
+        start = 1 if move.get("from") is None else float(move["from"])
+        if not 0.05 <= start <= 10:
+            raise ValueError("Zoom needs a starting scale from 5% to 1,000%")
+    else:
+        start = float(move["from"])
+        if not math.isfinite(start):
+            raise ValueError("An axis move needs a finite starting position")
+    return dict(mode=move["mode"], start=start, points=points, smooth=smooth)
 
 
-def fit_zoom(clip, removed=0):
+def fit_framing(clip, removed=0):
     transform = clip.get("transform")
-    if not transform or not transform.get("zoom"):
+    if not transform:
         return
-    zoom = dict(transform["zoom"])
-    for point in ("p1", "p2", "p3", "p4"):
-        zoom[point] = min(max(0, float(zoom[point]) - removed), clip["duration"])
-    clip["transform"] = dict(transform, zoom=zoom)
+    fitted = dict(transform)
+    for key in FRAMING_MOTIONS:
+        if transform.get(key) is not None:
+            move = dict(transform[key])
+            for point in ("p1", "p2", "p3", "p4"):
+                move[point] = min(max(0, float(move[point]) - removed), clip["duration"])
+            fitted[key] = move
+    clip["transform"] = fitted
 
 
 def playback_rate(value):
@@ -278,7 +290,8 @@ def load_timeline(room, saved=None):
         speed = validate_clip(clip, kind)
         transform = clip.get("transform") or {}
         framing = framing_settings(transform)
-        zoom = zoom_settings(transform.get("zoom"))
+        motions = {key: framing_motion(transform[key], key)
+                   for key in FRAMING_MOTIONS if transform.get(key) is not None}
         if framing and clip["kind"] not in ("video", "image", "solid"):
             raise ValueError(f"Clip {clip['id']} cannot use clip framing")
         if kind == "audio" and track.get("duckUnder"):
@@ -314,8 +327,7 @@ def load_timeline(room, saved=None):
             entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
             if framing:
                 entry["framing"] = framing
-            if zoom:
-                entry["zoom"] = zoom
+            entry.update(motions)
             if source_limit is not None:
                 entry["sourceLimit"] = source_limit
             if frozen_frame is not None:
@@ -459,7 +471,7 @@ def edit_clips(project, targets, cut, fps, operation):
         speed = validate_clip(clip, "audio" if clip["kind"] == "audio" else "video")
         if operation == "trim-tail":
             clip["duration"] = float(cut - start)
-            fit_zoom(clip)
+            fit_framing(clip)
             limit_fades(clip)
             continue
         right_edge = dict(start=float(cut), duration=float(end - cut))
@@ -469,7 +481,7 @@ def edit_clips(project, targets, cut, fps, operation):
             right_edge["sourceStart"] = float(source_time + shift * speed)
         if operation == "trim-head":
             clip.update(right_edge)
-            fit_zoom(clip, float(cut - start))
+            fit_framing(clip, float(cut - start))
             limit_fades(clip)
             continue
         right = dict(clip, id=new_id(), **right_edge)
@@ -480,8 +492,8 @@ def edit_clips(project, targets, cut, fps, operation):
                 new_links[key] = new_id()
             right["linkID"] = new_links[key]
         clip["duration"] = float(cut - start)
-        fit_zoom(clip)
-        fit_zoom(right, float(cut - start))
+        fit_framing(clip)
+        fit_framing(right, float(cut - start))
         if clip.get("fadeOut"):
             clip["fadeOut"] = 0
         if right.get("fadeIn"):
@@ -634,29 +646,31 @@ def clip_framing_copy(room, destination, clip_id, values):
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
-def clip_zoom_copy(room, destination, clip_id, value):
+def clip_motion_copy(room, destination, clip_id, field, value):
     validate_copy_path(destination)
     saved = read_room(room)
     clip = editable_clip(saved["project"], clip_id)
     if clip["kind"] not in ("video", "image", "solid"):
         raise ValueError("Select a video, still image, or solid clip")
-    zoom = json.loads(value)
+    move = json.loads(value)
     transform = dict({"scale": 1, "x": 0, "y": 0}, **(clip.get("transform") or {}))
-    if zoom is None:
-        transform.pop("zoom", None)
+    if move is None:
+        transform.pop(field, None)
     else:
-        settings = zoom_settings(zoom)
+        settings = framing_motion(move, field)
         if settings["points"][-1] > clip["duration"] + 1e-6:
-            raise ValueError("Zoom times must fall within the clip")
-        if transform.get("zoom") is None and float(transform["scale"]) <= 1.01:
+            raise ValueError("Animation times must fall within the clip")
+        if field == "zoom" and transform.get(field) is None and float(transform["scale"]) <= 1.01:
             transform["scale"] = 2
         points = {key: min(time, clip["duration"])
                   for key, time in zip(("p1", "p2", "p3", "p4"), settings["points"])}
-        animation = dict(transform.get("zoom") or {}, **zoom)
+        animation = dict(transform.get(field) or {}, **move)
         animation.update(points, smooth=settings["smooth"])
-        if zoom.get("from") is not None:
-            animation["from"] = settings["startScale"]
-        transform["zoom"] = animation
+        if move.get("from") is None:
+            animation.pop("from", None)
+        else:
+            animation["from"] = settings["start"]
+        transform[field] = animation
     if framing_settings(transform) or transform.keys() - {"scale", "x", "y"}:
         clip["transform"] = transform
     else:
@@ -778,7 +792,7 @@ def overwrite_clips(project, inserted):
                 head = dict(clip, duration=float(first - start))
                 if keep_tail and head.get("fadeOut"):
                     head["fadeOut"] = 0
-                fit_zoom(head)
+                fit_framing(head)
                 limit_fades(head)
                 updated.append(head)
             if keep_tail:
@@ -794,7 +808,7 @@ def overwrite_clips(project, inserted):
                     if link:
                         key = (link.lower(), frame(first, 1000), frame(last, 1000))
                         right_pieces.setdefault(key, []).append(tail["id"])
-                fit_zoom(tail, float(last - start))
+                fit_framing(tail, float(last - start))
                 limit_fades(tail)
                 updated.append(tail)
         remaining = updated
@@ -1709,15 +1723,15 @@ def image_resource(source, directory, identifier):
     return source
 
 
-def zoom_amount(zoom, time):
+def motion_amount(move, time):
     def ramp(first, last):
         if last - first <= 1e-6:
             return int(time >= first)
         progress = min(1, max(0, (time - first) / (last - first)))
-        return progress * progress * (3 - 2 * progress) if zoom["smooth"] else progress
+        return progress * progress * (3 - 2 * progress) if move["smooth"] else progress
 
-    p1, p2, p3, p4 = zoom["points"]
-    if zoom["mode"] == "out" or (zoom["mode"] == "inOut" and time >= p3):
+    p1, p2, p3, p4 = move["points"]
+    if move["mode"] == "out" or (move["mode"] == "inOut" and time >= p3):
         return 1 - ramp(p3, p4)
     return ramp(p1, p2)
 
@@ -1728,13 +1742,20 @@ def framing_at(clip, time):
         reach = (target - 1) / 2
         x, y = min(reach, max(-reach, x)), min(reach, max(-reach, y))
     zoom = clip.get("zoom")
-    if zoom is None:
-        return target, x, y
-    first = zoom["startScale"]
-    amount = zoom_amount(zoom, time)
-    scale = first + (target - first) * amount
-    factor = (scale - 1) / (target - 1) if first > 1.001 and target > 1.001 else amount
-    x, y = x * factor, y * factor
+    scale, factor = target, 1
+    if zoom is not None:
+        first = zoom["start"]
+        amount = motion_amount(zoom, time)
+        scale = first + (target - first) * amount
+        factor = (scale - 1) / (target - 1) if first > 1.001 and target > 1.001 else amount
+
+    def offset(axis, end):
+        move = clip.get(axis)
+        if move is None:
+            return end * factor
+        return move["start"] + (end - move["start"]) * motion_amount(move, time)
+
+    x, y = offset("xMove", x), offset("yMove", y)
     if scale > 1.001:
         reach = (scale - 1) / 2
         x, y = min(reach, max(-reach, x)), min(reach, max(-reach, y))
@@ -1756,15 +1777,17 @@ def track_geometry(clips, width, height, fps):
         start, end = clip["start"], clip["end"] - 1
         positions = {start, end}
         offset = clip.get("framingOffset", 0)
-        zoom = clip.get("zoom")
-        if zoom:
-            p1, p2, p3, p4 = zoom["points"]
-            moves = []
-            if zoom["mode"] != "out":
-                moves.append((p1, p2))
-            if zoom["mode"] != "in":
-                moves.append((p3, p4))
-            for first, last in moves:
+        for key in FRAMING_MOTIONS:
+            motion = clip.get(key)
+            if motion is None:
+                continue
+            p1, p2, p3, p4 = motion["points"]
+            spans = []
+            if motion["mode"] != "out":
+                spans.append((p1, p2))
+            if motion["mode"] != "in":
+                spans.append((p3, p4))
+            for first, last in spans:
                 low = max(start, start - offset + math.floor(min(first * fps, end - start + offset + 1)))
                 high = min(end, start - offset + math.ceil(min(last * fps, end - start + offset + 1)))
                 if low <= high:
@@ -1892,7 +1915,7 @@ def timeline_range(timeline, start, end):
             if head < tail:
                 offset = head - clip["start"]
                 cropped = dict(clip, start=head - start, end=tail - start, source=clip["source"] + offset)
-                if "zoom" in clip:
+                if any(key in clip for key in FRAMING_MOTIONS):
                     cropped["framingOffset"] = clip.get("framingOffset", 0) + offset
                 clips.append(cropped)
         if clips:
@@ -1976,6 +1999,8 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-axis", nargs=2, metavar=("AXIS", "JSON"),
+                       help="Animate a visual clip's x or y position, or set null to remove the move")
     edits.add_argument("--clip-zoom", metavar="JSON", help="Set a visual clip's zoom animation, or null to remove it")
     edits.add_argument("--clip-framing", nargs=3, metavar=("SCALE", "X", "Y"),
                        help="Set the selected visual clip's scale and normalized position")
@@ -2069,6 +2094,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_axis:
+        operation = "clip-axis"
     if args.clip_zoom is not None:
         operation = "clip-zoom"
     if args.clip_framing:
@@ -2098,7 +2125,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -2139,8 +2166,13 @@ def main():
             else:
                 raise ValueError("Track state must be on or off")
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
+        elif operation == "clip-axis":
+            axis, data = args.clip_axis
+            if axis not in ("x", "y"):
+                raise ValueError("The animation axis must be x or y")
+            timeline = clip_motion_copy(room, args.save_copy.resolve(), args.selected_clip, axis + "Move", data)
         elif operation == "clip-zoom":
-            timeline = clip_zoom_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_zoom)
+            timeline = clip_motion_copy(room, args.save_copy.resolve(), args.selected_clip, "zoom", args.clip_zoom)
         elif args.clip_framing:
             timeline = clip_framing_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_framing)
         elif operation == "clip-gain":

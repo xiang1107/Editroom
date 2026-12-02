@@ -399,8 +399,12 @@ private:
         reverseAction_->setObjectName("reverseClip");
         framingAction_ = edit->addAction(tr("Set clip framing..."), this, [this] { setClipFraming(); });
         framingAction_->setObjectName("setClipFraming");
-        zoomAction_ = edit->addAction(tr("Animate clip zoom..."), this, [this] { setClipZoom(); });
+        zoomAction_ = edit->addAction(tr("Animate clip zoom..."), this, [this] { setClipMotion(); });
         zoomAction_->setObjectName("setClipZoom");
+        xMoveAction_ = edit->addAction(tr("Animate horizontal position..."), this, [this] { setClipMotion("x"); });
+        yMoveAction_ = edit->addAction(tr("Animate vertical position..."), this, [this] { setClipMotion("y"); });
+        xMoveAction_->setObjectName("setClipXMove");
+        yMoveAction_->setObjectName("setClipYMove");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -837,32 +841,43 @@ private:
                            "--selected-clip", id});
     }
 
-    void setClipZoom() {
+    void setClipMotion(const QString &axis = {}) {
         const auto *clip = timeline_->selectedClipOfKind(true);
-        if (!zoomAction_->isEnabled() || !clip) return;
+        if (!framingAction_->isEnabled() || !clip) return;
+        const bool zoom = axis.isEmpty();
         const auto id = clip->id;
         const auto duration = clip->duration;
-        const auto current = clip->framing.value("zoom").toObject();
+        const auto key = zoom ? QStringLiteral("zoom") : axis + "Move";
+        const auto current = clip->framing.value(key).toObject();
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("Clip zoom"));
+        dialog.setWindowTitle(zoom ? tr("Clip zoom") : axis == "x" ? tr("Horizontal motion") : tr("Vertical motion"));
         auto *layout = new QFormLayout(&dialog);
 
         auto *mode = new QComboBox;
-        mode->setObjectName("zoomMode");
+        mode->setObjectName(zoom ? "zoomMode" : "axisMotionMode");
         mode->addItem(tr("None"), QString{});
-        mode->addItem(tr("Zoom in"), "in");
-        mode->addItem(tr("Zoom out"), "out");
-        mode->addItem(tr("Zoom in and out"), "inOut");
+        mode->addItem(zoom ? tr("Zoom in") : tr("Move to target"), "in");
+        mode->addItem(zoom ? tr("Zoom out") : tr("Move from target"), "out");
+        mode->addItem(zoom ? tr("Zoom in and out") : tr("Move to target and back"), "inOut");
         mode->setCurrentIndex(std::max(0, mode->findData(current.value("mode").toString())));
         layout->addRow(tr("Animation"), mode);
 
-        auto *scale = new QDoubleSpinBox;
-        scale->setObjectName("zoomStartScale");
-        scale->setRange(5, 1000);
-        scale->setDecimals(1);
-        scale->setSuffix("%");
-        scale->setValue(current.value("from").toDouble(1) * 100);
-        layout->addRow(tr("Starting scale"), scale);
+        auto *start = new QDoubleSpinBox;
+        start->setObjectName(zoom ? "zoomStartScale" : "motionStartPosition");
+        start->setDecimals(1);
+        const double units = zoom ? 100 : axis == "x" ? frameSize_.width() : frameSize_.height();
+        const double before = current.value("from").toDouble(zoom ? 1 : 0) * units;
+        if (zoom) {
+            start->setRange(5, 1000);
+            start->setSuffix("%");
+        } else {
+            const auto targetScale = clip->framing.value("scale").toDouble(1);
+            const auto reach = (targetScale + 1) / 2 * units;
+            start->setRange(std::min(-reach, before), std::max(reach, before));
+            start->setSuffix(tr(" px"));
+        }
+        start->setValue(before);
+        layout->addRow(zoom ? tr("Starting scale") : tr("Starting position"), start);
 
         const auto length = std::min(std::clamp(duration / 4, 0.5, 2.0), duration / 2);
         const auto addTime = [&](const QString &label, const char *key, double fallback) {
@@ -884,7 +899,7 @@ private:
         smooth->setObjectName("zoomSmooth");
         smooth->setChecked(current.value("smooth").toBool(true));
         layout->addRow(smooth);
-        auto *error = new QLabel(tr("Zoom times must be in order."));
+        auto *error = new QLabel(tr("Animation times must be in order."));
         layout->addRow(error);
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -894,7 +909,7 @@ private:
             const bool enabled = !chosen.isEmpty();
             const bool in = enabled && chosen != "out";
             const bool out = enabled && chosen != "in";
-            scale->setEnabled(enabled);
+            start->setEnabled(enabled);
             smooth->setEnabled(enabled);
             p1->setEnabled(in);
             p2->setEnabled(in);
@@ -914,14 +929,16 @@ private:
         if (dialog.exec() != QDialog::Accepted) return;
         const auto chosen = mode->currentData().toString();
         if (chosen.isEmpty() && current.isEmpty()) return;
-        const QJsonObject zoom{{"mode", chosen}, {"from", scale->value() / 100},
+        const QJsonObject motion{{"mode", chosen}, {"from", start->value() / units},
                                {"p1", chosen == "out" ? 0 : p1->value()},
                                {"p2", chosen == "out" ? 0 : p2->value()},
                                {"p3", chosen == "in" ? duration : p3->value()},
                                {"p4", chosen == "in" ? duration : p4->value()}, {"smooth", smooth->isChecked()}};
         const auto json = chosen.isEmpty() ? QStringLiteral("null")
-            : QString::fromUtf8(QJsonDocument(zoom).toJson(QJsonDocument::Compact));
-        applyTimelineEdit({"--clip-zoom", json, "--selected-clip", id});
+            : QString::fromUtf8(QJsonDocument(motion).toJson(QJsonDocument::Compact));
+        QStringList arguments = zoom ? QStringList{"--clip-zoom"} : QStringList{"--clip-axis", axis};
+        arguments << json << "--selected-clip" << id;
+        applyTimelineEdit(arguments);
     }
 
     void setClipGain() {
@@ -1873,6 +1890,8 @@ private:
         framingAction_->setEnabled(deleteButton_->isEnabled() && visual
                                    && (visual->kind == "video" || visual->kind == "solid" || visual->kind == "image"));
         zoomAction_->setEnabled(framingAction_->isEnabled());
+        xMoveAction_->setEnabled(framingAction_->isEnabled());
+        yMoveAction_->setEnabled(framingAction_->isEnabled());
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -1973,6 +1992,8 @@ private:
     QAction *reverseAction_;
     QAction *framingAction_;
     QAction *zoomAction_;
+    QAction *xMoveAction_;
+    QAction *yMoveAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;
