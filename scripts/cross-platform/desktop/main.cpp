@@ -400,6 +400,9 @@ public:
         };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(mcpPreviewJob_, [this](bool ok) { finishMcpPreview(ok); });
+        connectJob(transcriptIndexJob_, [this](bool ok) { finishTranscriptIndex(ok); });
+        transcriptIndexTimer_.setSingleShot(true);
+        connect(&transcriptIndexTimer_, &QTimer::timeout, this, [this] { startTranscriptIndex(); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
         connectJob(playbackJob_, [this](bool ok) { finishPlaybackPreview(ok); });
@@ -487,6 +490,8 @@ protected:
         }
         closing_ = true;
         mcp_.stop();
+        transcriptIndexTimer_.stop();
+        transcriptIndexFile_.reset();
         if (mcpPreviewJob_.state() != QProcess::NotRunning) mcpPreviewJob_.kill();
         if (waveformJob_.state() != QProcess::NotRunning) waveformJob_.kill();
         if (!busy()) {
@@ -819,6 +824,9 @@ private:
         attachTranscriptAction_->setObjectName("attachTranscript");
         transcribeAction_ = captions->addAction(tr("Transcribe selected clip..."), this, [this] { transcribeClip(); });
         transcribeAction_->setObjectName("transcribeClip");
+        auto *backgroundTranscription = captions->addAction(tr("Background transcription..."), this,
+                                                            [this] { transcribeClip(true); });
+        backgroundTranscription->setObjectName("backgroundTranscription");
         findTranscriptAction_ = captions->addAction(tr("Find in transcripts..."), this,
                                                    [this] { findMedia(false); });
         findTranscriptAction_->setObjectName("findInTranscripts");
@@ -1198,12 +1206,68 @@ private:
             applyTimelineEdit({"--attach-transcript", filename, "--selected-clip", id});
     }
 
-    void transcribeClip() {
-        if (!transcribeAction_->isEnabled()) return;
+    QStringList transcriptCacheArguments() const {
+        QSettings settings;
+        const auto model = settings.value("transcription/model").toString();
+        const auto cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        if (model.isEmpty() || cache.isEmpty()) return {};
+        return {"--transcript-cache", QDir(cache).filePath("transcripts"), "--transcript-cache-model", model,
+                "--transcript-language", settings.value("transcription/language", QStringLiteral("auto")).toString()};
+    }
+
+    void requestTranscriptIndex() {
+        if (closing_ || room_.isEmpty() || transcriptMediaPaths_.isEmpty()
+            || !QSettings().value("transcription/automatic", false).toBool()) return;
+        transcriptIndexRequested_ = true;
+        transcriptIndexTimer_.start(800);
+    }
+
+    void startTranscriptIndex() {
+        if (!transcriptIndexRequested_ || closing_ || transcriptIndexJob_.state() != QProcess::NotRunning) return;
+        if (!openButton_->isEnabled() || playbackWanted_ || QApplication::activeModalWidget()) {
+            transcriptIndexTimer_.start(800);
+            return;
+        }
+        transcriptIndexRequested_ = false;
+        QSettings settings;
+        const auto cache = transcriptCacheArguments();
+        if (cache.isEmpty() || !settings.value("transcription/automatic", false).toBool()) return;
+        transcriptIndexFile_ = std::make_unique<QTemporaryFile>(workspace_.filePath("index-XXXXXX.active"));
+        if (!transcriptIndexFile_->open()) {
+            transcriptIndexFile_.reset();
+            statusBar()->showMessage(tr("Could not start background transcription."), 5000);
+            return;
+        }
+        transcriptIndexFile_->close();
+        transcriptIndexDocument_ = documentSerial_;
+        QStringList arguments{room_, "--index-transcripts", "--transcript-index-active", transcriptIndexFile_->fileName(),
+            "--whisper-cli", settings.value("transcription/executable", QStringLiteral("whisper-cli")).toString(),
+            "--ffmpeg", ffmpeg_};
+        arguments << cache;
+        run(transcriptIndexJob_, arguments);
+    }
+
+    void finishTranscriptIndex(bool ok) {
+        const auto result = QJsonDocument::fromJson(transcriptIndexJob_.readAllStandardOutput()).object();
+        const bool showResult = transcriptIndexFile_ && !closing_ && transcriptIndexDocument_ == documentSerial_;
+        transcriptIndexFile_.reset();
+        if (showResult) {
+            const auto failed = result.value("failed").toInt();
+            const auto created = result.value("created").toInt();
+            if (!ok) statusBar()->showMessage(backendError(transcriptIndexJob_), 7000);
+            else if (failed) statusBar()->showMessage(result.value("error").toString(), 7000);
+            else if (created) statusBar()->showMessage(tr("Indexed %n source transcript(s).", nullptr, created), 4000);
+        }
+        if (transcriptIndexRequested_ && !closing_) transcriptIndexTimer_.start(800);
+        if (closing_) operationFinished();
+    }
+
+    void transcribeClip(bool configureBackground = false) {
+        if (!configureBackground && !transcribeAction_->isEnabled()) return;
         const auto id = timeline_->selectedClip();
         QSettings preferences;
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("Transcribe selected clip"));
+        dialog.setWindowTitle(configureBackground ? tr("Background transcription") : tr("Transcribe selected clip"));
         auto *form = new QFormLayout(&dialog);
         auto *executable = new QLineEdit(preferences.value("transcription/executable",
                                                            QStringLiteral("whisper-cli")).toString());
@@ -1227,14 +1291,23 @@ private:
         fileRow(tr("Whisper command"), executable, tr("All files (*)"));
         fileRow(tr("Whisper model"), model, tr("Whisper models (*.bin);;All files (*)"));
         form->addRow(tr("Language (auto, en, zh)"), language);
+        QCheckBox *automatic = nullptr;
+        if (configureBackground) {
+            automatic = new QCheckBox(tr("Index source audio when Editroom is idle"));
+            automatic->setObjectName("automaticTranscription");
+            automatic->setChecked(preferences.value("transcription/automatic", false).toBool());
+            form->insertRow(0, automatic);
+        }
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         form->addRow(buttons);
         const auto refresh = [&] {
-            buttons->button(QDialogButtonBox::Ok)->setEnabled(!executable->text().trimmed().isEmpty()
-                && !model->text().trimmed().isEmpty() && language->hasAcceptableInput());
+            const bool needsModel = !automatic || automatic->isChecked();
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!needsModel || (!executable->text().trimmed().isEmpty()
+                && !model->text().trimmed().isEmpty() && language->hasAcceptableInput()));
         };
         for (auto *field : {executable, model, language})
             connect(field, &QLineEdit::textChanged, &dialog, refresh);
+        if (automatic) connect(automatic, &QCheckBox::toggled, &dialog, refresh);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         refresh();
@@ -1245,7 +1318,15 @@ private:
         const auto modelPath = model->text().trimmed();
         preferences.setValue("transcription/executable", command);
         preferences.setValue("transcription/model", modelPath);
-        preferences.setValue("transcription/language", language->text());
+        if (language->hasAcceptableInput()) preferences.setValue("transcription/language", language->text());
+        transcriptIndexFile_.reset();
+        if (automatic) {
+            preferences.setValue("transcription/automatic", automatic->isChecked());
+            transcriptIndexRequested_ = false;
+            if (automatic->isChecked()) requestTranscriptIndex();
+            return;
+        }
+        requestTranscriptIndex();
         statusBar()->showMessage(tr("Transcribing the source audio..."));
         applyTimelineEdit({"--transcribe-clip", modelPath, "--whisper-cli", command,
                            "--transcript-language", language->text(), "--ffmpeg", ffmpeg_,
@@ -1710,7 +1791,9 @@ private:
                              "--ffmpeg", ffmpeg_}, executable);
             } else {
                 status->setText(tr("Searching transcripts..."));
-                run(search, {room_, "--find-transcript=" + query->text().trimmed()});
+                QStringList arguments{room_, "--find-transcript=" + query->text().trimmed()};
+                arguments << transcriptCacheArguments();
+                run(search, arguments);
             }
             refresh();
         };
@@ -3476,7 +3559,9 @@ private:
         frameRate_ = project.frameRate;
         hdrSequence_ = project.hdr;
         mediaList_->clear();
+        QStringList mediaPaths;
         for (const auto &asset : project.media) {
+            if (!asset.offline) mediaPaths.append(asset.path);
             auto *item = new QListWidgetItem(asset.offline ? tr("%1 (offline)").arg(asset.name) : asset.name,
                                              mediaList_);
             if (asset.offline) item->setForeground(QColor("#ebba92"));
@@ -3487,6 +3572,14 @@ private:
             item->setData(AssetPathRole, asset.path);
             item->setData(AssetOfflineRole, asset.offline);
         }
+        if (opening || loadMode_ == LoadMode::Relink) {
+            transcriptIndexFile_.reset();
+            transcriptIndexRequested_ = false;
+        }
+        const bool indexChangedMedia = opening || loadMode_ == LoadMode::Import || loadMode_ == LoadMode::Relink
+            || mediaPaths != transcriptMediaPaths_;
+        transcriptMediaPaths_ = std::move(mediaPaths);
+        if (indexChangedMedia) requestTranscriptIndex();
         showMarkers(project.markers);
         timeline_->setProject(frames_, fps_, project.tracks, project.markers);
         requestWaveforms();
@@ -3876,7 +3969,7 @@ private:
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning
-            || mcpPreviewJob_.state() != QProcess::NotRunning;
+            || mcpPreviewJob_.state() != QProcess::NotRunning || transcriptIndexJob_.state() != QProcess::NotRunning;
     }
 
     void updatePlayheadActions() {
@@ -4013,6 +4106,12 @@ private:
     QProcess exportJob_;
     QProcess playbackJob_;
     QProcess waveformJob_;
+    QProcess transcriptIndexJob_;
+    QTimer transcriptIndexTimer_;
+    bool transcriptIndexRequested_ = false;
+    quint64 transcriptIndexDocument_ = 0;
+    QStringList transcriptMediaPaths_;
+    std::unique_ptr<QTemporaryFile> transcriptIndexFile_;
     QList<QPair<QString, QString>> waveformBatch_;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QAudioOutput audioOutput_;

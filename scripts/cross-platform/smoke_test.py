@@ -12,10 +12,11 @@ import sys
 from threading import Thread
 import wave
 from pathlib import Path
+from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
 
-from room_probe import find_tool, whisper_transcript
+from room_probe import find_tool, index_library_transcripts, search_project_transcripts, whisper_transcript
 
 
 WIDTH, HEIGHT, FPS = 160, 90, 30
@@ -308,6 +309,42 @@ def verify_magic_plan(room):
                             capture_output=True, encoding="utf-8")
     require(failed.returncode != 0 and "step 6" in failed.stderr and not invalid.exists()
             and room.read_bytes() == original, "A late plan error published partial edits")
+
+
+def verify_transcript_index(room):
+    source = room.parent / "media & clips" / "low.wav"
+    voice = room.with_name("indexed voice.wav")
+    voice.write_bytes(source.read_bytes())
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    asset = next(item for item in saved["project"]["assets"] if Path(item["path"]).name == source.name)
+    asset.update(path=str(voice), relativePath=voice.name)
+    saved["project"]["assets"] = [asset]
+    project = room.with_name("speech-index.room")
+    project.write_text(json.dumps(saved), encoding="utf-8")
+    before = project.read_bytes()
+    cache = room.with_name("speech-index")
+    model = room.with_name("test-whisper.bin")
+    model.write_bytes(b"fixture")
+    transcript = {"language": "en", "words": [{"text": "indexed phrase", "start": 0.75, "end": 1.25}]}
+
+    with patch("room_probe.recognize_transcript", return_value=transcript) as recognize:
+        result = index_library_transcripts(project, cache, model, sys.executable, "en", "unused")
+        require(result["created"] == 1 and result["indexed"] == 1 and not result["failed"],
+                "The audio source was not indexed")
+        reused = index_library_transcripts(project, cache, model, sys.executable, "en", "unused")
+        require(reused["created"] == 0 and recognize.call_count == 1, "An unchanged source was indexed twice")
+        disabled = index_library_transcripts(project, cache, model, sys.executable, "fr", "unused",
+                                             room.with_name("missing-active-file"))
+        require(disabled["created"] == 0 and recognize.call_count == 1, "A stopped job started recognition")
+    located = search_project_transcripts(project, "indexed phrase", cache, model, "en")
+    require(located["indexed"] == 1 and len(located["matches"]) == 1 and located["matches"][0]["frame"] is not None,
+            "The background cache did not locate its words on the timeline")
+    require(search_project_transcripts(project, "indexed phrase", cache, model, "fr")["indexed"] == 0,
+            "Transcripts from another language were reused")
+    voice.write_bytes(voice.read_bytes() + b"changed")
+    require(search_project_transcripts(project, "indexed phrase", cache, model, "en")["indexed"] == 0,
+            "Changed media reused a stale transcript")
+    require(project.read_bytes() == before, "Background transcription modified the project")
 
 
 def verify_transcript_search(room):
@@ -4188,6 +4225,8 @@ def main():
         print("PASS: generate and preview an edit from local model context without modifying the project", flush=True)
         verify_magic_plan(room)
         print("PASS: reviewed multi-step edit plans and rollback on late failure", flush=True)
+        verify_transcript_index(room)
+        print("PASS: background transcript cache, timeline search, cancellation and changed media", flush=True)
         verify_transcript_search(room)
         print("PASS: transcript phrase search, repeated matches, source previews and timeline locations", flush=True)
         verify_whisper_input(room)

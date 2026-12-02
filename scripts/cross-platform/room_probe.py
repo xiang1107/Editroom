@@ -3238,7 +3238,24 @@ def whisper_transcript(recognition):
     return dict(language=recognition.get("result", {}).get("language", "und"), words=words)
 
 
-def recognize_transcript(room, asset, model, whisper, language, ffmpeg):
+def run_speech_tool(arguments, active_file):
+    if active_file is None:
+        return subprocess.run(arguments, capture_output=True)
+    if not active_file.is_file():
+        raise InterruptedError("Background transcription stopped")
+    with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=0.4)
+                return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if not active_file.is_file():
+                    process.kill()
+                    process.communicate()
+                    raise InterruptedError("Background transcription stopped")
+
+
+def recognize_transcript(room, asset, model, whisper, language, ffmpeg, active_file=None):
     media = media_location(asset, room.parent)
     if media is None:
         raise ValueError("Locate the original media before transcribing")
@@ -3249,18 +3266,76 @@ def recognize_transcript(room, asset, model, whisper, language, ffmpeg):
     with TemporaryDirectory(prefix="editroom-speech-") as directory:
         wav = Path(directory) / "speech.wav"
         output = Path(directory) / "transcript"
-        decode = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media),
-                                 "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
-                                capture_output=True)
+        decode = run_speech_tool([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media),
+                                  "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
+                                 active_file)
         if decode.returncode:
             raise ValueError("Could not decode the selected media's speech: " + process_details(decode))
-        inference = subprocess.run([whisper, "--model", str(model), "--file", str(wav), "--language", language,
-                                    "--max-len", "1", "--split-on-word", "--output-json", "--output-file", str(output)],
-                                   capture_output=True)
+        inference = run_speech_tool([whisper, "--model", str(model), "--file", str(wav), "--language", language,
+                                     "--max-len", "1", "--split-on-word", "--output-json", "--output-file", str(output)],
+                                    active_file)
         result = output.with_suffix(".json")
         if inference.returncode or not result.is_file():
             raise ValueError("Whisper could not transcribe the selected media: " + process_details(inference))
         return whisper_transcript(json.loads(result.read_text(encoding="utf-8")))
+
+
+def transcript_stamp(path):
+    resolved = path.resolve(strict=True)
+    info = resolved.stat()
+    return (os.path.normcase(str(resolved)), info.st_size, info.st_mtime_ns)
+
+
+def indexed_transcript_path(cache, source, model_stamp, language):
+    stamp = json.dumps([1, transcript_stamp(source), model_stamp, language]).encode("utf-8")
+    return cache / (sha256(stamp).hexdigest() + ".json")
+
+
+def read_indexed_transcript(path):
+    try:
+        return transcript_data(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def index_library_transcripts(room, cache, model, whisper, language, ffmpeg, active_file=None):
+    cache.mkdir(parents=True, exist_ok=True)
+    stamp = transcript_stamp(model)
+    executable = find_tool(whisper)
+    ready = created = failed = 0
+    first_error = ""
+    for asset in read_room(room)["project"]["assets"]:
+        if active_file is not None and not active_file.is_file():
+            break
+        if asset["kind"] != "audio" and not (asset["kind"] == "video" and asset.get("hasAudio", True)):
+            continue
+        if asset.get("transcript") is not None:
+            ready += 1
+            continue
+        source = media_location(asset, room.parent)
+        if source is None:
+            continue
+        try:
+            destination = indexed_transcript_path(cache, source, stamp, language)
+            if read_indexed_transcript(destination) is None:
+                data = transcript_data(recognize_transcript(room, asset, model, executable, language, ffmpeg, active_file))
+                current = media_location(asset, room.parent)
+                if (current is None or indexed_transcript_path(cache, current, transcript_stamp(model), language)
+                        != destination):
+                    raise ValueError("The media or speech model changed during recognition")
+                with TemporaryDirectory(prefix="transcript-", dir=cache) as working:
+                    draft = Path(working) / "words.json"
+                    draft.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    os.replace(draft, destination)
+                created += 1
+            ready += 1
+        except InterruptedError:
+            break
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            failed += 1
+            if not first_error:
+                first_error = f"{asset.get('name', source.name)}: {error}"
+    return dict(indexed=ready, created=created, failed=failed, error=first_error)
 
 
 def process_details(result):
@@ -3588,10 +3663,28 @@ def search_project_scenes(room, text, model_folder, ffmpeg):
     return dict(indexed=indexed, matches=matches[:60], truncated=len(matches) > 60, skipped=len(failures))
 
 
-def search_project_transcripts(room, text):
+def search_project_transcripts(room, text, cache=None, model=None, language="auto"):
     project = read_room(room)["project"]
     query = transcript_tokens(text)
-    assets = [asset for asset in project["assets"] if asset.get("transcript") is not None]
+    try:
+        model_stamp = transcript_stamp(model) if model is not None else None
+    except OSError:
+        model_stamp = None
+    assets = []
+    for asset in project["assets"]:
+        raw = asset.get("transcript")
+        if raw is not None:
+            assets.append((asset, transcript_data(raw)))
+        elif model_stamp is not None:
+            source = media_location(asset, room.parent)
+            if source is None:
+                continue
+            try:
+                cached = read_indexed_transcript(indexed_transcript_path(cache, source, model_stamp, language))
+            except OSError:
+                continue
+            if cached is not None:
+                assets.append((asset, cached))
     if not query:
         return dict(indexed=len(assets), matches=[], truncated=False)
     fps = Fraction(str(project["fps"])).limit_denominator(1001)
@@ -3601,9 +3694,9 @@ def search_project_transcripts(room, text):
             by_asset.setdefault(clip["assetID"].lower(), []).append(clip)
 
     matches = []
-    for asset in assets:
+    for asset, transcript in assets:
         identifier = asset["id"]
-        words = transcript_data(asset["transcript"])["words"]
+        words = transcript["words"]
         clips = by_asset.get(identifier.lower(), ())
         source = media_location(asset, room.parent)
         seen = set()
@@ -5385,6 +5478,11 @@ def main():
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
     parser.add_argument("--scene-model", type=Path, metavar="FOLDER", help="Path to the local TinyCLIP model")
     parser.add_argument("--find-transcript", metavar="PHRASE", help="Find spoken words in the project's transcripts")
+    parser.add_argument("--index-transcripts", action="store_true", help="Cache source transcripts without editing the project")
+    parser.add_argument("--transcript-cache", type=Path, metavar="DIRECTORY")
+    parser.add_argument("--transcript-cache-model", type=Path, metavar="MODEL")
+    parser.add_argument("--transcript-index-active", type=Path, metavar="FILE",
+                        help="Stop background recognition when this file is removed")
     parser.add_argument("--waveforms", action="store_true", help="Read source audio peaks for the timeline")
     parser.add_argument("--waveform-clip", action="append", default=[], metavar="CLIP")
     parser.add_argument("--measure-loudness", action="store_true", help="Measure integrated loudness and mix peaks")
@@ -5498,8 +5596,18 @@ def main():
         parser.error("Voice separation options require --voice-isolation")
     if args.voice_isolation and args.voice_isolation[0] not in ("on", "off"):
         parser.error("--voice-isolation requires on or off")
-    if args.transcribe_clip is None and (args.whisper_cli is not None or args.transcript_language is not None):
-        parser.error("Whisper options require --transcribe-clip")
+    using_transcript_cache = args.transcript_cache is not None
+    if using_transcript_cache != (args.transcript_cache_model is not None):
+        parser.error("Supply --transcript-cache and --transcript-cache-model together")
+    if (args.index_transcripts and not using_transcript_cache
+            or using_transcript_cache and not (args.index_transcripts or args.find_transcript is not None)):
+        parser.error("The transcript cache needs --index-transcripts or --find-transcript")
+    if args.transcript_index_active is not None and not args.index_transcripts:
+        parser.error("--transcript-index-active needs --index-transcripts")
+    if args.whisper_cli is not None and not (args.transcribe_clip is not None or args.index_transcripts):
+        parser.error("--whisper-cli needs transcription or indexing")
+    if args.transcript_language is not None and not (args.transcribe_clip is not None or using_transcript_cache):
+        parser.error("--transcript-language needs transcription or a transcript cache")
     if args.transcript_language is not None and not re.fullmatch(r"auto|[a-z]{2,3}", args.transcript_language):
         parser.error("Specify auto or a Whisper language code, such as en or zh")
     if args.project_title is not None and args.export_fcpxml is None:
@@ -5618,7 +5726,7 @@ def main():
         parser.error("--find-scene and --scene-model must be supplied together")
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
                      args.find_scene is not None, args.preview_magic_plan is not None,
-                     args.generate_magic_plan is not None))
+                     args.generate_magic_plan is not None, args.index_transcripts))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -5660,8 +5768,15 @@ def main():
         if args.find_scene is not None:
             print(json.dumps(search_project_scenes(room, args.find_scene, args.scene_model.resolve(), args.ffmpeg)))
             return 0
+        if args.index_transcripts:
+            print(json.dumps(index_library_transcripts(room, args.transcript_cache, args.transcript_cache_model,
+                                                       args.whisper_cli or "whisper-cli",
+                                                       args.transcript_language or "auto", args.ffmpeg,
+                                                       args.transcript_index_active)))
+            return 0
         if args.find_transcript is not None:
-            print(json.dumps(search_project_transcripts(room, args.find_transcript)))
+            print(json.dumps(search_project_transcripts(room, args.find_transcript, args.transcript_cache,
+                                                       args.transcript_cache_model, args.transcript_language or "auto")))
             return 0
         if args.waveforms:
             print(json.dumps(read_waveforms(room, args.waveform_clip, args.ffmpeg)))
