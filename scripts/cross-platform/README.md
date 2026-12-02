@@ -20,7 +20,7 @@ python3 -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 Open the [MSYS2 UCRT64 shell](https://www.msys2.org/) and run:
 
 ```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-mlt mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-gdk-pixbuf2 mingw-w64-ucrt-x86_64-pango mingw-w64-ucrt-x86_64-rubberband
+pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-mlt mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-gdk-pixbuf2 mingw-w64-ucrt-x86_64-pango mingw-w64-ucrt-x86_64-rubberband mingw-w64-ucrt-x86_64-qt6-5compat mingw-w64-ucrt-x86_64-qt6-svg
 python -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 ```
 
@@ -131,6 +131,17 @@ cmake -S scripts/cross-platform/desktop -B build/cross-platform-desktop -DCMAKE_
 cmake --build build/cross-platform-desktop --parallel
 build/cross-platform-desktop/bin/editroom-desktop build/cross-platform-smoke/basic.room
 ```
+
+### Install the Ubuntu 24.04 package
+
+After a Qt 6 build, create the DEB from the repository root.
+
+```sh
+cpack --config build/cross-platform-desktop/CPackConfig.cmake -B build/packages
+sudo apt install ./build/packages/editroom-desktop_0.1.0_amd64.deb
+```
+
+The package uses Ubuntu’s Qt, Python, MLT and FFmpeg packages. Launch **Editroom** from the applications menu, or open a project from its file manager. For another Linux distribution, build from source and use `cmake --install build/cross-platform-desktop --prefix "$HOME/.local"` with the runtime dependencies available on your system.
 
 ### Windows x64
 

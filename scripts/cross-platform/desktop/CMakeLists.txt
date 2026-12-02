@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(EditroomDesktop LANGUAGES CXX)
+project(EditroomDesktop VERSION 0.1.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
 
 find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
 find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
@@ -13,3 +15,42 @@ set_target_properties(editroom-desktop PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/$<0:>"
 )
 configure_file(../room_probe.py bin/room_probe.py COPYONLY)
+
+set(EDITROOM_BACKEND_DIR "${CMAKE_INSTALL_LIBEXECDIR}/editroom")
+file(RELATIVE_PATH EDITROOM_BACKEND_RELATIVE
+    "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}/editroom/room_probe.py")
+target_compile_definitions(editroom-desktop PRIVATE
+    EDITROOM_INSTALLED_BACKEND="${EDITROOM_BACKEND_RELATIVE}"
+)
+set(CMAKE_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
+    OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+)
+install(TARGETS editroom-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES ../room_probe.py DESTINATION "${EDITROOM_BACKEND_DIR}")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(FILES linux/com.wonderassembly.Editroom.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    install(FILES linux/com.wonderassembly.Editroom.xml DESTINATION "${CMAKE_INSTALL_DATADIR}/mime/packages")
+    install(FILES ../../../Editroom/Assets.xcassets/AppIcon.appiconset/icon_256x256@1x.png
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps"
+        RENAME com.wonderassembly.Editroom.png
+    )
+    install(FILES ../../../LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/editroom-desktop" RENAME copyright)
+
+    if(QT_VERSION_MAJOR EQUAL 6)
+        # The DEB build targets Ubuntu 24.04's Qt, FFmpeg and MLT packages.
+        set(CPACK_GENERATOR DEB)
+        set(CPACK_PACKAGE_NAME editroom-desktop)
+        set(CPACK_PACKAGE_CONTACT "Editroom contributors")
+        set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Editroom timeline editor for Linux")
+        set(CPACK_DEBIAN_PACKAGE_SECTION video)
+        set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+        string(JOIN ", " CPACK_DEBIAN_PACKAGE_DEPENDS
+            python3 melt ffmpeg
+            libqt6core6t64 libqt6gui6t64 libqt6widgets6t64 libqt6multimedia6 libqt6multimediawidgets6
+            qt6-qpa-plugins gstreamer1.0-libav gstreamer1.0-plugins-good
+        )
+        set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "qt6-wayland")
+        include(CPack)
+    endif()
+endif()

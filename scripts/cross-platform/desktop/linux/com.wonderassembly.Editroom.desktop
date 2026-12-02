@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Editroom
+Comment=Edit audio and video timelines
+Exec=editroom-desktop %f
+Icon=com.wonderassembly.Editroom
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=application/x-editroom-project;

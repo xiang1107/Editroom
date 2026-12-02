@@ -24,7 +24,7 @@ jobs:
       - name: Install Qt and media tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg melt
+          sudo apt-get install -y cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg melt desktop-file-utils
       - name: Build the desktop app
         run: |
           cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -35,6 +35,15 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: build/ci-desktop/bin/editroom-desktop --help
+      - name: Build and check the Ubuntu package
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cpack --config build/ci-desktop/CPackConfig.cmake -B build/packages
+          sudo apt-get install -y ./build/packages/editroom-desktop_*_amd64.deb
+          desktop-file-validate /usr/share/applications/com.wonderassembly.Editroom.desktop
+          editroom-desktop --help
+          python3 -B /usr/libexec/editroom/room_probe.py build/ci-media/basic.room
 
   windows:
     name: Windows x64 (UCRT64)

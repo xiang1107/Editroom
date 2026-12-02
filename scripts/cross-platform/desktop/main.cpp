@@ -1815,7 +1815,12 @@ private:
     }
 
     void run(QProcess &process, const QStringList &arguments) {
-        const auto script = QDir(QCoreApplication::applicationDirPath()).filePath("room_probe.py");
+        const QDir executable(QCoreApplication::applicationDirPath());
+        auto script = executable.filePath("room_probe.py");
+#ifdef EDITROOM_INSTALLED_BACKEND
+        if (!QFileInfo::exists(script))
+            script = executable.filePath(QStringLiteral(EDITROOM_INSTALLED_BACKEND));
+#endif
         QStringList parameters{"-B", script};
         parameters << arguments;
         process.start(python_, parameters, QIODevice::ReadOnly);
@@ -2506,6 +2511,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setOrganizationName("Editroom");
     app.setApplicationName("Editroom Desktop");
+    app.setDesktopFileName("com.wonderassembly.Editroom");
     app.setStyle("Fusion");
     app.setStyleSheet(Style);
 
