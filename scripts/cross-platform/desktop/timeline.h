@@ -52,6 +52,8 @@ struct TimelineTrack {
     bool solo;
     QString id;
     double gain;
+    QString duckUnder;
+    double duckDB;
     std::vector<TimelineClip> clips;
 };
 
@@ -71,6 +73,7 @@ public:
     void setPosition(int frame);
     void setRange(int start, int end);
     QString selectedClip() const { return selected_; }
+    const std::vector<TimelineTrack> &tracks() const { return tracks_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
     bool canCloseAllGaps() const;
     bool canRippleTrim(int frame) const;

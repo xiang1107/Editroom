@@ -178,7 +178,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                             source.value("removable").toBool(),
                             source.value("enabled").toBool(), source.value("hidden").toBool(),
                             source.value("muted").toBool(), source.value("solo").toBool(),
-                            source.value("id").toString(), source.value("gainDB").toDouble(), {}};
+                            source.value("id").toString(), source.value("gainDB").toDouble(),
+                            source.value("duckUnder").toString(), source.value("duckDB").toDouble(-12), {}};
         const auto clips = source.value("clips").toArray();
         for (const auto &value : clips) {
             const auto clip = value.toObject();
@@ -2037,6 +2038,37 @@ private:
         loadProject(LoadMode::Edit, target, position_, arguments);
     }
 
+    void setTrackDucking(const QString &trackId, const QString &voiceId, double decibels) {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Audio ducking"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *voice = new QComboBox;
+        voice->setObjectName("duckVoiceTrack");
+        voice->addItem(tr("None"), "none");
+        for (const auto &track : timeline_->tracks()) {
+            if (track.video || track.id == trackId) continue;
+            voice->addItem(tr("A%1").arg(track.number), track.id);
+            if (track.id.compare(voiceId, Qt::CaseInsensitive) == 0)
+                voice->setCurrentIndex(voice->count() - 1);
+        }
+        layout->addRow(tr("Duck under"), voice);
+        auto *amount = new QDoubleSpinBox;
+        amount->setObjectName("duckAmount");
+        amount->setRange(-60, 0);
+        amount->setSuffix(tr(" dB"));
+        amount->setValue(decibels);
+        layout->addRow(tr("Gain during speech"), amount);
+        const auto refresh = [=] { amount->setEnabled(voice->currentIndex() != 0); };
+        connect(voice, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, refresh);
+        refresh();
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+        applyTimelineEdit({"--track-duck", trackId, voice->currentData().toString(), QString::number(amount->value())});
+    }
+
     void showTrackMenu(const TimelineTrack &track, const QPoint &position, int gap) {
         if (!openButton_->isEnabled() || room_.isEmpty()) return;
         QMenu controls(this);
@@ -2055,13 +2087,18 @@ private:
         };
         const auto trackId = track.id;
         QAction *gain = nullptr;
+        QAction *duck = nullptr;
         const auto currentGain = track.gain;
+        const auto duckUnder = track.duckUnder;
+        const auto duckDB = track.duckDB;
         if (track.video) {
             addToggle(tr("Hide video track"), "hidden", track.hidden);
         } else {
             addToggle(tr("Mute audio track"), "muted", track.muted);
             addToggle(tr("Solo audio track"), "solo", track.solo);
             gain = controls.addAction(tr("Track gain (%1 dB)...").arg(currentGain, 0, 'f', 1));
+            duck = controls.addAction(tr("Audio ducking..."));
+            duck->setObjectName("trackDucking");
         }
         controls.addSeparator();
         addToggle(tr("Lock track"), "locked", track.locked);
@@ -2077,6 +2114,8 @@ private:
         } else if (action == gain) {
             const auto value = askGain(tr("Track gain"), currentGain);
             if (value) applyTimelineEdit({"--track-setting", trackId, "gainDB", *value});
+        } else if (action == duck) {
+            setTrackDucking(trackId, duckUnder, duckDB);
         } else if (action == remove) {
             if (count && QMessageBox::question(this, tr("Remove track"),
                     tr("Remove %1 and its %n clip(s)?", nullptr, count).arg(name)) != QMessageBox::Yes) return;

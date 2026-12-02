@@ -1709,6 +1709,89 @@ def verify_caption_text(room, invocation, tool, melt=None):
             "Changing or clearing the caption did not update the preview")
 
 
+def verify_audio_ducking(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    document = json.loads(room.read_text(encoding="utf-8"))
+    project = document["project"]
+    music, voice = project["audioTracks"]
+    voice["locked"] = False
+    tracks = project["clips"][2:4]
+    for clip in tracks:
+        clip.update(start=0, duration=4, sourceStart=0, linkID=None)
+    assets = {asset["id"]: asset for asset in project["assets"]}
+    files = ("background.wav", "intermittent voice.wav")
+    for index, (clip, filename) in enumerate(zip(tracks, files)):
+        output = room.parent / "media & clips" / filename
+        frequency = 440 if index == 0 else 880
+        gate = () if index == 0 else ("-af", "volume=0:enable='not(between(t,0.7,1.05)+between(t,1.2,1.5))'")
+        ffmpeg(tool, "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=4",
+               *gate, str(output))
+        assets[clip["assetID"]].update(path=str(output), relativePath=output.relative_to(room.parent).as_posix(),
+                                        duration=4)
+    original = room.with_name("ducking-original.room")
+    original.write_text(json.dumps(document), encoding="utf-8")
+
+    def edit(source, label, *options):
+        output = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output([*command, str(source), *options, "--save-copy", str(output)],
+                                                  encoding="utf-8"))
+        return output, plan
+
+    ducked, plan = edit(original, "ducking-on", "--track-duck", music["id"], voice["id"], "-12")
+    track = next(track for track in plan["displayTracks"] if track["id"] == music["id"])
+    require(track["duckUnder"] == voice["id"] and track["duckDB"] == -12,
+            "The ducking track or reduction did not round-trip")
+    bypass, _ = edit(ducked, "ducking-off", "--track-duck", music["id"], "none", "-12")
+    muted, _ = edit(ducked, "ducking-voice-muted", "--track-setting", voice["id"], "muted", "on")
+    solo, _ = edit(ducked, "ducking-music-solo", "--track-setting", music["id"], "solo", "on")
+    _, removed = edit(ducked, "ducking-voice-removed", "--remove-track", voice["id"])
+    require(all(not track["duckUnder"] for track in removed["displayTracks"]),
+            "Removing the voice track left a dangling ducking reference")
+    rejected = room.with_name("ducking-rejected.room")
+    for first, driver, amount in ((music["id"], music["id"], "-12"), (music["id"], voice["id"], "1"),
+                                  (project["videoTracks"][0]["id"], voice["id"], "-12")):
+        result = subprocess.run([*command, str(original), "--track-duck", first, driver, amount,
+                                 "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "Invalid ducking configuration was saved")
+
+    if melt is None:
+        return
+
+    def render(project, label, *options):
+        output = room.with_name(label + ".wav")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, *options], check=True)
+        with wave.open(str(output), "rb") as pcm:
+            require(pcm.getnchannels() == 2 and pcm.getframerate() == 48000, "Unexpected mix audio layout")
+            return [pair[0] for pair in struct.iter_unpack("<hh", pcm.readframes(pcm.getnframes()))]
+
+    def tone(audio, time, hz):
+        start = round(time * 48000)
+        values = audio[start:start + 4800]
+        phases = [2 * math.pi * hz * index / 48000 for index in range(len(values))]
+        real = sum(sample * math.cos(phase) for sample, phase in zip(values, phases))
+        imag = sum(sample * math.sin(phase) for sample, phase in zip(values, phases))
+        return math.hypot(real, imag) / len(values)
+
+    base = render(original, "ducking-reference")
+    shaped = render(ducked, "ducking-mix")
+    def ratio(time):
+        return tone(shaped, time, 440) / tone(base, time, 440)
+
+    ratios = [ratio(time) for time in (0.25, 0.60, 0.84, 1.08, 1.72, 2.18)]
+    quiet, attack, under, between, release, recovered = ratios
+    require(quiet > 0.97 and 0.29 < attack < 0.80 and 0.22 < under < 0.28 and 0.22 < between < 0.28
+            and 0.42 < release < 0.84 and recovered > 0.97, f"Wrong ducking envelope: {ratios}")
+    require(abs(tone(shaped, 0.84, 880) / tone(base, 0.84, 880) - 1) < 0.05,
+            "Ducking changed the voice track's level")
+    for source, label in ((bypass, "clear"), (muted, "muted"), (solo, "solo")):
+        inactive = render(source, "ducking-inactive-" + label)
+        require(tone(inactive, 0.84, 440) / tone(base, 0.84, 440) > 0.97,
+                f"Ducking remained active when {label}")
+    marked = render(ducked, "ducking-marked", "--export-range", "48", "70")
+    require(abs(tone(marked, 0.10, 440) / tone(base, 1.7, 440) - ratio(1.7)) < 0.08,
+            "Marked export lost the release that began before its start")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3202,6 +3285,8 @@ def main():
         print("PASS: caption style colors, text size, placement, highlighting and visibility", flush=True)
         verify_caption_text(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: caption text edits, source-level fixes, merged timing and redraw", flush=True)
+        verify_audio_ducking(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: waveform-driven audio ducking, gain ramps, track states and marked release", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

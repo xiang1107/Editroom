@@ -1063,7 +1063,8 @@ def load_timeline(room, saved=None):
                                             removable=len(entries) > 1 and not track.get("locked"),
                                             locked=bool(track.get("locked")), hidden=bool(track.get("hidden")),
                                             muted=bool(track.get("muted")), solo=bool(track.get("solo")),
-                                            gainDB=track.get("gainDB", 0), clips=[])
+                                            gainDB=track.get("gainDB", 0), clips=[],
+                                            duckUnder=track.get("duckUnder"), duckDB=track.get("duckDB", -12))
 
     neighbors = transition_neighbors(project, fps)
     transitions = transition_layout(project, neighbors, assets, fps)
@@ -1142,8 +1143,6 @@ def load_timeline(room, saved=None):
                    for key in FRAMING_MOTIONS if transform.get(key) is not None}
         if framing and clip["kind"] not in ("video", "image", "solid"):
             raise ValueError(f"Clip {clip['id']} cannot use clip framing")
-        if kind == "audio" and track.get("duckUnder"):
-            raise ValueError(f"Audio track {track['id']} uses ducking")
         solid, still, title = (clip["kind"] == kind for kind in ("solid", "image", "text"))
         if not (solid or title) and asset is None:
             raise ValueError(f"Clip {clip['id']} references a missing asset")
@@ -1258,7 +1257,15 @@ def load_timeline(room, saved=None):
         entries.sort(key=lambda entry: entry.get("cutStart", entry["start"]))
         if any(a.get("cutEnd", a["end"]) > b.get("cutStart", b["start"]) for a, b in zip(entries, entries[1:])):
             raise ValueError(f"Overlapping clips on track {track['id']}")
-        active_tracks.append(dict(kind=kind, number=number, locked=bool(track.get("locked")), clips=entries))
+        item = dict(id=track["id"].lower(), kind=kind, number=number, locked=bool(track.get("locked")), clips=entries)
+        if kind == "audio":
+            voice = track.get("duckUnder")
+            amount = float(track.get("duckDB", -12))
+            if voice and not -60 <= amount <= 0:
+                raise ValueError("Ducking must be between -60 and 0 dB")
+            item.update(duckUnder=voice.lower() if voice else None, duckDB=amount,
+                        gainDB=float(track.get("gainDB", 0)))
+        active_tracks.append(item)
     points = {key: min(length, frame(project[key], fps)) for key in ("inPoint", "outPoint")
               if project.get(key) is not None}
     if len(points) == 2 and points["inPoint"] > points["outPoint"]:
@@ -1507,6 +1514,9 @@ def track_structure_copy(room, destination, *, kind=None, track_to_remove=None):
             if track.get("locked"):
                 raise ValueError("Unlock the track before removing it")
             tracks.pop(index)
+            for audio in project["audioTracks"]:
+                if (audio.get("duckUnder") or "").lower() == remove:
+                    audio.pop("duckUnder")
             project["clips"] = [clip for clip in project["clips"] if clip["trackID"].lower() != remove]
             return write_project_copy(saved, room, destination)
     raise ValueError(f"Track does not exist: {track_to_remove}")
@@ -1689,6 +1699,26 @@ def clip_fades_copy(room, destination, clip_id, fade_options, kind="audio"):
         raise ValueError("Unknown fade curve")
     selected.update(fadeIn=values[0], fadeInCurve=in_curve, fadeOut=values[1], fadeOutCurve=out_curve)
     limit_fades(selected)
+    return write_project_copy(saved, room, destination)
+
+
+def track_duck_copy(room, destination, track_id, voice_id, amount):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    tracks = {track["id"].lower(): track for track in saved["project"]["audioTracks"]}
+    track = tracks.get(track_id.lower())
+    if track is None:
+        raise ValueError("Select an audio track to duck")
+    if voice_id == "none":
+        track.pop("duckUnder", None)
+    else:
+        voice = tracks.get(voice_id.lower())
+        if voice is None or voice is track:
+            raise ValueError("Choose another audio track to drive the ducking")
+        decibels = float(amount)
+        if not -60 <= decibels <= 0:
+            raise ValueError("Ducking must be between -60 and 0 dB")
+        track.update(duckUnder=voice["id"], duckDB=decibels)
     return write_project_copy(saved, room, destination)
 
 
@@ -3201,6 +3231,9 @@ def write_mlt(timeline, destination, *, draw_captions=True):
                     held = str(last_available)
                     ET.SubElement(playlist, "entry", producer=identifier, **{"in": held, "out": held})
             position = clip["end"]
+        if track.get("duckLevels"):
+            effect = ET.SubElement(playlist, "filter", **duration)
+            properties(effect, mlt_service="volume", level=track["duckLevels"])
 
     tractor = ET.SubElement(root, "tractor", id="timeline", **duration)
     ET.SubElement(tractor, "track", producer="background")
@@ -3286,7 +3319,93 @@ def require_filters(melt, environment, required):
         raise ValueError("Clip effects require MLT filters: " + ", ".join(sorted(missing)))
 
 
-def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False):
+DUCK_ATTACK = 0.15
+DUCK_RELEASE = 0.5
+
+
+def audio_activity(samples):
+    result = []
+    rate, channels = 48000, 2
+    interval = round(rate * 0.05)
+    start = None
+    cursor = 0
+    while data := samples.read(interval * channels * 2):
+        pcm = array("h", data)
+        if sys.byteorder == "big":
+            pcm.byteswap()
+        time = cursor / rate
+        if max(abs(value) for value in pcm) > 0.03 * 32768:
+            if start is None:
+                start = time
+        elif start is not None:
+            result.append((start, time))
+            start = None
+        cursor += len(pcm) // channels
+    if start is not None:
+        result.append((start, cursor / rate))
+    merged = []
+    for start, end in result:
+        if merged and start - merged[-1][1] < 0.35:
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def duck_levels(spans, amount, fps, start_frame, length):
+    low = 10 ** (amount / 20)
+    positions = {0, length - 1}
+    starts = [start for start, _ in spans]
+    for start, end in spans:
+        for first, last in ((start - DUCK_ATTACK, start), (end, end + DUCK_RELEASE)):
+            a = max(0, math.floor(first * fps) - start_frame)
+            b = min(length - 1, math.ceil(last * fps) - start_frame)
+            positions.update(range(a, b + 1))
+
+    def level(index):
+        time = (start_frame + index) / fps
+        following = bisect_right(starts, time)
+        ramp = 1
+        for start, end in spans[max(0, following - 1):following + 1]:
+            ramp = min(ramp, unit(max((start - time) / DUCK_ATTACK, (time - end) / DUCK_RELEASE)))
+        return 20 * math.log10(low + (1 - low) * ramp)
+
+    return ";".join(f"{position}={level(position):.7f}" for position in sorted(positions))
+
+
+def prepare_ducking(timeline, source, offset, working, melt, environment):
+    voice_ids = {track.get("duckUnder") for track in timeline["tracks"] if track.get("duckDB", 0) < 0}
+    voices = [track for track in source["tracks"] if track["kind"] == "audio" and track["id"] in voice_ids]
+    activity = {}
+    for number, track in enumerate(voices):
+        clips = [dict(clip, gainDB=clip.get("gainDB", 0) - track["gainDB"]) for clip in track["clips"]]
+        length = max(clip["end"] for clip in clips)
+        analysis = dict(source, frames=length, width=16, height=16, tracks=[dict(track, clips=clips)],
+                        composite=False)
+        xml = working / f"duck-{number}.mlt"
+        write_mlt(analysis, xml, draw_captions=False)
+        command = [melt, "-silent", xml.name, "-consumer", "avformat:pipe:1", "real_time=-1",
+                   "frequency=48000", "channels=2", "f=s16le", "vn=1", "acodec=pcm_s16le"]
+        with subprocess.Popen(command, cwd=working, env=environment, stdout=subprocess.PIPE) as meter:
+            activity[track["id"]] = audio_activity(meter.stdout)
+        if meter.returncode:
+            raise subprocess.CalledProcessError(meter.returncode, command)
+
+    fps = float(Fraction(timeline["fps"]))
+    tracks = []
+    for track in timeline["tracks"]:
+        spans = activity.get(track.get("duckUnder"))
+        if spans and track.get("duckDB", 0) < 0:
+            levels = duck_levels(spans, track["duckDB"], fps, offset, timeline["frames"])
+            track = dict(track, duckLevels=levels)
+        tracks.append(track)
+    return dict(timeline, tracks=tracks)
+
+
+def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None):
+    source = timeline
+    if export_range is not None:
+        timeline = timeline_range(timeline, *export_range)
     if timeline["frames"] == 0:
         raise ValueError("The timeline is empty")
     if seek_frame is None and not playback_preview and timeline["offlineClips"]:
@@ -3315,14 +3434,19 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         xml = Path(working) / "timeline.mlt"
         result = Path(working) / ("render" + output.suffix.lower())
         draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"])
+        environment = mlt_environment(melt)
+        if seek_frame is None and any(track.get("duckUnder") for track in timeline["tracks"]):
+            offset = export_range[0] if export_range is not None else 0
+            timeline = prepare_ducking(timeline, source, offset, Path(working), melt, environment)
         write_mlt(timeline, xml, draw_captions=draw_captions)
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
-        environment = mlt_environment(melt)
         clips = [clip for track in timeline["tracks"] for clip in track["clips"]]
         needs_alpha = any("greenScreen" in clip or "mask" in clip or "dropShadow" in clip for clip in clips)
         required = ["avfilter.ass"] if draw_captions else []
+        if any(track.get("duckLevels") for track in timeline["tracks"]):
+            required.append("volume")
         if needs_alpha:
             environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
             if sys.platform.startswith("linux"):
@@ -3394,6 +3518,8 @@ def main():
                        help="Set both fades for the selected video clip")
     edits.add_argument("--add-track", choices=("video", "audio"), help="Add a blank track")
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
+    edits.add_argument("--track-duck", nargs=3, metavar=("TRACK", "VOICE", "DB"),
+                       help="Duck an audio track under another track, or use none")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
     edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
@@ -3467,7 +3593,7 @@ def main():
         operation = "marker"
     if args.append_media:
         operation = "append"
-    if args.track_setting or args.add_track or args.remove_track:
+    if args.track_setting or args.track_duck or args.add_track or args.remove_track:
         operation = "track"
     if args.relink_media:
         operation = "relink"
@@ -3564,6 +3690,8 @@ def main():
         elif args.add_track or args.remove_track:
             timeline = track_structure_copy(room, args.save_copy.resolve(), kind=args.add_track,
                                             track_to_remove=args.remove_track)
+        elif args.track_duck:
+            timeline = track_duck_copy(room, args.save_copy.resolve(), *args.track_duck)
         elif args.track_setting:
             track_id, setting, state = args.track_setting
             if setting == "gainDB":
@@ -3664,9 +3792,7 @@ def main():
         else:
             timeline = load_timeline(room)
         if args.render:
-            if args.export_range is not None:
-                timeline = timeline_range(timeline, *args.export_range)
-            render(timeline, args.render, args.melt, args.frame, args.playback_preview)
+            render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range)
             print(args.render)
         else:
             print(json.dumps(timeline, indent=2))
