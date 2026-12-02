@@ -1792,6 +1792,44 @@ def verify_audio_ducking(room, invocation, tool, melt=None):
             "Marked export lost the release that began before its start")
 
 
+def verify_loudness(room, invocation, ffmpeg_path, melt=None):
+    if melt is None:
+        return
+    source = room.with_name("ducking-original.room")
+    ducked = room.with_name("ducking-on.room")
+    command = invocation[:-1]
+    options = ["--measure-loudness", "--melt", melt, "--ffmpeg", ffmpeg_path]
+
+    def measure(path, *extra):
+        return json.loads(subprocess.check_output([*command, str(path), *options, *extra], encoding="utf-8"))
+
+    original = ducked.read_bytes()
+    baseline = measure(source)
+    mix = measure(ducked)
+    require(baseline["frames"] == mix["frames"] == 120 and -22 < baseline["lufs"] < -20
+            and -17.2 < baseline["peakDB"] < -15.2 and baseline["truePeakDB"] >= baseline["peakDB"] - 0.1
+            and mix["lufs"] < baseline["lufs"] - 0.8 and mix["peakDB"] < baseline["peakDB"] - 1,
+            f"The level meter did not measure the ducked mix and its peaks correctly: {baseline}, {mix}")
+    marked = measure(ducked, "--export-range", "24", "37")
+    require(marked["frames"] == 13 and -24 < marked["lufs"] < -21 and marked["peakDB"] < mix["peakDB"],
+            f"The meter missed the marked range: {marked}")
+    brief = measure(ducked, "--export-range", "24", "30")
+    require(brief["frames"] == 6 and brief["lufs"] is None and brief["peakDB"] is not None,
+            "A short range should still report its peak")
+
+    project = json.loads(original)
+    for track in project["project"]["audioTracks"]:
+        track["muted"] = True
+    muted = room.with_name("loudness-muted.room")
+    muted.write_text(json.dumps(project), encoding="utf-8")
+    require(measure(muted) == dict(frames=120, lufs=None, peakDB=None, truePeakDB=None),
+            "Muted audio contributed to the meter")
+    require(ducked.read_bytes() == original, "Loudness measurement changed the project")
+    invalid = subprocess.run([*command, str(ducked), *options, "--export-range", "40", "39"],
+                             capture_output=True, text=True)
+    require(invalid.returncode and "export range" in invalid.stderr, "Invalid measurement range was accepted")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3287,6 +3325,8 @@ def main():
         print("PASS: caption text edits, source-level fixes, merged timing and redraw", flush=True)
         verify_audio_ducking(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: waveform-driven audio ducking, gain ramps, track states and marked release", flush=True)
+        verify_loudness(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: integrated loudness, sample and true peaks, ducking, marked range and silence", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

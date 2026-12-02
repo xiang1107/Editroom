@@ -246,8 +246,9 @@ struct Revision {
 
 class EditorWindow : public QMainWindow {
 public:
-    EditorWindow(QString python, QString melt, QString ffprobe = "ffprobe")
-        : python_(std::move(python)), melt_(std::move(melt)), ffprobe_(std::move(ffprobe)) {
+    EditorWindow(QString python, QString melt, QString ffprobe = "ffprobe", QString ffmpeg = "ffmpeg")
+        : python_(std::move(python)), melt_(std::move(melt)), ffprobe_(std::move(ffprobe)),
+          ffmpeg_(std::move(ffmpeg)) {
         setWindowTitle(tr("Editroom"));
         resize(1080, 710);
         setMinimumSize(620, 470);
@@ -561,6 +562,13 @@ private:
         rangeAudio_ = formats->addAction(tr("Marked range as WAV..."), this, [this] {
             chooseExport(".wav", tr("WAV audio (*.wav)"), true);
         });
+        formats->addSeparator();
+        auto *meter = formats->addAction(tr("Measure mix loudness..."), this, [this] { measureMixLoudness(false); });
+        meter->setObjectName("measureMixLoudness");
+        rangeLoudness_ = formats->addAction(tr("Measure marked range loudness..."), this, [this] {
+            measureMixLoudness(true);
+        });
+        rangeLoudness_->setObjectName("measureRangeLoudness");
         exportButton_->setMenu(formats);
         bar->addWidget(newButton_);
         bar->addWidget(openButton_);
@@ -2384,7 +2392,52 @@ private:
         operationFinished();
     }
 
+    void measureMixLoudness(bool rangeOnly) {
+        if (!exportButton_->isEnabled() || (rangeOnly && !hasRange())) return;
+        QStringList arguments{room_, "--measure-loudness", "--melt", melt_, "--ffmpeg", ffmpeg_};
+        if (rangeOnly)
+            arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
+        measuringLoudness_ = true;
+        statusBar()->showMessage(rangeOnly ? tr("Measuring marked range...") : tr("Measuring mix loudness..."));
+        run(exportJob_, arguments);
+        updateActions();
+    }
+
+    void finishMeasurement(bool ok) {
+        const auto report = QJsonDocument::fromJson(exportJob_.readAllStandardOutput()).object();
+        measuringLoudness_ = false;
+        if (closing_) {
+            operationFinished();
+            return;
+        }
+        if (!ok || !report.contains("lufs")) {
+            const auto error = ok ? tr("The audio meter did not return a result.") : backendError(exportJob_);
+            statusBar()->showMessage(tr("Loudness measurement failed"), 6000);
+            operationFinished();
+            QMessageBox::warning(this, tr("Could not measure loudness"), error);
+            return;
+        }
+        const auto number = [&](const QString &key, const QString &unit, const QString &empty) {
+            const auto value = report.value(key);
+            return value.isDouble() ? tr("%1 %2").arg(value.toDouble(), 0, 'f', 1).arg(unit) : empty;
+        };
+        const QStringList readings{
+            tr("Integrated loudness  %1").arg(number("lufs", "LUFS", tr("Below measurement range"))),
+            tr("Sample peak  %1").arg(number("peakDB", "dBFS", tr("Silent"))),
+            tr("True peak  %1").arg(number("truePeakDB", "dBTP", tr("Silent")))};
+        statusBar()->clearMessage();
+        operationFinished();
+        QMessageBox result(QMessageBox::Information, tr("Mix loudness"), readings.join("\n"), QMessageBox::Ok, this);
+        result.setObjectName("mixLoudnessResult");
+        result.setTextFormat(Qt::PlainText);
+        result.exec();
+    }
+
     void finishExport(bool ok) {
+        if (measuringLoudness_) {
+            finishMeasurement(ok);
+            return;
+        }
         if (!closing_) {
             statusBar()->showMessage(ok ? tr("Exported %1").arg(QDir::toNativeSeparators(exporting_))
                                         : tr("Export failed"), 6000);
@@ -2687,6 +2740,7 @@ private:
         clearRange_->setEnabled(in_ >= 0 || out_ >= 0);
         rangeVideo_->setEnabled(hasRange());
         rangeAudio_->setEnabled(hasRange());
+        rangeLoudness_->setEnabled(hasRange());
     }
 
     void operationFinished() {
@@ -2700,6 +2754,7 @@ private:
     QString python_;
     QString melt_;
     QString ffprobe_;
+    QString ffmpeg_;
     QString room_;
     QString document_;
     QString documentHash_;
@@ -2712,6 +2767,7 @@ private:
     QTemporaryDir workspace_;
     quint64 revisionNumber_ = 0;
     QString exporting_;
+    bool measuringLoudness_ = false;
     QTemporaryDir previewDir_;
     QProcess load_;
     QProcess previewJob_;
@@ -2810,6 +2866,7 @@ private:
     QAction *loopAction_;
     QAction *rangeVideo_;
     QAction *rangeAudio_;
+    QAction *rangeLoudness_;
     QPushButton *newButton_;
     QPushButton *importButton_;
     QPushButton *openButton_;
@@ -2877,11 +2934,13 @@ int main(int argc, char **argv) {
     parser.addOption({"python", "Python executable for the media backend.", "path", python});
     const auto melt = bundledProgram("melt.exe");
     const auto ffprobe = bundledProgram("ffprobe.exe");
+    const auto ffmpeg = bundledProgram("ffmpeg.exe");
     parser.addOption({"melt", "MLT melt executable.", "path", melt.isEmpty() ? QString("melt") : melt});
     parser.addOption({"ffprobe", "Media metadata executable.", "path", ffprobe.isEmpty() ? QString("ffprobe") : ffprobe});
+    parser.addOption({"ffmpeg", "FFmpeg executable for measurement.", "path", ffmpeg.isEmpty() ? QString("ffmpeg") : ffmpeg});
     parser.process(app);
 
-    EditorWindow window(parser.value("python"), parser.value("melt"), parser.value("ffprobe"));
+    EditorWindow window(parser.value("python"), parser.value("melt"), parser.value("ffprobe"), parser.value("ffmpeg"));
     window.show();
     if (!parser.positionalArguments().isEmpty()) window.openRoom(parser.positionalArguments().constFirst());
     return app.exec();

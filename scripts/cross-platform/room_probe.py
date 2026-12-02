@@ -1178,7 +1178,7 @@ def load_timeline(room, saved=None):
         lead, tail = transition_plan.get("lead", 0), transition_plan.get("tail", 0)
         render_start, render_end = start - lead, end + tail
         if shown["offline"]:
-            offline_clips.append(dict(name=shown["name"], start=render_start, end=render_end))
+            offline_clips.append(dict(name=shown["name"], kind=kind, start=render_start, end=render_end))
         else:
             render_source = source - lead if plays_source(clip) and not ramp else source
             render_length = render_end - render_start
@@ -3384,8 +3384,7 @@ def prepare_ducking(timeline, source, offset, working, melt, environment):
                         composite=False)
         xml = working / f"duck-{number}.mlt"
         write_mlt(analysis, xml, draw_captions=False)
-        command = [melt, "-silent", xml.name, "-consumer", "avformat:pipe:1", "real_time=-1",
-                   "frequency=48000", "channels=2", "f=s16le", "vn=1", "acodec=pcm_s16le"]
+        command = mlt_audio_command(melt, xml, "s16le")
         with subprocess.Popen(command, cwd=working, env=environment, stdout=subprocess.PIPE) as meter:
             activity[track["id"]] = audio_activity(meter.stdout)
         if meter.returncode:
@@ -3400,6 +3399,64 @@ def prepare_ducking(timeline, source, offset, working, melt, environment):
             track = dict(track, duckLevels=levels)
         tracks.append(track)
     return dict(timeline, tracks=tracks)
+
+
+def mlt_audio_command(melt, xml, sample_format):
+    return [melt, "-silent", xml.name, "-consumer", "avformat:pipe:1", "real_time=-1",
+            "frequency=48000", "channels=2", f"f={sample_format}", "vn=1", f"acodec=pcm_{sample_format}"]
+
+
+def measure_loudness(source, melt, ffmpeg, export_range=None):
+    timeline = timeline_range(source, *export_range) if export_range is not None else source
+    if not timeline["frames"]:
+        raise ValueError("The timeline is empty")
+    missing = sorted({clip["name"] for clip in timeline["offlineClips"] if clip["kind"] == "audio"})
+    if missing:
+        raise ValueError("Relink offline audio before measuring the mix: " + ", ".join(missing))
+    if not any(track["kind"] == "audio" for track in timeline["tracks"]):
+        return dict(frames=timeline["frames"], lufs=None, peakDB=None, truePeakDB=None)
+
+    melt, ffmpeg = find_tool(melt), find_tool(ffmpeg)
+    environment = mlt_environment(melt)
+    offset = export_range[0] if export_range is not None else 0
+    tracks = [track for track in timeline["tracks"] if track["kind"] == "audio"]
+    timeline = dict(timeline, width=16, height=16, tracks=tracks, composite=False)
+    with TemporaryDirectory(prefix="editroom-meter-") as temp:
+        working = Path(temp)
+        timeline = prepare_ducking(timeline, source, offset, working, melt, environment)
+        xml = working / "mix.mlt"
+        write_mlt(timeline, xml, draw_captions=False)
+        if any(track.get("duckLevels") for track in timeline["tracks"]):
+            require_filters(melt, environment, ("volume",))
+        draft = mlt_audio_command(melt, xml, "f32le")
+        command = [ffmpeg, "-hide_banner", "-loglevel", "info", "-nostats",
+                   "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+                   "-af", "ebur128=peak=sample+true:framelog=verbose", "-f", "null", "-"]
+        with subprocess.Popen(draft, cwd=working, env=environment, stdout=subprocess.PIPE) as mix:
+            try:
+                report = subprocess.run(command, stdin=mix.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        env=dict(os.environ, LC_ALL="C"), text=True, encoding="utf-8",
+                                        errors="replace", check=True)
+            finally:
+                mix.stdout.close()
+        if mix.returncode:
+            raise subprocess.CalledProcessError(mix.returncode, draft)
+    summary = report.stderr.rpartition("Summary:")[2]
+
+    def reading(label):
+        match = re.search(label + r"\s*(-?[\d.]+|-?inf)", summary, re.IGNORECASE)
+        if match is None:
+            raise ValueError("FFmpeg did not report a complete loudness measurement")
+        value = float(match.group(1))
+        return value if math.isfinite(value) else None
+
+    integrated = reading(r"Integrated loudness:\s+I:")
+    peak = reading(r"Sample peak:\s+Peak:")
+    true_peak = reading(r"True peak:\s+Peak:")
+    duration = timeline["frames"] / float(Fraction(timeline["fps"]))
+    if duration < 0.4 or peak is None or (integrated is not None and integrated <= -70):
+        integrated = None
+    return dict(frames=timeline["frames"], lufs=integrated, peakDB=peak, truePeakDB=true_peak)
 
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None):
@@ -3468,6 +3525,8 @@ def main():
     parser.add_argument("room", type=Path)
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    parser.add_argument("--measure-loudness", action="store_true", help="Measure integrated loudness and mix peaks")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable used for loudness analysis")
     parser.add_argument("--playback-preview", action="store_true",
                         help="Render a smaller MP4 for desktop timeline playback")
     parser.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
@@ -3559,8 +3618,10 @@ def main():
     args = parser.parse_args()
     if args.frame is not None and (args.export_range is not None or args.playback_preview):
         parser.error("--frame cannot be combined with a range or playback preview")
-    if (args.frame is not None or args.export_range is not None or args.playback_preview) and args.render is None:
-        parser.error("Frame, range and playback preview options require --render")
+    if (args.frame is not None or args.playback_preview) and args.render is None:
+        parser.error("Frame and playback preview options require --render")
+    if args.export_range is not None and args.render is None and not args.measure_loudness:
+        parser.error("--export-range requires --render or --measure-loudness")
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"),
              (args.trim_tail, "trim-tail"), (args.move_to, "move"),
              (args.ripple_trim_head, "ripple-head"), (args.ripple_trim_tail, "ripple-tail"))
@@ -3642,6 +3703,9 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
+    if args.measure_loudness and (args.render is not None or saving or args.new or args.workspace_copy is not None
+                                 or operation is not None):
+        parser.error("Measure loudness without rendering, saving or editing")
     if saving and (args.render is not None or args.workspace_copy is not None):
         parser.error("Project saving cannot be combined with rendering or opening a working copy")
     if (args.replace_project is None) != (args.expected_hash is None):
@@ -3794,6 +3858,8 @@ def main():
         if args.render:
             render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range)
             print(args.render)
+        elif args.measure_loudness:
+            print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))
         else:
             print(json.dumps(timeline, indent=2))
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
