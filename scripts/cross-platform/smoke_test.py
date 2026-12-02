@@ -1654,6 +1654,61 @@ def verify_caption_style(room, invocation, tool, melt=None):
             "Caption color, size or position failed to reach the rendered frame")
 
 
+def verify_caption_text(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    source = room.with_name("captions-imported.room")
+    initial = json.loads(subprocess.check_output([*command, str(source)], encoding="utf-8"))
+    block = initial["captionTexts"][0]
+    require(block["text"] == "FIRST <SECOND>" and block["start"] == 19 and block["end"] == 44,
+            "Caption text was not available at the expected playhead interval")
+    document = json.loads(source.read_text(encoding="utf-8"))
+    narrator = document["project"]["clips"][2]
+    document["project"]["clips"].append(dict(narrator, id=uid("caption reuse"), start=2.25, linkID=None))
+    shared = room.with_name("caption-edit-shared.room")
+    shared.write_text(json.dumps(document), encoding="utf-8")
+
+    def apply(source, label, text):
+        result = room.with_name(label + ".room")
+        changes = dict(id=block["id"], text=text)
+        plan = json.loads(subprocess.check_output([*command, str(source), "--caption-text", json.dumps(changes),
+                                                   "--save-copy", str(result)], encoding="utf-8"))
+        return result, plan
+
+    corrected, plan = apply(shared, "caption-corrected-two", "READY NOW")
+    require([caption["text"] for caption in plan["captionTexts"]] == ["READY NOW"] * 2
+            and [item["start"] for item in plan["captionSegments"][:2]] == [19, 29],
+            "Equal word counts did not preserve timings or update both uses of the file")
+    merged, merge_plan = apply(corrected, "caption-corrected-one", "Ready")
+    require([caption["text"] for caption in merge_plan["captionTexts"]] == ["Ready"] * 2
+            and merge_plan["captionTexts"][0]["end"] == block["end"],
+            "Retyping one word failed to retain the complete caption interval")
+    fixes = json.loads(merged.read_text(encoding="utf-8"))["project"]["captionFixes"]
+    require(fixes == [narrator["assetID"].lower(), [dict(start=0.12, text="Ready"),
+                                                   dict(start=0.46, text="", merged=True)]],
+            "Caption changes were not saved as compatible source word fixes")
+    cleared, empty = apply(merged, "caption-corrected-empty", " ")
+    require(not empty["captionTexts"] and not empty["captionSegments"], "An empty edit retained the caption")
+    rejected = room.with_name("caption-edit-rejected.room")
+    result = subprocess.run([*command, str(cleared), "--caption-text", json.dumps(dict(id=block["id"], text="stale")),
+                             "--save-copy", str(rejected)], capture_output=True)
+    require(result.returncode and not rejected.exists(), "A missing caption could still be changed")
+
+    if melt is None:
+        return
+
+    def render(project, name):
+        output = room.with_name(name + ".png")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--frame", "25"], check=True)
+        return ffmpeg(tool, "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+
+    initial_pixels = render(shared, "caption-text-before")
+    fixed_pixels = render(corrected, "caption-text-after")
+    blank_pixels = render(cleared, "caption-text-empty")
+    require(len(initial_pixels) == len(fixed_pixels) == len(blank_pixels) == 320 * 180 * 3
+            and len({initial_pixels, fixed_pixels, blank_pixels}) == 3,
+            "Changing or clearing the caption did not update the preview")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3145,6 +3200,8 @@ def main():
         print("PASS: timed transcript captions, highlights, linked trims, corrections and marked export", flush=True)
         verify_caption_style(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: caption style colors, text size, placement, highlighting and visibility", flush=True)
+        verify_caption_text(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: caption text edits, source-level fixes, merged timing and redraw", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

@@ -97,6 +97,8 @@ To add captions, select an audio clip or a video with linked audio and choose **
 
 Use **Captions → Caption style** to set text size and vertical position, choose the text, highlight and outline colors, or turn off highlighting and outlines. One style applies to the complete caption track.
 
+Move the playhead over a caption and use **Captions → Edit caption at playhead** to correct the text. The changes apply to other captioned uses of the same source words. An empty edit removes that caption. Undo restores it.
+
 **Edit → Set clip framing** scales and positions a selected video, image, or solid. The X and Y fields show pixel offsets from the center of the sequence frame. **Edit → Animate clip zoom** moves between a starting scale and the clip's framing. Choose an inward move, an outward move, or both, then set the times relative to the clip start. **Animate horizontal position** and **Animate vertical position** move independently between a starting offset and the position from **Set clip framing**. They can play alongside a zoom.
 
 **Edit → Set incoming transition → Dip to black** fades across the cut into a clip that touches the previous clip on the same video track. Linked audio on the same audio track fades to silence at the cut when its edges line up. **Dissolve** blends the two clips using footage just before the incoming clip or just after the outgoing clip. When both sides lack enough footage, Editroom can shorten the incoming clip and its linked audio to create room. **Wipe** uses the same media handles and moves the edge of the incoming picture across the sequence from left to right.

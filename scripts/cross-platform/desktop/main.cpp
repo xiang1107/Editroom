@@ -103,6 +103,13 @@ struct MediaEntry {
     bool offline;
 };
 
+struct CaptionCue {
+    int start;
+    int end;
+    QString id;
+    QString text;
+};
+
 struct ProjectView {
     int frames = 0;
     int width = 0;
@@ -117,6 +124,7 @@ struct ProjectView {
     QJsonObject sequenceSuggestion;
     std::optional<bool> captionsVisible;
     QJsonObject captionStyle;
+    std::vector<CaptionCue> captionCues;
     std::vector<TimelineTrack> tracks;
     std::vector<TimelineMarker> markers;
     std::vector<MediaEntry> media;
@@ -150,6 +158,11 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         const auto captions = root.value("captions").toObject();
         project.captionsVisible = !captions.value("hidden").toBool();
         project.captionStyle = captions.value("style").toObject();
+    }
+    for (const auto &value : root.value("captionTexts").toArray()) {
+        const auto caption = value.toObject();
+        project.captionCues.push_back({caption.value("start").toInt(), caption.value("end").toInt(),
+                                       caption.value("id").toString(), caption.value("text").toString()});
     }
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
@@ -491,6 +504,8 @@ private:
         showCaptionsAction_->setCheckable(true);
         captionStyleAction_ = captions->addAction(tr("Caption style..."), this, [this] { setCaptionStyle(); });
         captionStyleAction_->setObjectName("setCaptionStyle");
+        editCaptionAction_ = captions->addAction(tr("Edit caption at playhead..."), this, [this] { editCaptionText(); });
+        editCaptionAction_->setObjectName("editCaptionText");
 
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
@@ -826,6 +841,27 @@ private:
                                                             tr("Timed transcript (*.json)"));
         if (!filename.isEmpty())
             applyTimelineEdit({"--attach-transcript", filename, "--selected-clip", id});
+    }
+
+    const CaptionCue *captionAtPlayhead() const {
+        const auto after = std::upper_bound(captionCues_.begin(), captionCues_.end(), position_,
+                                            [](int frame, const auto &cue) { return frame < cue.start; });
+        if (after == captionCues_.begin()) return nullptr;
+        const auto &cue = *(after - 1);
+        return position_ < cue.end ? &cue : nullptr;
+    }
+
+    void editCaptionText() {
+        const auto *active = captionAtPlayhead();
+        if (!editCaptionAction_->isEnabled() || !active) return;
+        const auto cue = *active;
+        bool accepted = false;
+        const auto text = QInputDialog::getMultiLineText(this, tr("Edit caption"), tr("Caption text"),
+                                                         cue.text, &accepted);
+        if (!accepted || text == cue.text) return;
+        const QJsonObject change{{"id", cue.id}, {"text", text}};
+        const auto json = QString::fromUtf8(QJsonDocument(change).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--caption-text", json});
     }
 
     void setCaptionStyle() {
@@ -2212,6 +2248,7 @@ private:
         frames_ = project.frames;
         captionsVisible_ = project.captionsVisible;
         captionStyle_ = project.captionStyle;
+        captionCues_ = project.captionCues;
         fps_ = project.fps;
         frameSize_ = QSize(project.width, project.height);
         frameRate_ = project.frameRate;
@@ -2536,6 +2573,7 @@ private:
         const bool ripple = openButton_->isEnabled() && timeline_->canRippleTrim(position_);
         rippleHeadAction_->setEnabled(ripple);
         rippleTailAction_->setEnabled(ripple);
+        editCaptionAction_->setEnabled(openButton_->isEnabled() && captionAtPlayhead());
     }
 
     void updateActions() {
@@ -2628,6 +2666,7 @@ private:
     QString documentHash_;
     std::optional<bool> captionsVisible_;
     QJsonObject captionStyle_;
+    std::vector<CaptionCue> captionCues_;
     QString pendingDocument_;
     QStringList pendingImport_;
     QString opening_;
@@ -2694,6 +2733,7 @@ private:
     QAction *attachTranscriptAction_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
+    QAction *editCaptionAction_;
     QAction *reverseAction_;
     QAction *framingAction_;
     QAction *zoomAction_;

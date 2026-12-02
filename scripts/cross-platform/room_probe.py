@@ -917,12 +917,13 @@ def fixed_caption_words(clip, words, fixes):
         fix = edits[index][2] if index < len(edits) and abs(edits[index][0] - a) < 0.0005 else {}
         start, end = timeline_time(a), timeline_time(b)
         if fix.get("merged"):
-            if entries and entries[-1]["lastSource"] == previous:
-                entries[-1].update(end=max(entries[-1]["end"], end), lastSource=a)
+            if entries and entries[-1]["covers"][-1] == previous:
+                entries[-1]["end"] = max(entries[-1]["end"], end)
+                entries[-1]["covers"].append(a)
         else:
             text = fix.get("text", word["text"])
             if isinstance(text, str) and text.strip() and end > start:
-                entries.append(dict(text=text, source=a, lastSource=a, start=start, end=end))
+                entries.append(dict(text=text, source=a, covers=[a], start=start, end=end))
         previous = a
 
     for entry in entries:
@@ -932,7 +933,7 @@ def fixed_caption_words(clip, words, fixes):
         at = entry["start"]
         for part, weight in zip(parts, weights):
             end = at + seconds * weight
-            yield dict(text=part, source=entry["source"], start=at, end=end)
+            yield dict(text=part, source=entry["source"], covers=entry["covers"], start=at, end=end)
             at = end
 
 
@@ -964,6 +965,13 @@ def caption_fixes(project):
     return {key.lower(): value for key, value in raw_fixes.items()}
 
 
+def set_caption_fixes(project, fixes):
+    if isinstance(project.get("captionFixes"), dict):
+        project["captionFixes"] = fixes
+    else:
+        project["captionFixes"] = [item for pair in fixes.items() for item in pair]
+
+
 def caption_blocks(project, assets):
     fixes = caption_fixes(project)
     scripts = {}
@@ -991,17 +999,18 @@ def caption_blocks(project, assets):
         for index, words in enumerate(phrases):
             start, spoken_end = starts[index], words[-1]["end"]
             end = max(spoken_end, min(starts[index + 1], clip_end, max(spoken_end + 0.25, start + 0.6)))
-            blocks.append(dict(start=start, end=end, words=words))
+            identifier = f"{clip['id']}@{int(words[0]['source'] * 1000)}"
+            blocks.append(dict(id=identifier, assetID=asset_id, start=start, end=end, words=words))
     blocks.sort(key=lambda block: block["start"])
     for block, following in zip(blocks, blocks[1:]):
         block["end"] = min(block["end"], following["start"])
     return blocks
 
 
-def caption_segments(project, track, assets, fps):
+def caption_segments(blocks, track, fps):
     style = caption_style(track.get("style") or {})
     segments = []
-    for block in caption_blocks(project, assets):
+    for block in blocks:
         words = block["words"]
         texts = [word["text"] for word in words]
         if style["highlight"]:
@@ -1256,7 +1265,10 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
-    segments = caption_segments(project, captions, assets, fps) if captions is not None and not captions.get("hidden") else []
+    blocks = caption_blocks(project, assets) if captions is not None else []
+    segments = caption_segments(blocks, captions, fps) if captions is not None and not captions.get("hidden") else []
+    caption_texts = [dict(id=block["id"], start=frame(block["start"], fps), end=frame(block["end"], fps),
+                          text=" ".join(word["text"] for word in block["words"])) for block in blocks]
     composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip or "wipe" in clip
                     or "greenScreen" in clip or "mask" in clip or "dropShadow" in clip
                     for track in active_tracks for clip in track["clips"])
@@ -1264,7 +1276,7 @@ def load_timeline(room, saved=None):
                     tint=marker.get("tint", "yellow"))
                for marker in sorted(project.get("markers") or [], key=lambda marker: marker["time"])]
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks, markers=markers,
-                composite=composite, captions=captions, captionSegments=segments,
+                composite=composite, captions=captions, captionSegments=segments, captionTexts=caption_texts,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
                 offlineClips=offline_clips, **points)
 
@@ -2070,10 +2082,7 @@ def paste_captions(source, project, originals, copies):
             fixes[new] = source_fixes[old]
             changed = True
     if changed:
-        if isinstance(project.get("captionFixes"), dict):
-            project["captionFixes"] = fixes
-        else:
-            project["captionFixes"] = [item for pair in fixes.items() for item in pair]
+        set_caption_fixes(project, fixes)
 
 
 def paste_copy(room, destination, source_room, selected_clip, position, same_project):
@@ -2571,6 +2580,37 @@ def caption_visibility_copy(room, destination, visible):
     if not isinstance(track, dict):
         raise ValueError("This project has no caption track")
     track["hidden"] = not visible
+    return write_project_copy(saved, room, destination)
+
+
+def edit_caption_copy(room, destination, value):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    arguments = json.loads(value)
+    if (project.get("captions") is None or not isinstance(arguments, dict)
+            or not all(isinstance(arguments.get(key), str) for key in ("id", "text"))):
+        raise ValueError("Choose a caption and enter its revised text")
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    block = next((block for block in caption_blocks(project, assets) if block["id"] == arguments["id"]), None)
+    if block is None:
+        raise ValueError("This caption is no longer in the project")
+    text = arguments["text"]
+    if any(ord(char) < 32 and char not in "\t\r\n" for char in text):
+        raise ValueError("Caption text must not contain control characters")
+    words = text.split()
+    covered = list(dict.fromkeys(source for word in block["words"] for source in word["covers"]))
+    fixes = caption_fixes(project)
+    existing = [fix for fix in fixes.get(block["assetID"], [])
+                if all(abs(float(fix["start"]) - source) >= 0.0005 for source in covered)]
+    if len(words) == len(covered) or not words:
+        existing.extend(dict(start=source, text=words[index] if words else "")
+                        for index, source in enumerate(covered))
+    else:
+        existing.append(dict(start=covered[0], text=" ".join(words)))
+        existing.extend(dict(start=source, text="", merged=True) for source in covered[1:])
+    fixes[block["assetID"]] = sorted(existing, key=lambda fix: float(fix["start"]))
+    set_caption_fixes(project, fixes)
     return write_project_copy(saved, room, destination)
 
 
@@ -3330,6 +3370,7 @@ def main():
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--attach-transcript", type=Path, help="Attach timed transcript JSON to selected audio")
+    edits.add_argument("--caption-text", metavar="JSON", help="Correct text for one caption")
     edits.add_argument("--caption-style", metavar="JSON", help="Change the caption track style")
     edits.add_argument("--captions-visible", choices=("true", "false"), help="Set caption track visibility")
     edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
@@ -3438,6 +3479,8 @@ def main():
         operation = "update-title"
     if args.attach_transcript is not None:
         operation = "attach-transcript"
+    if args.caption_text is not None:
+        operation = "caption-text"
     if args.caption_style is not None:
         operation = "caption-style"
     if args.captions_visible is not None:
@@ -3483,7 +3526,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap", "captions-visible", "caption-style"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
@@ -3597,6 +3640,8 @@ def main():
             timeline = caption_visibility_copy(room, args.save_copy.resolve(), args.captions_visible == "true")
         elif operation == "caption-style":
             timeline = caption_style_copy(room, args.save_copy.resolve(), args.caption_style)
+        elif operation == "caption-text":
+            timeline = edit_caption_copy(room, args.save_copy.resolve(), args.caption_text)
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
