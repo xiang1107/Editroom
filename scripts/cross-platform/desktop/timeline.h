@@ -23,6 +23,8 @@ struct TimelineClip {
     QString kind;
     QJsonObject titleStyle;
     QJsonObject framing;
+    QJsonObject transition;
+    bool canTransition;
     bool linked;
     bool canMatchSequence;
     bool frozen;

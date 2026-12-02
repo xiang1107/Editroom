@@ -168,7 +168,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
-                                   clip.value("framing").toObject(),
+                                   clip.value("framing").toObject(), clip.value("transition").toObject(),
+                                   clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
                                    clip.value("reversed").toBool()});
@@ -405,6 +406,8 @@ private:
         yMoveAction_ = edit->addAction(tr("Animate vertical position..."), this, [this] { setClipMotion("y"); });
         xMoveAction_->setObjectName("setClipXMove");
         yMoveAction_->setObjectName("setClipYMove");
+        transitionAction_ = edit->addAction(tr("Set incoming transition..."), this, [this] { setClipTransition(); });
+        transitionAction_->setObjectName("setClipTransition");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -939,6 +942,48 @@ private:
         QStringList arguments = zoom ? QStringList{"--clip-zoom"} : QStringList{"--clip-axis", axis};
         arguments << json << "--selected-clip" << id;
         applyTimelineEdit(arguments);
+    }
+
+    void setClipTransition() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!transitionAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto transition = clip->transition;
+        const bool canTransition = clip->canTransition;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Incoming transition"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *kind = new QComboBox;
+        kind->setObjectName("clipTransitionKind");
+        kind->addItem(tr("None"), "none");
+        kind->addItem(tr("Dip to black"), "dipToBlack");
+        kind->setCurrentIndex(std::max(0, kind->findData(transition.value("kind").toString())));
+        layout->addRow(tr("Transition"), kind);
+        auto *duration = new QDoubleSpinBox;
+        duration->setObjectName("clipTransitionDuration");
+        duration->setDecimals(3);
+        duration->setSuffix(tr(" s"));
+        const auto initial = transition.value("duration").toDouble(0.5);
+        duration->setRange(0.001, std::max({10.0, initial, clip->duration * 2}));
+        duration->setSingleStep(1 / fps_);
+        duration->setValue(initial);
+        layout->addRow(tr("Duration"), duration);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        layout->addRow(buttons);
+        const auto refresh = [=] {
+            const bool enabled = kind->currentData().toString() != "none";
+            duration->setEnabled(enabled);
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!enabled || canTransition);
+        };
+        connect(kind, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, refresh);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        refresh();
+        if (dialog.exec() != QDialog::Accepted) return;
+        const auto chosen = kind->currentData().toString();
+        if (chosen == "none" && transition.isEmpty()) return;
+        applyTimelineEdit({"--clip-transition", chosen, QString::number(duration->value(), 'g', 12),
+                           "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -1892,6 +1937,8 @@ private:
         zoomAction_->setEnabled(framingAction_->isEnabled());
         xMoveAction_->setEnabled(framingAction_->isEnabled());
         yMoveAction_->setEnabled(framingAction_->isEnabled());
+        transitionAction_->setEnabled(deleteButton_->isEnabled() && visual
+                                      && (visual->canTransition || !visual->transition.isEmpty()));
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -1994,6 +2041,7 @@ private:
     QAction *zoomAction_;
     QAction *xMoveAction_;
     QAction *yMoveAction_;
+    QAction *transitionAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

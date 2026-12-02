@@ -649,6 +649,85 @@ def verify_axis_motion(room, invocation, tool, melt=None):
           "--export-range", "28", "60")
 
 
+def touching_fixture(room):
+    document = json.loads(room.read_text(encoding="utf-8"))
+    video_a, video_b, audio_a, audio_b = document["project"]["clips"]
+    left, right = uid("left of transition"), uid("right of transition")
+    document["project"]["clips"] = [
+        dict(video_a, start=0, duration=1.5, sourceStart=0, linkID=left),
+        dict(video_b, trackID=video_a["trackID"], start=1.5, duration=1, sourceStart=0.5, linkID=right),
+        dict(audio_a, start=0, duration=1.5, sourceStart=0, linkID=left),
+        dict(audio_b, trackID=audio_a["trackID"], start=1.5, duration=1, sourceStart=0.5, linkID=right),
+    ]
+    return document
+
+
+def verify_dip_to_black(room, invocation, tool, melt=None):
+    project = touching_fixture(room)
+    original = project["project"]["clips"]
+    incoming = original[1]
+    source = room.with_name("dip-source.room")
+    source.write_text(json.dumps(project), encoding="utf-8")
+    before = source.read_bytes()
+    command = invocation[:-1]
+
+    def change(target, name, selected, *options):
+        output = room.with_name(name + ".room")
+        result = json.loads(subprocess.check_output(
+            [*command, str(target), "--selected-clip", selected, *options, "--save-copy", str(output)], encoding="utf-8"))
+        return output, result
+
+    dip, plan = change(source, "dip-to-black", incoming["id"], "--clip-transition", "dipToBlack", "0.8")
+    clips = json.loads(dip.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips == [original[0], dict(incoming, transitionIn=dict(kind="dipToBlack", duration=0.8)), *original[2:]]
+            and plan["focusClip"] == incoming["id"] and plan["frames"] == 75 and plan["composite"],
+            "Dip changed the edit or source range")
+    removed, _ = change(dip, "dip-disabled", incoming["id"], "--clip-transition", "none", "0")
+    require(json.loads(removed.read_text(encoding="utf-8"))["project"]["clips"] == original,
+            "Removing the dip changed nearby clips")
+    split, _ = change(dip, "dip-split", incoming["id"], "--split-frame", "54")
+    halves = [clip for clip in json.loads(split.read_text(encoding="utf-8"))["project"]["clips"]
+              if clip["kind"] == "video" and clip["start"] >= 1.5]
+    require(len(halves) == 2 and "transitionIn" in halves[0] and "transitionIn" not in halves[1],
+            "Splitting added a duplicate transition to the new cut")
+    rejected = room.with_name("dip-rejected.room")
+    result = subprocess.run([*command, str(source), "--selected-clip", original[0]["id"], "--clip-transition",
+                             "dipToBlack", "0.8", "--save-copy", str(rejected)], capture_output=True)
+    require(result.returncode != 0 and not rejected.exists() and source.read_bytes() == before,
+            "A dip was added without a preceding clip or changed the input project")
+
+    if melt is None:
+        return
+
+    def render(filename, *options):
+        output = room.with_name(filename)
+        subprocess.run([*command, str(dip), "--render", str(output), "--melt", melt, *options], check=True)
+        return output
+
+    def video_colors(output):
+        data = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+        return [data[i:i + 3] for i in range(0, len(data), 3)]
+
+    pixels = video_colors(render("dip-preview.mp4"))
+    require(len(pixels) == 75, "Dip changed the frame count")
+    verify_pixel(15, pixels[24])
+    verify_pixel(0, pixels[45])
+    verify_pixel(45, pixels[65])
+    require(55 < pixels[39][0] < 175 and 55 < pixels[51][2] < 175,
+            "Dip did not fade on both sides of the cut")
+    cut = video_colors(render("dip-marked.mp4", "--export-range", "38", "54"))
+    require(len(cut) == 16 and all(abs(a - b) < 24 for pair in zip(cut, pixels[38:54]) for a, b in zip(*pair)),
+            "Marked export moved the dip relative to the cut")
+
+    audio = mono_samples(tool, render("dip-audio.wav"))
+    before, after = tone_amplitude(audio, 0.9, 440), tone_amplitude(audio, 2.1, 880)
+    require(before > 500 and after > 500
+            and tone_amplitude(audio, 1.4, 440) < before * 0.3
+            and tone_amplitude(audio, 1.5, 880) < after * 0.3,
+            "Aligned linked sound did not fade down and back up")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2112,6 +2191,8 @@ def main():
         print("PASS: native zoom animations, split timing, seek and marked export", flush=True)
         verify_axis_motion(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: independent horizontal and vertical animation with zoom and marked exports", flush=True)
+        verify_dip_to_black(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: dip-to-black picture and aligned audio through the cut and marked export", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
