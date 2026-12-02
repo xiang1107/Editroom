@@ -1891,6 +1891,83 @@ def verify_caption_text(room, invocation, tool, melt=None):
             "Changing or clearing the caption did not update the preview")
 
 
+def verify_source_colors(room, tool, probe, melt=None):
+    source = room.with_name("source tone charts.room")
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    project["clips"] = []
+    project["assets"] = []
+    project["settingsLocked"] = True
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    video = room.with_name("encoded color steps.yuv")
+    codes = (64, 224, 448, 640, 792, 888)
+    y = [codes[min(len(codes) - 1, column * len(codes) // WIDTH)] for column in range(WIDTH)]
+    y_plane = struct.pack(f"<{WIDTH}H", *y) * HEIGHT
+    uv = struct.pack("<H", 512) * (WIDTH * HEIGHT // 2)
+    video.write_bytes((y_plane + uv) * 12)
+    outputs = []
+    for name, transfer in (("HLG", "arib-std-b67"), ("PQ", "smpte2084"), ("Untagged Log", "unknown")):
+        output = room.with_name(f"{name} source chart.mkv")
+        ffmpeg(tool, "-f", "rawvideo", "-pixel_format", "yuv420p10le", "-video_size", f"{WIDTH}x{HEIGHT}",
+               "-framerate", str(FPS), "-i", str(video), "-c:v", "ffv1", "-color_primaries", "bt2020",
+               "-colorspace", "bt2020nc", "-color_trc", transfer, "-color_range", "tv", str(output))
+        outputs.append(output)
+    project_file = room.with_name("imported color chart sources.room")
+    args = [sys.executable, str(PROBE)]
+    append = [argument for file in outputs for argument in ("--append-media", str(file))]
+    subprocess.run([*args, str(source), "--ffprobe", probe, *append,
+                    "--save-copy", str(project_file)], check=True, stdout=subprocess.DEVNULL)
+    imported = json.loads(project_file.read_text(encoding="utf-8"))
+    assets, clips = (imported["project"][key] for key in ("assets", "clips"))
+    require([asset["sourceColor"]["mode"] for asset in assets] == ["hlg", "pq", "sdr"],
+            "Tagged HDR sources or the untagged source were interpreted incorrectly")
+
+    log_project = room.with_name("interpret log color chart.room")
+    subprocess.run([*args, str(project_file), "--source-color", "apple-log", "--selected-clip", clips[2]["id"],
+                    "--save-copy", str(log_project)], check=True, stdout=subprocess.DEVNULL)
+    edited = json.loads(log_project.read_text(encoding="utf-8"))["project"]
+    require(edited["assets"][2]["sourceColorMode"] == "apple-log" and edited["clips"] == clips,
+            "A source color override was applied as a destructive clip edit")
+    legacy = room.with_name("legacy HDR sources without analysis.room")
+    for asset in imported["project"]["assets"]:
+        asset.pop("sourceColor")
+    legacy.write_text(json.dumps(imported), encoding="utf-8")
+
+    if melt is None:
+        return
+
+    def samples(project_path, index, label):
+        frame_path = room.with_name(f"{label} source still.png")
+        subprocess.run([*args, str(project_path), "--ffmpeg", tool, "--ffprobe", probe, "--melt", melt,
+                        "--render", str(frame_path), "--frame", str(index)], check=True, stdout=subprocess.DEVNULL)
+        pixels = ffmpeg(tool, "-i", str(frame_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", "-")
+        samples = [tuple(pixels[offset:offset + 3]) for offset in
+                   ((WIDTH * (HEIGHT // 2) + int((column + 0.5) * WIDTH / len(codes))) * 3
+                    for column in range(len(codes)))]
+        require(all(max(pixel) - min(pixel) < 5 for pixel in samples), f"Neutral chart gained a color cast: {samples}")
+        return [pixel[0] for pixel in samples]
+
+    hlg = samples(log_project, 3, "HLG to Rec.709")
+    pq = samples(log_project, 15, "PQ to Rec.709")
+    log = samples(log_project, 27, "Apple Log to Rec.709")
+    flat = samples(project_file, 27, "untagged source")
+    require(max(abs(a - b) for a, b in zip(hlg, samples(legacy, 3, "legacy HLG"))) <= 1,
+            "Legacy projects with no stored metadata lost automatic HDR normalization")
+    require(all(values == sorted(values) and values[0] <= 5 and 200 <= values[-1] <= 255
+                for values in (hlg, pq, log, flat)) and hlg != pq
+            and hlg[2] < flat[2] - 20 and pq[1] < hlg[1] - 15 and log[3] > hlg[3] + 35,
+            f"Unexpected source transfer or compressed highlight levels: {hlg}, {pq}, {log}, {flat}")
+
+    mp4 = room.with_name("normalized HDR and Log export.mp4")
+    subprocess.run([*args, str(log_project), "--ffmpeg", tool, "--ffprobe", probe, "--melt", melt,
+                    "--render", str(mp4)], check=True, stdout=subprocess.DEVNULL)
+    stream = json.loads(subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0", "-show_streams",
+                                                "-of", "json", str(mp4)]))["streams"][0]
+    require(all(stream.get(key) == "bt709" for key in ("color_space", "color_primaries", "color_transfer"))
+            and stream["pix_fmt"] == "yuv420p" and stream["nb_frames"] == "36",
+            "Normalized MP4 lacked Rec.709 tags or changed frame count")
+
+
 def verify_voice_isolation(room, tool, melt=None):
     saved = json.loads(room.read_text(encoding="utf-8"))
     project = saved["project"]
@@ -3906,6 +3983,8 @@ def main():
         print("PASS: caption style colors, text size, placement, highlighting and visibility", flush=True)
         verify_caption_text(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: caption text edits, source-level fixes, merged timing and redraw", flush=True)
+        verify_source_colors(room, tool, probe, None if args.prepare_only else melt)
+        print("PASS: SDR processing of tagged HLG/PQ and Apple Log, legacy sources and Rec.709 encoding", flush=True)
         verify_voice_isolation(room, tool, None if args.prepare_only else melt)
         print("PASS: voice isolation bypass, percent blend, linked audio and marked preview", flush=True)
         verify_audio_ducking(room, invocation, tool, None if args.prepare_only else melt)

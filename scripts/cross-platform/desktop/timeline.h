@@ -45,6 +45,7 @@ struct TimelineClip {
     QString linkId;
     QJsonObject voiceIsolation;
     bool voiceIsolationReady;
+    QString sourceColorMode;
 };
 
 struct TimelineTrack {

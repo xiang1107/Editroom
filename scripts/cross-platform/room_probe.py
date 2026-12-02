@@ -1325,6 +1325,11 @@ def load_timeline(room, saved=None):
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
+        if clip["kind"] == "video" and asset is not None:
+            source_override = asset.get("sourceColorMode", "auto")
+            if source_override not in SOURCE_COLOR_MODES:
+                raise ValueError("Choose a valid source color profile")
+            shown["sourceColorMode"] = source_override
         if plays_source(clip):
             shown["sourceStart"] = clip["sourceStart"]
             shown["sourceEnd"] = float(clip["sourceStart"]) + float(clip["duration"]) * float(shown["speed"])
@@ -1421,6 +1426,8 @@ def load_timeline(room, saved=None):
             render_source = source - lead if plays_source(clip) and not ramp else source
             render_length = render_end - render_start
             entry = dict(id=clip["id"], start=render_start, end=render_end, source=render_source, path=shown["path"])
+            if clip["kind"] == "video" and asset is not None:
+                entry.update(sourceColor=asset.get("sourceColor"), sourceColorMode=source_override)
             if lead or tail:
                 entry.update(cutStart=start, cutEnd=end)
             if "wipe" in transition_plan:
@@ -1697,6 +1704,21 @@ def sequence_copy(room, destination, width=None, height=None, rate=None, *, sele
         raise ValueError("Enter a finite, positive frame rate")
     project.update(width=width, height=height, fps=fps, settingsLocked=True)
     return write_project_copy(saved, room, destination)
+
+
+def source_color_copy(room, destination, selected_clip, mode):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    clip = editable_clip(project, selected_clip)
+    if clip["kind"] != "video":
+        raise ValueError("Select a clip with a video source")
+    asset = next(item for item in project["assets"] if item["id"].lower() == clip["assetID"].lower())
+    if mode == "auto":
+        asset.pop("sourceColorMode", None)
+    else:
+        asset["sourceColorMode"] = mode
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
 def marker_copy(room, destination, *, add=None, edit=None, remove=None):
@@ -2743,6 +2765,168 @@ def media_number(value):
         return None
 
 
+SOURCE_COLOR_MODES = ("auto", "sdr", "hlg", "pq", "apple-log", "apple-log-2")
+BT2020_TO_709 = ((1.6604910021, -0.5876411388, -0.0728498633),
+                (-0.1245504745, 1.1328998971, -0.0083494226),
+                (-0.0181507634, -0.1005788980, 1.1187296614))
+APPLE_WIDE_TO_709 = ((1.7072803772, -0.5190199199, -0.1882604572),
+                    (-0.1250107461, 1.3146623655, -0.1896516194),
+                    (-0.0436243334, -0.1912143717, 1.2348387051))
+SOURCE_MATRICES = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601",
+                   "bt2020nc": "bt2020", "bt2020c": "bt2020"}
+
+
+def detected_source_color(stream, container_tags):
+    transfer = stream.get("color_transfer", "")
+    mode = {"arib-std-b67": "hlg", "smpte2084": "pq"}.get(transfer, "sdr")
+    tags = {**container_tags, **stream.get("tags", {})}
+    for key, value in tags.items():
+        key, value = key.casefold(), str(value).casefold()
+        if "apple-log" in value or ("logtransferfunction" in key and "apple" in value):
+            mode = "apple-log-2" if "apple-log2" in value or "wide-gamut" in value or value.endswith(" 2") else "apple-log"
+            break
+    pixel_format = stream.get("pix_fmt", "")
+    return dict(mode=mode, matrix=SOURCE_MATRICES.get(stream.get("color_space")),
+                range={"pc": "full", "tv": "limited"}.get(stream.get("color_range"), "auto"),
+                alpha=pixel_format.startswith(("yuva", "gbrap")) or pixel_format in ("rgba", "bgra", "argb", "abgr"),
+                stream=stream["index"])
+
+
+def linear_source_value(value, mode):
+    if mode == "hlg":
+        light = value * value / 3 if value <= 0.5 else (math.exp((value - 0.55991073) / 0.17883277) + 0.28466892) / 12
+        return light / 0.2647
+    if mode == "pq":
+        power = value ** (1 / 78.84375)
+        return (max(0, power - 0.8359375) / (18.8515625 - 18.6875 * power)) ** (1 / 0.1593017578125) * 10000 / 203
+    r0, knee, c = -0.05641088, 0.01, 47.28711236
+    if value >= c * (knee - r0) ** 2:
+        return 2 ** ((value - 0.69336945) / 0.08550479) - 0.00964052
+    return math.sqrt(value / c) + r0
+
+
+def rec709_signal(value):
+    value = min(1, max(0, value))
+    return 4.5 * value if value < 0.018 else 1.099 * value ** 0.45 - 0.099
+
+
+def make_source_color_lut(mode, destination):
+    matrix = APPLE_WIDE_TO_709 if mode == "apple-log-2" else BT2020_TO_709
+    hdr = mode in ("hlg", "pq")
+    knee = 0.85 if hdr else 0.9
+    size = 64
+    # Match the SDR normalization curves and highlight shoulder of the original Editroom.
+    levels = [linear_source_value(i / (size - 1), mode) for i in range(size)]
+    with destination.open("w", encoding="ascii", newline="\n") as cube:
+        cube.write(f"LUT_3D_SIZE {size}\n")
+        for blue in levels:
+            for green in levels:
+                for red in levels:
+                    converted = [max(0, x * red + y * green + z * blue) for x, y, z in matrix]
+                    if hdr:
+                        light = sum(component * weight for component, weight in zip(converted, (0.2126, 0.7152, 0.0722)))
+                        if light > 1e-6:
+                            mapped = 0.317 * light ** 0.88 + 0.0143 * min(1, light / 0.02)
+                            converted = [mapped + (value / light * mapped - mapped) * 0.88 for value in converted]
+                    peak = max(converted)
+                    if peak > knee:
+                        scale = (knee + (1 - knee) * -math.expm1(-(peak - knee) / (1 - knee))) / peak
+                        converted = [value * scale for value in converted]
+                    cube.write("{:.8f} {:.8f} {:.8f}\n".format(*(rec709_signal(value) for value in converted)))
+
+
+def color_cache_directory():
+    override = os.environ.get("EDITROOM_COLOR_CACHE")
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return (base / "Editroom" / "source-color").resolve()
+
+
+def color_key(source, settings):
+    return sha256(json.dumps([1, source.as_posix(), media_file_stamp(source), settings], sort_keys=True)
+                  .encode("utf-8")).hexdigest()
+
+
+def with_color_cache_file(cache, name, produce):
+    path = cache / name
+    if path.is_file():
+        return path
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="editroom-color-", dir=cache) as directory:
+        generated = Path(directory) / name
+        produce(generated)
+        try:
+            publish_new_file(generated, path)
+        except FileExistsError:
+            if not path.is_file():
+                raise
+    return path
+
+
+def source_color_normalized(source, settings, ffmpeg, cache):
+    mode = settings["mode"]
+    key = color_key(source, settings)
+
+    def make_proxy(destination):
+        cube = with_color_cache_file(cache, f"sdr-{mode}-v1.cube", lambda path: make_source_color_lut(mode, path))
+        # Run against a fixed, relative LUT path to avoid escaping Windows drive-letter paths in the filter.
+        alpha = settings.get("alpha")
+        rgb, output = ("gbrap16le", "yuva444p10le") if alpha else ("gbrp16le", "yuv444p10le")
+        matrix = settings.get("matrix") or "bt2020"
+        range_name = settings.get("range") or "auto"
+        filters = (f"scale=in_color_matrix={matrix}:in_range={range_name}:out_range=full,format={rgb},"
+                   f"lut3d=file={cube.name}:interp=tetrahedral,"
+                   f"scale=out_color_matrix=bt709:out_range=limited,format={output},"
+                   "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+        command = [find_tool(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-copyts",
+                   "-start_at_zero", "-i", str(source), "-map", f"0:{settings['stream']}", "-map_metadata", "-1",
+                   "-an", "-sn", "-dn", "-filter_threads", "2", "-vf", filters, "-fps_mode", "passthrough",
+                   "-c:v", "ffv1", "-threads", "2", str(destination)]
+        result = subprocess.run(command, cwd=cache, capture_output=True)
+        if result.returncode:
+            raise ValueError(f"Could not normalize the source colors of {source.name}: {process_details(result)}")
+
+    return with_color_cache_file(cache, f"sdr-{key}.mkv", make_proxy)
+
+
+def prepare_sdr_sources(timeline, ffmpeg, ffprobe, seek_frame=None):
+    cache = color_cache_directory()
+    prepared = {}
+
+    def normalize(clip):
+        if "sourceColorMode" not in clip:
+            return clip
+        if seek_frame is not None and not clip["start"] <= seek_frame < clip["end"]:
+            return clip
+        source = Path(clip["path"])
+        override = clip["sourceColorMode"]
+        if override == "sdr":
+            return clip
+        key = source, override
+        if key not in prepared:
+            known = clip.get("sourceColor")
+            if known is None:
+                metadata = with_color_cache_file(cache, f"{color_key(source, 'metadata')}.json", lambda target:
+                    target.write_text(json.dumps(probe_source(find_tool(ffprobe), source).get("sourceColor")),
+                                      encoding="utf-8"))
+                known = json.loads(metadata.read_text(encoding="utf-8"))
+                if known is None:
+                    raise ValueError(f"No video color metadata was found in {source.name}")
+            settings = dict(known, mode=override) if override != "auto" else known
+            if settings["mode"] == "sdr":
+                prepared[key] = clip["path"]
+            else:
+                prepared[key] = str(source_color_normalized(source, settings, ffmpeg, cache))
+        return dict(clip, path=prepared[key])
+
+    return dict(timeline, tracks=[dict(track, clips=[normalize(clip) for clip in track["clips"]])
+                                  if track["kind"] == "video" else track for track in timeline["tracks"]])
+
+
 def probe_source(tool, source):
     try:
         data = subprocess.run([tool, "-v", "error", "-protocol_whitelist", "file", "-show_streams",
@@ -2774,8 +2958,6 @@ def probe_source(tool, source):
                     hasAudio=False, width=video.get("width", 0), height=video.get("height", 0), fps=0)
     if format_names & image_types:
         raise ValueError(f"Unsupported still image format: {source}")
-    if video and video.get("color_transfer") in ("arib-std-b67", "smpte2084"):
-        raise ValueError(f"HDR video is not supported by the SDR timeline: {source}")
 
     container_duration = media_number(format_info.get("duration"))
     durations = [media_number(stream.get("duration")) or container_duration
@@ -2784,9 +2966,12 @@ def probe_source(tool, source):
         raise ValueError(f"Could not determine media duration: {source}")
     video = video or {}
     rate = media_number(video.get("avg_frame_rate")) or media_number(video.get("r_frame_rate"))
-    return dict(id=new_id(), path=str(source), name=source.stem, kind="video" if video else "audio",
-                duration=float(min(durations)), hasAudio=bool(audio), width=video.get("width", 0),
-                height=video.get("height", 0), fps=float(rate or 0))
+    result = dict(id=new_id(), path=str(source), name=source.stem, kind="video" if video else "audio",
+                  duration=float(min(durations)), hasAudio=bool(audio), width=video.get("width", 0),
+                  height=video.get("height", 0), fps=float(rate or 0))
+    if video:
+        result["sourceColor"] = detected_source_color(video, format_info.get("tags") or {})
+    return result
 
 
 def append_track(project, kind):
@@ -3022,7 +3207,7 @@ def voice_isolation_settings(effect):
     return dict(on=effect.get("on", True), amount=amount)
 
 
-def voice_source_stamp(source):
+def media_file_stamp(source):
     details = source.stat()
     return [details.st_size, details.st_mtime_ns]
 
@@ -3033,7 +3218,7 @@ def voice_stem_location(asset, directory, source):
         return None
     if not isinstance(stem, dict) or not isinstance(stem.get("path"), str):
         raise ValueError("Invalid voice isolation cache reference")
-    if stem.get("source") != voice_source_stamp(source):
+    if stem.get("source") != media_file_stamp(source):
         return None
     return media_location(stem, directory)
 
@@ -3052,9 +3237,9 @@ def separate_voice(source, duration, model, executable, cache, ffmpeg):
     ffmpeg, separator = find_tool(ffmpeg), find_tool(executable)
     if not model.is_file():
         raise ValueError(f"Voice separation model not found: {model}")
-    source_stamp = voice_source_stamp(source)
-    recipe = [1, source.as_posix(), source_stamp, duration, model.as_posix(), voice_source_stamp(model),
-              separator, voice_source_stamp(Path(separator))]
+    source_stamp = media_file_stamp(source)
+    recipe = [1, source.as_posix(), source_stamp, duration, model.as_posix(), media_file_stamp(model),
+              separator, media_file_stamp(Path(separator))]
     key = sha256(json.dumps(recipe).encode("utf-8")).hexdigest()
     cache.mkdir(parents=True, exist_ok=True)
     destination = cache / f"vocals-{key}.wav"
@@ -3077,7 +3262,7 @@ def separate_voice(source, duration, model, executable, cache, ffmpeg):
         padded = work / "padded.wav"
         run_audio_tool([*command, "-i", str(vocals), "-map", "0:a:0", "-af", voice_source_filter(duration, 48000),
                         "-ac", "2", "-c:a", "pcm_s24le", str(padded)], "Could not read the isolated voice")
-        if voice_source_stamp(source) != source_stamp:
+        if media_file_stamp(source) != source_stamp:
             raise ValueError("The source changed while voice isolation was running")
         try:
             publish_new_file(padded, destination)
@@ -3401,6 +3586,8 @@ def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
 
     for key in ("path", "duration", "width", "height", "fps", "hasAudio"):
         asset[key] = fresh[key]
+    if "sourceColor" in fresh:
+        asset["sourceColor"] = fresh["sourceColor"]
     for key in ("relativePath", "playablePath", "bookmark", "voiceStem"):
         asset.pop(key, None)
     return write_project_copy(saved, room, destination)
@@ -4138,7 +4325,9 @@ def finalize_export(ffmpeg, draft, output, target, duration, picture_filters):
     options = []
     if video:
         options = ["-map", "0:v:0", "-movflags", "+faststart"]
-        options += (["-vf", ",".join(picture_filters), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"]
+        options += (["-vf", ",".join(picture_filters), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                     "-fps_mode", "passthrough"]
                     if picture_filters else ["-c:v", "copy"])
     codec = "aac" if video else "pcm_s16le"
     if filters:
@@ -4205,7 +4394,7 @@ def export_framing(width, height, values):
 
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
-           loudness_target=None, ffmpeg="ffmpeg", show_levels=False, framing=None):
+           loudness_target=None, ffmpeg="ffmpeg", ffprobe="ffprobe", show_levels=False, framing=None):
     source = timeline
     if export_range is not None:
         timeline = timeline_range(timeline, *export_range)
@@ -4233,6 +4422,8 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
     melt = find_tool(melt)
+    if output.suffix.lower() != ".wav":
+        timeline = prepare_sdr_sources(timeline, ffmpeg, ffprobe, seek_frame)
     normalize = loudness_target is not None and any(track["kind"] == "audio" for track in timeline["tracks"])
     resize = export_framing(timeline["width"], timeline["height"], framing) if framing else None
     if normalize or resize:
@@ -4656,6 +4847,7 @@ def main():
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
     edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
                        help="Set the sequence dimensions and frame rate")
+    edits.add_argument("--source-color", choices=SOURCE_COLOR_MODES, help="Set source color handling for the selected video")
     edits.add_argument("--match-sequence", action="store_true",
                        help="Match sequence dimensions and frame rate to the selected video")
     edits.add_argument("--add-beat-markers", action="store_true", help="Mark beats from the selected music clip")
@@ -4746,6 +4938,8 @@ def main():
         operation = "sequence"
     elif args.match_sequence:
         operation = "match-sequence"
+    if args.source_color is not None:
+        operation = "source-color"
     if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
         operation = "marker"
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
@@ -4830,7 +5024,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -4937,6 +5131,8 @@ def main():
             timeline = sequence_copy(room, args.save_copy.resolve(), int(width), int(height), rate)
         elif args.match_sequence:
             timeline = sequence_copy(room, args.save_copy.resolve(), selected_clip=args.selected_clip)
+        elif operation == "source-color":
+            timeline = source_color_copy(room, args.save_copy.resolve(), args.selected_clip, args.source_color)
         elif operation == "marker":
             timeline = marker_copy(room, args.save_copy.resolve(), add=args.add_marker,
                                    edit=args.edit_marker, remove=args.remove_marker)
@@ -4993,7 +5189,8 @@ def main():
             timeline = load_timeline(room)
         if args.render:
             levels = render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range,
-                            loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, show_levels=args.playback_levels,
+                            loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
+                            show_levels=args.playback_levels,
                             framing=args.video_framing)
             print(json.dumps(levels or {}) if args.playback_levels else args.render)
         elif args.measure_loudness:

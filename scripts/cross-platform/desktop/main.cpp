@@ -321,7 +321,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("reversed").toBool(), clip.value("ramp").toObject(),
                                    clip.value("sourceStart").toDouble(), clip.value("sourceEnd").toDouble(),
                                    clip.value("waveformKey").toString(), clip.value("linkID").toString(),
-                                   clip.value("voiceIsolation").toObject(), clip.value("voiceIsolationReady").toBool()});
+                                   clip.value("voiceIsolation").toObject(), clip.value("voiceIsolationReady").toBool(),
+                                   clip.value("sourceColorMode").toString()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -445,7 +446,8 @@ public:
         if (exporting_.endsWith(".fcpxml", Qt::CaseInsensitive)) {
             arguments << "--export-fcpxml" << exporting_ << ("--project-title=" + QFileInfo(document_).completeBaseName());
         } else {
-            arguments << "--render" << exporting_ << "--melt" << melt_ << "--ffmpeg" << ffmpeg_;
+            arguments << "--render" << exporting_ << "--melt" << melt_ << "--ffmpeg" << ffmpeg_
+                      << "--ffprobe" << ffprobe_;
             if (exporting_.endsWith(".mp4", Qt::CaseInsensitive) && (exportShape_ != "original" || exportSize_))
                 arguments << "--video-framing" << exportShape_ << QString::number(exportSize_)
                           << QString::number(exportCenter_.x()) << QString::number(exportCenter_.y());
@@ -716,6 +718,8 @@ private:
         pasteGradeAction_ = edit->addAction(tr("Paste grade"), this, [this] { pasteGrade(); });
         pasteGradeAction_->setObjectName("pasteGrade");
         gradeAction_->setObjectName("setClipGrade");
+        sourceColorAction_ = edit->addAction(tr("Source color profile..."), this, [this] { setSourceColor(); });
+        sourceColorAction_->setObjectName("setSourceColor");
         hueSaturationAction_ = edit->addAction(tr("Hue/Saturation..."), this, [this] { setClipHueSaturation(); });
         hueSaturationAction_->setObjectName("setClipHueSaturation");
         levelsAction_ = edit->addAction(tr("Levels..."), this, [this] { setClipLevels(); });
@@ -2290,6 +2294,22 @@ private:
         applyTimelineEdit(arguments);
     }
 
+    void setSourceColor() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!sourceColorAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto current = clip->sourceColorMode;
+        const QStringList modes{"auto", "sdr", "hlg", "pq", "apple-log", "apple-log-2"};
+        const QStringList labels{tr("Detect from media"), tr("Standard dynamic range"), tr("HDR · HLG"),
+                                 tr("HDR · PQ"), tr("Apple Log"), tr("Apple Log 2")};
+        bool accepted = false;
+        const auto label = QInputDialog::getItem(this, tr("Source color profile"), tr("Interpret this source as"),
+            labels, std::max(0, static_cast<int>(modes.indexOf(current))), false, &accepted);
+        if (!accepted) return;
+        const auto mode = modes.value(labels.indexOf(label));
+        if (!mode.isEmpty() && mode != current) applyTimelineEdit({"--source-color", mode, "--selected-clip", id});
+    }
+
     void setClipGain() {
         const auto *clip = timeline_->selectedClipOfKind(false);
         if (!clipGainAction_->isEnabled() || !clip) return;
@@ -3115,7 +3135,7 @@ private:
         QFile::remove(previewFile());
         rendering_ = requested_;
         run(previewJob_, {room_, "--render", previewFile(), "--frame", QString::number(position_),
-                          "--melt", melt_});
+                          "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_});
     }
 
     void finishPreview(bool ok) {
@@ -3324,7 +3344,7 @@ private:
         } else if (playbackJob_.state() == QProcess::NotRunning) {
             renderingPlaybackFile_ = file;
             QStringList arguments{room_, "--playback-preview", "--playback-levels", "--render", file,
-                                  "--melt", melt_, "--ffmpeg", ffmpeg_};
+                                  "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_};
             const auto span = playbackSpan();
             if (span.start > 0 || span.end < frames_) {
                 arguments << "--export-range" << QString::number(span.start) << QString::number(span.end);
@@ -3504,6 +3524,7 @@ private:
         transitionAction_->setEnabled(deleteButton_->isEnabled() && visual
                                       && (visual->canTransition || !visual->transition.isEmpty()));
         gradeAction_->setEnabled(deleteButton_->isEnabled() && visual);
+        sourceColorAction_->setEnabled(gradeAction_->isEnabled() && visual->kind == "video");
         const bool colorGradeClip = gradeAction_->isEnabled() && (visual->kind == "video" || visual->kind == "image");
         hueSaturationAction_->setEnabled(colorGradeClip);
         copyGradeAction_->setEnabled(colorGradeClip);
@@ -3645,6 +3666,7 @@ private:
     QAction *yMoveAction_;
     QAction *transitionAction_;
     QAction *gradeAction_;
+    QAction *sourceColorAction_;
     QAction *copyGradeAction_;
     QAction *pasteGradeAction_;
     QAction *hueSaturationAction_;
