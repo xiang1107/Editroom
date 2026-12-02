@@ -61,11 +61,13 @@ jobs:
           update: true
           pacboy: >-
             gcc:p
+            binutils:p
             cmake:p
             ninja:p
             qt6-base:p
             qt6-5compat:p
             qt6-multimedia:p
+            qt6-multimedia-ffmpeg:p
             qt6-svg:p
             python:p
             ffmpeg:p
@@ -77,9 +79,9 @@ jobs:
         run: |
           cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build/ci-desktop
-      - name: Run the timeline and media suite
-        run: python -B scripts/cross-platform/smoke_test.py build/ci-media
-      - name: Start the Qt app
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: build/ci-desktop/bin/editroom-desktop.exe --help
+      - name: Assemble the ZIP and run the full media suite with its runtime
+        run: |
+          python -B scripts/cross-platform/package_windows.py \
+            --prefix "$(cygpath -w /ucrt64)" \
+            --desktop build/ci-desktop/bin/editroom-desktop.exe \
+            --output build/packages/Editroom-Windows-x64.zip

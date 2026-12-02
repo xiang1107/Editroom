@@ -2483,6 +2483,16 @@ private:
     TimelineView *timeline_;
 };
 
+QString bundledProgram(const QString &filename) {
+#ifdef Q_OS_WIN
+    const auto path = QDir(QCoreApplication::applicationDirPath()).filePath(filename);
+    if (QFileInfo(path).isFile()) return path;
+#else
+    Q_UNUSED(filename);
+#endif
+    return {};
+}
+
 const char *Style = R"(
 QMainWindow, QWidget { background: #141a24; color: #e3eaf5; }
 QLabel { background: transparent; }
@@ -2515,7 +2525,8 @@ int main(int argc, char **argv) {
     app.setStyle("Fusion");
     app.setStyleSheet(Style);
 
-    auto python = QStandardPaths::findExecutable("python3");
+    auto python = bundledProgram("python.exe");
+    if (python.isEmpty()) python = QStandardPaths::findExecutable("python3");
     if (python.isEmpty()) python = QStandardPaths::findExecutable("python");
     if (python.isEmpty()) python = "python3";
     QCommandLineParser parser;
@@ -2523,8 +2534,10 @@ int main(int argc, char **argv) {
     parser.addHelpOption();
     parser.addPositionalArgument("project", "An Editroom .room project to open.", "[project]");
     parser.addOption({"python", "Python executable for the media backend.", "path", python});
-    parser.addOption({"melt", "MLT melt executable.", "path", "melt"});
-    parser.addOption({"ffprobe", "Media metadata executable.", "path", "ffprobe"});
+    const auto melt = bundledProgram("melt.exe");
+    const auto ffprobe = bundledProgram("ffprobe.exe");
+    parser.addOption({"melt", "MLT melt executable.", "path", melt.isEmpty() ? QString("melt") : melt});
+    parser.addOption({"ffprobe", "Media metadata executable.", "path", ffprobe.isEmpty() ? QString("ffprobe") : ffprobe});
     parser.process(app);
 
     EditorWindow window(parser.value("python"), parser.value("melt"), parser.value("ffprobe"));

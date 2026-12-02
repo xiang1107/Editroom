@@ -148,10 +148,18 @@ The package uses Ubuntu’s Qt, Python, MLT and FFmpeg packages. Launch **Editro
 Keep using the MSYS2 UCRT64 shell with the media dependencies above installed.
 
 ```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,binutils,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg}
 cmake -S scripts/cross-platform/desktop -B build/cross-platform-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cross-platform-desktop --parallel
 build/cross-platform-desktop/bin/editroom-desktop.exe build/cross-platform-smoke/basic.room
 ```
 
-The Windows instructions build from source in UCRT64. An installer and native Windows runtime verification are still pending.
+Build a portable ZIP in UCRT64 after building the desktop executable.
+
+```sh
+python -B scripts/cross-platform/package_windows.py --prefix "$(cygpath -w /ucrt64)" \
+  --desktop build/cross-platform-desktop/bin/editroom-desktop.exe \
+  --output build/packages/Editroom-Windows-x64.zip
+```
+
+The packager starts Qt and runs the media regression with the bundled Python, MLT and FFmpeg before writing the ZIP. Extract it and open `bin/Editroom.exe`. Keep the extracted directories together.

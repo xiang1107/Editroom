@@ -2691,6 +2691,21 @@ def playback_profile(timeline):
                 height=max(2, 2 * int(height * scale / 2)))
 
 
+def mlt_environment(melt):
+    if os.name != "nt":
+        return None
+    prefix = Path(melt).parent.parent
+    directories = {"MLT_REPOSITORY": prefix / "lib" / "mlt",
+                   "MLT_DATA": prefix / "share" / "mlt",
+                   "MLT_PROFILES_PATH": prefix / "share" / "mlt" / "profiles",
+                   "FONTCONFIG_PATH": prefix / "etc" / "fonts"}
+    environment = os.environ.copy()
+    for key, directory in directories.items():
+        if directory.is_dir():
+            environment.setdefault(key, str(directory))
+    return environment
+
+
 def require_alpha_filters(melt, environment):
     filters = subprocess.run([melt, "-query", "filters"], env=environment, check=True,
                              capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -2731,9 +2746,9 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
-        environment = None
+        environment = mlt_environment(melt)
         if any("greenScreen" in clip or "mask" in clip for track in timeline["tracks"] for clip in track["clips"]):
-            environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
             if sys.platform.startswith("linux"):
                 # Older MLT validates the presence of DISPLAY even with Qt offscreen.
                 environment.setdefault("DISPLAY", "")
