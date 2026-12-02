@@ -15,6 +15,17 @@ sudo apt install python3 ffmpeg melt
 python3 -B scripts/cross-platform/smoke_test.py build/cross-platform-smoke
 ```
 
+On Ubuntu 24.04, build the HDR media runtime for 10-bit HLG export with the system FFmpeg. The desktop accepts this runtime through `--melt`.
+
+```sh
+sudo apt install cmake g++ pkg-config curl patch ffmpeg qt6-base-dev qt6-svg-dev \
+  libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+  libswresample-dev libswscale-dev libxml2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev \
+  libfontconfig1-dev libexif-dev libsamplerate0-dev librubberband-dev libfftw3-dev libebur128-dev
+scripts/cross-platform/build_ubuntu_hdr_mlt.sh build/ubuntu-hdr-mlt
+python3 -B scripts/cross-platform/smoke_test.py build/ubuntu-hdr-smoke --melt build/ubuntu-hdr-mlt/bin/melt
+```
+
 ### Windows x64
 
 Open the [MSYS2 UCRT64 shell](https://www.msys2.org/) and run:

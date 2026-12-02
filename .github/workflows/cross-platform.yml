@@ -45,6 +45,26 @@ jobs:
           editroom-desktop --help
           python3 -B /usr/libexec/editroom/room_probe.py build/ci-media/basic.room
 
+  ubuntu-hdr:
+    name: Ubuntu 24.04 x64 with HDR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install HDR runtime build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ pkg-config curl patch ffmpeg qt6-base-dev qt6-svg-dev \
+            libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libxml2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev \
+            libfontconfig1-dev libexif-dev libsamplerate0-dev librubberband-dev libfftw3-dev libebur128-dev
+      - name: Build the HDR media runtime
+        run: scripts/cross-platform/build_ubuntu_hdr_mlt.sh build/ci-hdr-mlt
+      - name: Verify SDR effects and 10-bit HDR exports together
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python3 -B scripts/cross-platform/smoke_test.py build/ci-hdr-media --melt build/ci-hdr-mlt/bin/melt
+
   windows:
     name: Windows x64 (UCRT64)
     runs-on: windows-2025

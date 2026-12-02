@@ -4218,7 +4218,8 @@ def shadow_lanes(tracks):
         yield track
 
 
-def write_mlt(timeline, destination, *, draw_captions=True, hdr=False):
+def write_mlt(timeline, destination, *, draw_captions=True, hdr=False, qt_composite=False):
+    qt_composite = hdr or qt_composite
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
     aspect = Fraction(width, height)
@@ -4335,7 +4336,7 @@ def write_mlt(timeline, destination, *, draw_captions=True, hdr=False):
             properties(effect, mlt_service="volume", level=track["duckLevels"])
 
     wipe_tracks = {}
-    if hdr and timeline["composite"]:
+    if qt_composite and timeline["composite"]:
         for number, track in enumerate(tracks, 1):
             progress = hdr_wipe_progress(track["clips"])
             if progress:
@@ -4353,7 +4354,7 @@ def write_mlt(timeline, destination, *, draw_captions=True, hdr=False):
             properties(transition, mlt_service="mix", a_track=0, b_track=number, always_active=1, sum=1)
         elif timeline["composite"]:
             transition = ET.SubElement(tractor, "transition", **duration)
-            if hdr:
+            if qt_composite:
                 properties(transition, mlt_service="qtblend", a_track=0, b_track=number)
                 if number not in wipe_tracks:
                     rectangle = track_geometry(track["clips"], width, height, float(fps), qt=True)
@@ -4423,16 +4424,20 @@ def mlt_environment(melt):
     return environment
 
 
-def require_hdr_rendering(melt, environment):
+def can_composite_modern(melt, environment, *, hdr):
     version = subprocess.run([melt, "--version"], env=environment, check=True, capture_output=True,
                              text=True, encoding="utf-8", errors="replace")
     match = re.search(r"\bmelt(?:-\d+)?(?:\.exe)?\s+(\d+)\.(\d+)\.(\d+)", version.stdout + version.stderr, re.IGNORECASE)
     if match is None or tuple(map(int, match.groups())) < (7, 38, 0):
-        raise ValueError("10-bit HDR export requires MLT 7.38 or newer")
+        if hdr:
+            raise ValueError("10-bit HDR export requires MLT 7.38 or newer")
+        return False
     transitions = subprocess.run([melt, "-query", "transitions"], env=environment, check=True,
                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if "- qtblend" not in transitions.stdout + transitions.stderr:
+    supported = "- qtblend" in transitions.stdout + transitions.stderr
+    if hdr and not supported:
         raise ValueError("10-bit HDR export needs the MLT Qt module and its qtblend transition")
+    return supported
 
 
 def require_filters(melt, environment, required):
@@ -4730,11 +4735,16 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
     melt = find_tool(melt)
     hdr = timeline["hdr"] and output.suffix.lower() == ".mp4" and not playback_preview
     environment = mlt_environment(melt)
-    if hdr:
-        environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
+    qt_composite = False
+    if hdr or (output.suffix.lower() != ".wav" and timeline["composite"] and any(
+            "videoFades" in clip for track in timeline["tracks"] for clip in track["clips"])):
+        qt_environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
         if sys.platform.startswith("linux"):
-            environment.setdefault("DISPLAY", "")
-        require_hdr_rendering(melt, environment)
+            qt_environment.setdefault("DISPLAY", "")
+        # The legacy YUV composite can shift Rec.709 colors when a new MLT applies opacity.
+        qt_composite = can_composite_modern(melt, qt_environment, hdr=hdr)
+        if qt_composite:
+            environment = qt_environment
     if output.suffix.lower() != ".wav":
         timeline = prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame, hdr=hdr)
     normalize = loudness_target is not None and any(track["kind"] == "audio" for track in timeline["tracks"])
@@ -4762,7 +4772,7 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
                 offset = export_range[0] if export_range is not None else 0
                 timeline = prepare_ducking(timeline, source, offset, Path(working), melt, environment, ffmpeg,
                                            isolation_cache)
-        write_mlt(timeline, xml, draw_captions=draw_captions, hdr=hdr)
+        write_mlt(timeline, xml, draw_captions=draw_captions, hdr=hdr, qt_composite=qt_composite)
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{draft.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
