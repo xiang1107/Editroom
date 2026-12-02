@@ -530,6 +530,41 @@ def require_rgba(chain):
     properties(rgba, mlt_service="qtblend", compositing=3, background_color=0)
 
 
+def drop_shadow_settings(effect):
+    if effect is None:
+        return None
+    if not isinstance(effect, dict) or not isinstance(effect.get("on", True), bool):
+        raise ValueError("Drop shadow needs a valid enable setting")
+    opacity, blur, distance = (float(effect.get(key, default)) for key, default in
+                               (("opacity", 0.6), ("blur", 14), ("distance", 5)))
+    if not (0 <= opacity <= 1 and 0 <= blur <= 120 and 0 <= distance <= 120):
+        raise ValueError("Drop shadow needs opacity from 0 to 1 and blur and distance from 0 to 120")
+    color = effect.get("color", dict(r=0, g=0, b=0, a=1))
+    solid_color(color)
+    rgb = tuple(round(255 * float(color[key])) for key in "rgb")
+    return (rgb, opacity, blur, distance) if effect.get("on", True) and opacity else None
+
+
+def mask_shadow(effect):
+    value = effect.get("shadow")
+    amount = 0 if value is None else float(value)
+    if not 0 <= amount <= 100:
+        raise ValueError("Mask shadow must be from 0% to 100%")
+    if not amount:
+        return None
+    intensity = amount / 100
+    return (0, 0, 0), 0.8 * intensity, 12 + 48 * intensity, 4 + 14 * intensity
+
+
+def shadow_filters(chain, canvas_height, settings):
+    rgb, opacity, blur, _ = settings
+    if blur:
+        smooth = ET.SubElement(chain, "filter")
+        properties(smooth, mlt_service="avfilter.gblur",
+                   **{"av.sigma": blur * canvas_height / 2160, "av.steps": 3, "av.planes": 8})
+    rgba_equations_filter(chain, dict(zip("rgb", map(str, rgb))), f"alpha(X,Y)*{opacity:.9g}")
+
+
 FRAMING_MOTIONS = ("zoom", "xMove", "yMove")
 
 
@@ -587,7 +622,6 @@ def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("ramp",
-                              "dropShadow",
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
     if transition is not None:
@@ -809,6 +843,7 @@ def load_timeline(room, saved=None):
             shown["levels"] = clip.get("levels")
             shown["greenScreen"] = clip.get("greenScreen")
             shown["mask"] = clip.get("mask")
+            shown["dropShadow"] = clip.get("dropShadow")
             shown["transition"] = clip.get("transitionIn")
             shown["canTransition"] = clip["id"] in neighbors
         display_tracks[track_id]["clips"].append(shown)
@@ -827,6 +862,9 @@ def load_timeline(room, saved=None):
         supports_alpha_effects = clip["kind"] in ("video", "image", "solid")
         green_screen = green_screen_settings(clip.get("greenScreen")) if supports_alpha_effects else None
         mask = mask_settings(clip.get("mask")) if supports_alpha_effects else None
+        shadow = drop_shadow_settings(clip.get("dropShadow")) if supports_alpha_effects else None
+        if mask:
+            shadow = mask_shadow(clip["mask"]) or shadow
         transform = clip.get("transform") or {}
         framing = framing_settings(transform)
         motions = {key: framing_motion(transform[key], key)
@@ -887,6 +925,8 @@ def load_timeline(room, saved=None):
                 entry["greenScreen"] = green_screen
             if mask:
                 entry["mask"] = mask
+            if shadow:
+                entry["dropShadow"] = shadow
             if framing:
                 entry["framing"] = framing
             entry.update(motions)
@@ -945,7 +985,7 @@ def load_timeline(room, saved=None):
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
     composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip or "wipe" in clip
-                    or "greenScreen" in clip or "mask" in clip
+                    or "greenScreen" in clip or "mask" in clip or "dropShadow" in clip
                     for track in active_tracks for clip in track["clips"])
     markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
                     tint=marker.get("tint", "yellow"))
@@ -2439,7 +2479,7 @@ def framing_at(clip, time):
 
 def track_geometry(clips, width, height, fps):
     default = f"0/0:{width}x{height}:100"
-    if not any("framing" in clip or "wipe" in clip for clip in clips):
+    if not any("framing" in clip or "wipe" in clip or clip.get("shadowOnly") for clip in clips):
         return default
 
     def origin(position, canvas, extent):
@@ -2491,6 +2531,8 @@ def track_geometry(clips, width, height, fps):
                     picture_width = max(1, min(w, h * clip.get("wipeAspect", width / height)))
                     picture_left = left + (w - picture_width) / 2
                     opacity = min(1, max(0, (progress * width - picture_left) / picture_width))
+            if clip.get("shadowOnly"):
+                top += round(clip["dropShadow"][3] * height / 1080)
             values[position] = f"{left}/{top}:{w}x{h}:{opacity:.8g}"
     return ";".join(f"{position}={geometry}" for position, geometry in values.items())
 
@@ -2537,11 +2579,19 @@ def playback_lanes(tracks):
             yield dict(track, clips=lane)
 
 
+def shadow_lanes(tracks):
+    for track in playback_lanes(tracks):
+        shadows = [dict(clip, shadowOnly=True) for clip in track["clips"] if "dropShadow" in clip]
+        if shadows:
+            yield dict(track, clips=shadows)
+        yield track
+
+
 def write_mlt(timeline, destination):
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
     aspect = Fraction(width, height)
-    tracks = list(playback_lanes(timeline["tracks"]))
+    tracks = list(shadow_lanes(timeline["tracks"]))
     wipe_mask = None
     grades = {}
     adjustments = {}
@@ -2591,9 +2641,12 @@ def write_mlt(timeline, destination):
                 green_screen_filter(chain, *clip["greenScreen"])
             if "mask" in clip:
                 mask_filter(chain, width, height, *clip["mask"])
-            if "greenScreen" in clip or "mask" in clip:
+            shadow_only = clip.get("shadowOnly")
+            if shadow_only:
+                shadow_filters(chain, height, clip["dropShadow"])
+            if shadow_only or "greenScreen" in clip or "mask" in clip:
                 require_rgba(chain)
-            if "grade" in clip:
+            if "grade" in clip and not shadow_only:
                 settings = clip["grade"]
                 if settings not in grades:
                     grades[settings] = destination.parent / f"grade-{len(grades)}.cube"
@@ -2601,7 +2654,7 @@ def write_mlt(timeline, destination):
                 effect = ET.SubElement(chain, "filter")
                 properties(effect, mlt_service="avfilter.lut3d",
                            **{"av.file": grades[settings].as_posix(), "av.interp": "trilinear"})
-            if "colorAdjustment" in clip:
+            if "colorAdjustment" in clip and not shadow_only:
                 settings = clip["colorAdjustment"]
                 if settings not in adjustments:
                     table = destination.parent / f"adjust-{len(adjustments)}.cube"
@@ -2706,12 +2759,13 @@ def mlt_environment(melt):
     return environment
 
 
-def require_alpha_filters(melt, environment):
+def require_alpha_filters(melt, environment, required):
     filters = subprocess.run([melt, "-query", "filters"], env=environment, check=True,
                              capture_output=True, text=True, encoding="utf-8", errors="replace")
     available = (filters.stdout + filters.stderr).splitlines()
-    if not all(any(line.strip() == "- " + name for line in available) for name in ("avfilter.geq", "qtblend")):
-        raise ValueError("Green screen and masks require an MLT build with the avfilter and Qt modules")
+    missing = set(required) - {line.strip().removeprefix("- ") for line in available}
+    if missing:
+        raise ValueError("Clip effects require MLT filters: " + ", ".join(sorted(missing)))
 
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False):
@@ -2747,12 +2801,17 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
         environment = mlt_environment(melt)
-        if any("greenScreen" in clip or "mask" in clip for track in timeline["tracks"] for clip in track["clips"]):
+        clips = [clip for track in timeline["tracks"] for clip in track["clips"]]
+        needs_alpha = any("greenScreen" in clip or "mask" in clip or "dropShadow" in clip for clip in clips)
+        if needs_alpha:
             environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
             if sys.platform.startswith("linux"):
                 # Older MLT validates the presence of DISPLAY even with Qt offscreen.
                 environment.setdefault("DISPLAY", "")
-            require_alpha_filters(melt, environment)
+            required = ["avfilter.geq", "qtblend"]
+            if any(clip["dropShadow"][2] for clip in clips if "dropShadow" in clip):
+                required.append("avfilter.gblur")
+            require_alpha_filters(melt, environment, required)
         subprocess.run(command, cwd=working, env=environment, check=True)
         if not result.is_file() or result.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
@@ -2789,6 +2848,7 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-drop-shadow", metavar="JSON", help="Set a visual clip shadow")
     edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
     edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
     edits.add_argument("--clip-levels", metavar="JSON", help="Set black, white and gamma levels on video or images")
@@ -2891,6 +2951,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_drop_shadow is not None:
+        operation = "clip-drop-shadow"
     if args.clip_mask is not None:
         operation = "clip-mask"
     if args.clip_green_screen is not None:
@@ -2934,7 +2996,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -2991,6 +3053,10 @@ def main():
         elif operation == "clip-mask":
             timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
                                         args.clip_mask, "mask", mask_settings, ("video", "image", "solid"), "Mask")
+        elif operation == "clip-drop-shadow":
+            timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                        args.clip_drop_shadow, "dropShadow", drop_shadow_settings,
+                                        ("video", "image", "solid"), "Drop shadow")
         elif operation == "clip-transition":
             timeline = clip_transition_copy(room, args.save_copy.resolve(), args.selected_clip, *args.clip_transition)
         elif operation == "clip-axis":

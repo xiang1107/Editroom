@@ -105,6 +105,8 @@ Use **Edit → Green screen** to remove a green or blue background from a video,
 
 Use **Edit → Mask** to keep the inside or outside of a rectangle on a video, still image or solid. Center, width and height are percentages of the sequence frame. The mask supports rotation, rounded corners and feathering. It moves and scales along with the clip framing.
 
+Use **Edit → Drop shadow** to set a clip’s shadow color, opacity, blur and distance. A shadow follows the visible shape, including green screen and mask cutouts. Set **Shadow** in the Mask dialog to give that mask its own soft shadow.
+
 Use **Sequence → Sequence settings** to set the output dimensions and frame rate. Choose a frame-size preset or enter an even width and height. Changing the frame rate keeps clip and marker times. The playhead and in/out points move to the nearest frames at the new rate. **Sequence → Match selected video** sets both the frame size and the closest standard frame rate from the selected clip’s source. When the first imported video differs from an unlocked sequence, the import offers to match it or keep the current settings. Explicit sequence settings take priority.
 
 Press **M** to add a time marker at the playhead or edit one on that frame. Click a marker flag to jump to it, drag it to change its time, or double-click it to set its name and color. The **Markers** menu lists the project's markers and can clear them all. Marker edits support undo and are stored in the project.

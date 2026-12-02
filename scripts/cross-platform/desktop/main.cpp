@@ -175,6 +175,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("levels").toObject(),
                                    clip.value("greenScreen").toObject(),
                                    clip.value("mask").toObject(),
+                                   clip.value("dropShadow").toObject(),
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
@@ -424,6 +425,8 @@ private:
         greenScreenAction_->setObjectName("setClipGreenScreen");
         maskAction_ = edit->addAction(tr("Mask..."), this, [this] { setClipMask(); });
         maskAction_->setObjectName("setClipMask");
+        dropShadowAction_ = edit->addAction(tr("Drop shadow..."), this, [this] { setClipDropShadow(); });
+        dropShadowAction_->setObjectName("setClipDropShadow");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -1341,7 +1344,8 @@ private:
             {"height", tr("Height"), 0.6, 0.01, 2000, 100, tr("%")},
             {"rotation", tr("Rotation"), 0, -360, 360, 1, tr("°")},
             {"corners", tr("Corners"), 0, 0, 100, 1, tr("%")},
-            {"feather", tr("Feather"), 0, 0, 200, 1, {}}};
+            {"feather", tr("Feather"), 0, 0, 200, 1, {}},
+            {"shadow", tr("Shadow"), 0, 0, 100, 1, tr("%")}};
         std::vector<QDoubleSpinBox *> inputs;
         for (const auto &field : fields) {
             auto *input = new QDoubleSpinBox;
@@ -1370,6 +1374,69 @@ private:
             effect[fields[index].key] = inputs[index]->value() / fields[index].displayScale;
         const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
         applyTimelineEdit({"--clip-mask", json, "--selected-clip", id});
+    }
+
+    void setClipDropShadow() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!dropShadowAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        auto effect = clip->dropShadow;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Drop shadow"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable drop shadow"));
+        enabled->setObjectName("dropShadowEnabled");
+        enabled->setChecked(effect.value("on").toBool(true));
+        layout->addRow(enabled);
+
+        const auto savedColor = effect.value("color").toObject();
+        QColor color = QColor::fromRgbF(savedColor.value("r").toDouble(), savedColor.value("g").toDouble(),
+                                        savedColor.value("b").toDouble());
+        auto *picker = new QPushButton(color.name());
+        picker->setObjectName("dropShadowColor");
+        layout->addRow(tr("Color"), picker);
+        connect(picker, &QPushButton::clicked, &dialog, [&] {
+            const auto selected = QColorDialog::getColor(color, &dialog, tr("Drop shadow color"));
+            if (!selected.isValid()) return;
+            color = selected;
+            picker->setText(color.name());
+        });
+
+        const auto field = [&](const QString &key, const QString &label, double initial, double maximum,
+                               const QString &suffix = {}) {
+            auto *input = new QDoubleSpinBox;
+            input->setObjectName(QStringLiteral("dropShadow-") + key);
+            input->setRange(0, maximum);
+            input->setSuffix(suffix);
+            input->setValue(initial);
+            layout->addRow(label, input);
+            return input;
+        };
+        auto *opacity = field("opacity", tr("Opacity"), 100 * effect.value("opacity").toDouble(0.6), 100, tr("%"));
+        auto *blur = field("blur", tr("Blur"), effect.value("blur").toDouble(14), 120);
+        auto *distance = field("distance", tr("Distance"), effect.value("distance").toDouble(5), 120);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            color = Qt::black;
+            picker->setText(color.name());
+            opacity->setValue(60);
+            blur->setValue(14);
+            distance->setValue(5);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        effect["on"] = enabled->isChecked();
+        effect["color"] = QJsonObject{{"r", color.redF()}, {"g", color.greenF()}, {"b", color.blueF()}, {"a", 1}};
+        effect["opacity"] = opacity->value() / 100;
+        effect["blur"] = blur->value();
+        effect["distance"] = distance->value();
+        const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-drop-shadow", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -2336,6 +2403,7 @@ private:
         levelsAction_->setEnabled(hueSaturationAction_->isEnabled());
         greenScreenAction_->setEnabled(framingAction_->isEnabled());
         maskAction_->setEnabled(framingAction_->isEnabled());
+        dropShadowAction_->setEnabled(framingAction_->isEnabled());
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -2444,6 +2512,7 @@ private:
     QAction *levelsAction_;
     QAction *greenScreenAction_;
     QAction *maskAction_;
+    QAction *dropShadowAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

@@ -1343,6 +1343,70 @@ def verify_mask(room, invocation, tool, melt=None):
             f"Mask changed image transparency or the fitted placement: {tuple(translucent)}")
 
 
+def verify_drop_shadow(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    mask_source = room.with_name("mask-rectangle.room")
+    clips = json.loads(mask_source.read_text(encoding="utf-8"))["project"]["clips"]
+    video, audio = clips[1:3]
+    color = dict(r=0, g=1, b=0, a=1)
+    shadow = dict(on=True, color=color, opacity=0.85, blur=0, distance=120)
+
+    def update(source, label, option, target, values):
+        output = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), option, json.dumps(values), "--selected-clip", target["id"],
+             "--save-copy", str(output)], encoding="utf-8"))
+        require(plan["focusClip"] == target["id"], "Drop shadow changed the selected clip")
+        return output
+
+    def set_shadow(source, label, values):
+        return update(source, label, "--clip-drop-shadow", video, values)
+
+    sharp = set_shadow(mask_source, "shadow-sharp", shadow)
+    blurred = set_shadow(sharp, "shadow-blurred", dict(shadow, blur=120))
+    bypass = set_shadow(sharp, "shadow-bypass", dict(shadow, on=False))
+    cleared = set_shadow(sharp, "shadow-removed", None)
+    mask_override = update(sharp, "shadow-mask-override", "--clip-mask", video,
+                           dict(video["mask"], x=0.5, y=0.5, width=0.7, height=0.6, shadow=100))
+    require(json.loads(bypass.read_text(encoding="utf-8"))["project"]["clips"]
+            == [clips[0], dict(video, dropShadow=dict(shadow, on=False)), *clips[2:]],
+            "Disabling drop shadow changed the clip or discarded its style")
+    require("dropShadow" not in json.loads(cleared.read_text(encoding="utf-8"))["project"]["clips"][1],
+            "Clearing drop shadow kept its parameters")
+    rejected = room.with_name("shadow-rejected.room")
+    for target, settings in ((audio, shadow), (video, dict(shadow, blur=-1)), (video, dict(shadow, opacity=1.01))):
+        result = subprocess.run([*invocation, "--clip-drop-shadow", json.dumps(settings), "--selected-clip",
+                                 target["id"], "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "An invalid clip shadow was saved")
+
+    if melt is None:
+        return
+
+    def sample(project, label, points, frame="40"):
+        output = room.with_name(label + ".png")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--frame", frame],
+                       check=True)
+        return [ffmpeg(tool, "-i", str(output), "-vf", f"crop=2:2:{x}:{y},scale=1:1", "-pix_fmt", "rgb24",
+                       "-f", "rawvideo", "-threads", "1", "-") for x, y in points]
+
+    points = ((80, 44), (80, 72), (80, 80), (10, 72))
+    picture, cast, edge, far = sample(sharp, "shadow-frame-sharp", points)
+    verify_pixel(45, picture)
+    verify_pixel(15, edge)
+    verify_pixel(15, far)
+    require(cast[1] > 155 and cast[0] < 80 and cast[2] < 30, f"Shadow did not follow the mask: {tuple(cast)}")
+    stilled, softened, outside, unchanged = sample(blurred, "shadow-frame-blur", points)
+    verify_pixel(45, stilled)
+    verify_pixel(15, unchanged)
+    require(0 < outside[1] < softened[1] < cast[1] and far[0] > outside[0] > cast[0],
+            f"Blur did not soften and spread the shadow: {tuple(softened)}, {tuple(outside)}")
+    for project, label in ((bypass, "shadow-frame-bypass"), (cleared, "shadow-frame-clear")):
+        verify_pixel(15, sample(project, label, (points[1],))[0])
+    gray_shadow = sample(mask_override, "shadow-frame-override", ((80, 72),))[0]
+    require(gray_shadow[1] < 25 and 65 < gray_shadow[0] < 220,
+            f"The mask shadow did not override the clip's green shadow: {tuple(gray_shadow)}")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2826,6 +2890,8 @@ def main():
         print("PASS: green and blue screen, retained image transparency, bypass and project format", flush=True)
         verify_mask(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: rotated, rounded and feathered masks, keep outside, framing and image alpha", flush=True)
+        verify_drop_shadow(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
