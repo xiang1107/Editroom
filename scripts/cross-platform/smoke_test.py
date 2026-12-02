@@ -205,6 +205,45 @@ def verify_music_beats(room, tool, melt):
             "Music analysis generated a beat grid for silence")
 
 
+def verify_magic_plan(room):
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    original = room.read_bytes()
+    clip = saved["project"]["clips"][0]
+    plan = room.with_name("reviewed cut.json")
+    steps = [dict(tool="split_clip", clip_id=clip["id"], at=1.5),
+             dict(tool="move_clip", clip_id=clip["id"], start=0),
+             dict(tool="add_marker", at=1.25),
+             dict(tool="add_title", text="Checked edit plan", start=2.6, duration=0.4),
+             dict(tool="set_sequence", width=320, height=180)]
+    plan.write_text(json.dumps(dict(steps=steps)), encoding="utf-8")
+    invocation = [sys.executable, str(PROBE), str(room)]
+    preview = json.loads(subprocess.check_output([*invocation, "--preview-magic-plan", str(plan)], encoding="utf-8"))
+    require([entry["tool"] for entry in preview["steps"]] == [step["tool"] for step in steps]
+            and preview["beforeFrames"] == 90 and preview["afterFrames"] == 90 and room.read_bytes() == original,
+            "Preview did not report the full order or altered the source project")
+
+    destination = room.with_name("applied cut.room")
+    result = json.loads(subprocess.check_output([*invocation, "--apply-magic-plan", str(plan),
+                                                "--save-copy", str(destination)], encoding="utf-8"))
+    product = json.loads(destination.read_text(encoding="utf-8"))["project"]
+    original_piece = next(part for part in product["clips"] if part["id"] == clip["id"])
+    matching = [part for part in product["clips"] if part.get("assetID") == clip["assetID"]]
+    require((result["width"], result["height"], len(matching)) == (320, 180, 2)
+            and original_piece["start"] == 0 and original_piece["duration"] == 1
+            and any(part["start"] == 1.5 and part["sourceStart"] == 1 for part in matching)
+            and any(entry["frame"] == 38 for entry in result["markers"])
+            and any(part["kind"] == "text" and part["text"]["string"] == "Checked edit plan"
+                    for part in product["clips"]) and room.read_bytes() == original,
+            "The plan did not apply all steps to one independent project revision")
+
+    plan.write_text(json.dumps(dict(steps=[*steps, dict(tool="set_sequence", width=319)])), encoding="utf-8")
+    invalid = room.with_name("partially applied plan.room")
+    failed = subprocess.run([*invocation, "--apply-magic-plan", str(plan), "--save-copy", str(invalid)],
+                            capture_output=True, encoding="utf-8")
+    require(failed.returncode != 0 and "step 6" in failed.stderr and not invalid.exists()
+            and room.read_bytes() == original, "A late plan error published partial edits")
+
+
 def verify_transcript_search(room):
     saved = json.loads(room.read_text(encoding="utf-8"))
     project = saved["project"]
@@ -4079,6 +4118,8 @@ def main():
         print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
         verify_speed_ramp(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
+        verify_magic_plan(room)
+        print("PASS: reviewed multi-step edit plans and rollback on late failure", flush=True)
         verify_transcript_search(room)
         print("PASS: transcript phrase search, repeated matches, source previews and timeline locations", flush=True)
         verify_whisper_input(room)

@@ -164,6 +164,14 @@ Use the **Tracks** menu to add video or audio tracks. Click a track label to rem
 
 Select an audio clip or a video with linked audio, then choose **Edit → Voice isolation**. **Remove background** controls how much of the original background remains. The first use needs the local [sherpa-onnx source separation command](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.12.34) and a [UVR ONNX model](https://k2-fsa.github.io/sherpa/onnx/source-separation/models.html#uvr). Editroom keeps the isolated voice in its local data directory so that changing the amount does not rerun the model. Reopen **Voice isolation** to prepare the source again on another computer or after replacing the original media.
 
+Use **Magic → Open edit plan** to review and apply a JSON plan against the current project. The plan is checked on a temporary copy before the confirmation dialog enables **Apply plan**. Confirming applies all steps as one undoable edit. For example, this plan adds a marker and title. Times are in timeline seconds.
+
+```json
+{"steps":[{"tool":"add_marker","at":0.5},{"tool":"add_title","text":"Opening","start":1,"duration":2}]}
+```
+
+Plans can use `split_clip`, `trim_clip`, `move_clip`, `set_speed`, `delete_clips`, `set_transition`, `add_marker`, `add_title` and `set_sequence`. Run `room_probe.py PROJECT --preview-magic-plan PLAN` to check a plan from the command line.
+
 Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.
 
 Use **File → Keyboard shortcuts** to reassign or clear timeline and project commands. Editroom flags conflicts before saving. **Restore Defaults** restores the original keys. Changes apply to all projects on this computer.

@@ -54,6 +54,7 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QUrl>
 #include <QVideoWidget>
@@ -783,6 +784,10 @@ private:
         });
         clearMarkerAction_->setObjectName("clearTimelineMarkers");
 
+        auto *magic = menuBar()->addMenu(tr("&Magic"));
+        magicPlanAction_ = magic->addAction(tr("Open edit plan..."), this, [this] { reviewMagicPlan(); });
+        magicPlanAction_->setObjectName("openMagicPlan");
+
         auto *mediaMenu = menuBar()->addMenu(tr("&Media"));
         findSceneAction_ = mediaMenu->addAction(tr("Find by picture content..."), this,
                                               [this] { findMedia(true); });
@@ -1225,6 +1230,73 @@ private:
         applyTimelineEdit({"--transcribe-clip", modelPath, "--whisper-cli", command,
                            "--transcript-language", language->text(), "--ffmpeg", ffmpeg_,
                            "--selected-clip", id});
+    }
+
+    void reviewMagicPlan() {
+        if (!magicPlanAction_->isEnabled()) return;
+        const auto filename = QFileDialog::getOpenFileName(this, tr("Open edit plan"), {}, tr("Edit plans (*.json)"));
+        if (filename.isEmpty()) return;
+        QFile source(filename);
+        if (!source.open(QIODevice::ReadOnly) || source.size() > 256 * 1024) {
+            QMessageBox::warning(this, tr("Edit plan"), tr("Choose a readable edit plan of at most 256 KiB."));
+            return;
+        }
+        QTemporaryFile plan(workspace_.filePath("plan-XXXXXX.json"));
+        const auto data = source.read(256 * 1024 + 1);
+        if (data.size() > 256 * 1024 || !plan.open() || plan.write(data) != data.size() || !plan.flush()) {
+            QMessageBox::warning(this, tr("Edit plan"), tr("Could not prepare the edit plan."));
+            return;
+        }
+        plan.close();
+
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Review edit plan"));
+        dialog.resize(560, 415);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *summary = new QLabel(tr("Checking the edits..."));
+        summary->setObjectName("magicPlanSummary");
+        summary->setWordWrap(true);
+        layout->addWidget(summary);
+        auto *edits = new QPlainTextEdit;
+        edits->setObjectName("magicPlanSteps");
+        edits->setReadOnly(true);
+        layout->addWidget(edits, 1);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto *apply = buttons->addButton(tr("Apply plan"), QDialogButtonBox::AcceptRole);
+        apply->setObjectName("applyMagicPlan");
+        apply->setEnabled(false);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+
+        QProcess verification;
+        connectJob(verification, [&](bool ok) {
+            const auto preview = QJsonDocument::fromJson(verification.readAllStandardOutput()).object();
+            const auto steps = preview.value("steps").toArray();
+            if (!ok || steps.isEmpty()) {
+                summary->setText(backendError(verification));
+                return;
+            }
+            int number = 0;
+            for (const auto &raw : steps) {
+                const auto step = raw.toObject();
+                const auto operation = step.value("tool").toString().replace('_', ' ');
+                const auto values = QJsonDocument(step.value("arguments").toObject()).toJson(QJsonDocument::Compact);
+                edits->appendPlainText(tr("%1. %2\n%3").arg(++number).arg(operation, QString::fromUtf8(values)));
+            }
+            summary->setText(tr("Timeline length changes from %1 to %2 frames. You can undo the whole plan at once.")
+                             .arg(preview.value("beforeFrames").toInt()).arg(preview.value("afterFrames").toInt()));
+            apply->setEnabled(true);
+        });
+        run(verification, {room_, "--preview-magic-plan", plan.fileName()});
+        const auto accepted = dialog.exec() == QDialog::Accepted && apply->isEnabled();
+        if (verification.state() != QProcess::NotRunning) {
+            verification.kill();
+            verification.waitForFinished(1000);
+        }
+        if (!accepted) return;
+        plan.setAutoRemove(false);
+        applyTimelineEdit({"--apply-magic-plan", plan.fileName()});
     }
 
     void findMedia(bool scenes) {
@@ -3593,6 +3665,7 @@ private:
         transcribeAction_->setEnabled(attachTranscriptAction_->isEnabled() && !source->offline);
         findTranscriptAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         findSceneAction_->setEnabled(findTranscriptAction_->isEnabled());
+        magicPlanAction_->setEnabled(findTranscriptAction_->isEnabled());
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
@@ -3751,6 +3824,7 @@ private:
     QAction *transcribeAction_;
     QAction *findTranscriptAction_;
     QAction *findSceneAction_;
+    QAction *magicPlanAction_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
     QAction *editCaptionAction_;

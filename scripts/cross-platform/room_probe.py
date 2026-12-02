@@ -3937,6 +3937,150 @@ def save_project_as(room, destination, in_frame=None, out_frame=None, *,
                               report_hash=report_hash)
 
 
+MAGIC_PLAN_FIELDS = {
+    "split_clip": (("clip_id", "at"), ()),
+    "trim_clip": (("clip_id",), ("start", "end")),
+    "move_clip": (("clip_id", "start"), ("track",)),
+    "set_speed": (("clip_id", "speed"), ()),
+    "delete_clips": (("clip_ids",), ("ripple",)),
+    "set_transition": (("clip_id", "kind"), ("duration",)),
+    "add_marker": (("at",), ()),
+    "add_title": (("text",), ("start", "duration")),
+    "set_sequence": ((), ("width", "height", "fps", "hdr")),
+}
+
+
+def read_magic_plan(path):
+    if path.stat().st_size > 256 * 1024:
+        raise ValueError("An edit plan must be no more than 256 KiB")
+    plan = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(plan, dict) or set(plan) != {"steps"}:
+        raise ValueError("An edit plan must contain a steps list")
+    steps = plan["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
+        raise ValueError("An edit plan must contain between 1 and 100 steps")
+    return steps
+
+
+def run_magic_step(perform, project, step):
+    if not isinstance(step, dict) or not isinstance(step.get("tool"), str):
+        raise ValueError("Specify an editing tool")
+    name = step["tool"]
+    if name not in MAGIC_PLAN_FIELDS:
+        raise ValueError(f"Unsupported editing tool: {name}")
+    required, optional = MAGIC_PLAN_FIELDS[name]
+    unknown = step.keys() - {"tool", *required, *optional}
+    missing = set(required) - step.keys()
+    if missing or unknown:
+        problem = f"missing {', '.join(sorted(missing))}" if missing else f"unknown {', '.join(sorted(unknown))}"
+        raise ValueError(f"{name}: {problem}")
+
+    fps = Fraction(str(project["fps"])).limit_denominator(1001)
+
+    def numeric(key, default=None):
+        value = step.get(key, default)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number")
+        return value
+
+    def text(key):
+        value = step[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must contain text")
+        return value
+
+    def position(key, default=None):
+        return frame(numeric(key, default), fps)
+
+    clip = text("clip_id") if "clip_id" in step else None
+    if name == "split_clip":
+        perform(edit_copy, position("at"), clip)
+    elif name == "trim_clip":
+        if "start" not in step and "end" not in step:
+            raise ValueError("Choose the start or end edge to trim")
+        for key, operation in (("start", "trim-head"), ("end", "trim-tail")):
+            if key in step:
+                perform(edit_copy, position(key), clip, operation)
+    elif name == "move_clip":
+        perform(move_copy, clip, position("start"), text("track") if "track" in step else None)
+    elif name == "set_speed":
+        perform(speed_copy, clip, numeric("speed"))
+    elif name == "delete_clips":
+        ids = step["clip_ids"]
+        if not isinstance(ids, list) or not ids or not all(isinstance(key, str) and key for key in ids):
+            raise ValueError("Select one or more clip IDs to delete")
+        ripple = step.get("ripple", False)
+        if type(ripple) is not bool:
+            raise ValueError("ripple must be true or false")
+        targets, linked = [], set()
+        for key in ids:
+            selected = editable_clip(project, key)
+            link = (selected.get("linkID") or "").lower()
+            if (link and link in linked) or selected["id"] in targets:
+                continue
+            targets.append(selected["id"])
+            if link:
+                linked.add(link)
+        for target in targets:
+            perform(delete_copy, target, ripple=ripple)
+    elif name == "set_transition":
+        perform(clip_transition_copy, clip, text("kind"), numeric("duration", 0.5))
+    elif name == "add_marker":
+        perform(marker_copy, add=position("at"))
+    elif name == "add_title":
+        perform(title_copy, json.dumps({"string": text("text")}), position=position("start", 0),
+                seconds=numeric("duration", 3))
+    elif name == "set_sequence":
+        if len(step) == 1:
+            raise ValueError("Choose the sequence settings to change")
+        if any(key in step for key in ("width", "height", "fps")):
+            width, height = (numeric(key, project[key]) for key in ("width", "height"))
+            if type(width) is not int or type(height) is not int:
+                raise ValueError("Sequence dimensions must be integers")
+            perform(sequence_copy, width, height, str(numeric("fps", project["fps"])))
+        if "hdr" in step:
+            if type(step["hdr"]) is not bool:
+                raise ValueError("hdr must be true or false")
+            perform(sequence_color_copy, "hlg" if step["hdr"] else "sdr")
+    return name
+
+
+def magic_plan_copy(room, path, destination=None):
+    if destination is not None:
+        validate_copy_path(destination)
+    steps = read_magic_plan(path)
+    current = room
+    before = load_timeline(room)
+    report = []
+    with TemporaryDirectory(prefix="editroom-plan-") as folder:
+        revision = 0
+
+        def perform(handler, *values, **options):
+            nonlocal current, revision, latest
+            revision += 1
+            next_copy = Path(folder) / f"step-{revision}.room"
+            latest = handler(current, next_copy, *values, **options)
+            current = next_copy
+
+        latest = before
+        for index, step in enumerate(steps, 1):
+            try:
+                project = read_room(current)["project"]
+                name = run_magic_step(perform, project, step)
+                report.append(dict(tool=name, arguments={key: value for key, value in step.items() if key != "tool"},
+                                   frames=latest["frames"]))
+            except (KeyError, ValueError, TypeError, OverflowError) as error:
+                raise ValueError(f"Edit plan step {index}: {error}") from error
+
+        if destination is None:
+            return dict(steps=report, beforeFrames=before["frames"], afterFrames=latest["frames"], fps=latest["fps"])
+        published = write_project_copy(read_room(current), current, destination)
+        for key in ("focusFrame", "focusClip"):
+            if key in latest:
+                published[key] = latest[key]
+        return published
+
+
 def write_project_copy(saved, room, destination, *, expected_hash=None, report_hash=False):
     rebase_media(saved["project"], room.parent, destination.parent)
     return write_room(saved, destination, expected_hash=expected_hash, report_hash=report_hash)
@@ -5103,6 +5247,7 @@ def main():
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
     parser.add_argument("--scene-model", type=Path, metavar="FOLDER", help="Path to the local TinyCLIP model")
     parser.add_argument("--find-transcript", metavar="PHRASE", help="Find spoken words in the project's transcripts")
@@ -5178,6 +5323,7 @@ def main():
     edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
                        help="Set the sequence dimensions and frame rate")
     edits.add_argument("--sequence-color", choices=("sdr", "hlg"), help="Choose Rec.709 SDR or Rec.2020 HLG")
+    edits.add_argument("--apply-magic-plan", type=Path, help="Apply a reviewed edit plan as one revision")
     edits.add_argument("--source-color", choices=SOURCE_COLOR_MODES, help="Set source color handling for the selected video")
     edits.add_argument("--match-sequence", action="store_true",
                        help="Match sequence dimensions and frame rate to the selected video")
@@ -5269,6 +5415,8 @@ def main():
         operation = "sequence"
     elif args.match_sequence:
         operation = "match-sequence"
+    if args.apply_magic_plan is not None:
+        operation = "magic-plan"
     if args.source_color is not None:
         operation = "source-color"
     if args.sequence_color is not None:
@@ -5335,7 +5483,7 @@ def main():
     if (args.find_scene is None) != (args.scene_model is None):
         parser.error("--find-scene and --scene-model must be supplied together")
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
-                     args.find_scene is not None))
+                     args.find_scene is not None, args.preview_magic_plan is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -5354,7 +5502,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "close-gap", "captions-visible", "caption-style", "caption-text"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
@@ -5367,6 +5515,9 @@ def main():
         if args.export_fcpxml is not None:
             export_fcpxml(room, args.export_fcpxml, args.project_title)
             print(args.export_fcpxml)
+            return 0
+        if args.preview_magic_plan is not None:
+            print(json.dumps(magic_plan_copy(room, args.preview_magic_plan.resolve())))
             return 0
         if args.find_scene is not None:
             print(json.dumps(search_project_scenes(room, args.find_scene, args.scene_model.resolve(), args.ffmpeg)))
@@ -5472,6 +5623,8 @@ def main():
             timeline = sequence_copy(room, args.save_copy.resolve(), selected_clip=args.selected_clip)
         elif operation == "sequence-color":
             timeline = sequence_color_copy(room, args.save_copy.resolve(), args.sequence_color)
+        elif operation == "magic-plan":
+            timeline = magic_plan_copy(room, args.apply_magic_plan.resolve(), args.save_copy.resolve())
         elif operation == "source-color":
             timeline = source_color_copy(room, args.save_copy.resolve(), args.selected_clip, args.source_color)
         elif operation == "marker":
