@@ -526,6 +526,71 @@ def verify_framing(room, invocation, tool, melt=None):
     verify_pixel(15, outside)
 
 
+def verify_zoom(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    original = json.loads(before)["project"]["clips"]
+    video = original[1]
+    command = invocation[:-1]
+    zoom = dict(mode="inOut", **{"from": 0.5}, p1=0.1, p2=0.35, p3=0.65, p4=0.9, smooth=True)
+
+    def set_zoom(source, name, data):
+        target = room.with_name(name + ".room")
+        result = json.loads(subprocess.check_output(
+            [*command, str(source), "--clip-zoom", json.dumps(data), "--selected-clip", video["id"],
+             "--save-copy", str(target)], encoding="utf-8"))
+        return target, result
+
+    animated, plan = set_zoom(room, "zoom-in-out", zoom)
+    clips = json.loads(animated.read_text(encoding="utf-8"))["project"]["clips"]
+    transform = dict(scale=2, x=0, y=0, zoom=zoom)
+    require(clips == [original[0], dict(video, transform=transform), *original[2:]]
+            and plan["focusClip"] == video["id"] and plan["composite"],
+            "Zoom changed the source trim, timing, or neighboring clips")
+    disabled, _ = set_zoom(animated, "zoom-disabled", None)
+    require(json.loads(disabled.read_text(encoding="utf-8"))["project"]["clips"][1]["transform"]
+            == dict(scale=2, x=0, y=0), "Removing zoom also discarded the target framing")
+
+    split = room.with_name("zoom-split.room")
+    subprocess.run([*command, str(animated), "--split-frame", "45", "--selected-clip", video["id"],
+                    "--save-copy", str(split)], check=True, capture_output=True)
+    parts = [clip for clip in json.loads(split.read_text(encoding="utf-8"))["project"]["clips"]
+             if clip["trackID"] == video["trackID"]]
+    require(len(parts) == 2 and parts[0]["transform"]["zoom"] == dict(zoom, p3=0.5, p4=0.5)
+            and abs(parts[1]["transform"]["zoom"]["p3"] - 0.15) < 1e-9
+            and abs(parts[1]["transform"]["zoom"]["p4"] - 0.4) < 1e-9,
+            "Split clips retained zoom times relative to the old clip start")
+    for data in (dict(zoom, p2=0.05), dict(zoom, p4=1.1), dict(zoom, mode="unknown")):
+        invalid = room.with_name("zoom-rejected.room")
+        result = subprocess.run([*invocation, "--clip-zoom", json.dumps(data), "--selected-clip", video["id"],
+                                 "--save-copy", str(invalid)], capture_output=True)
+        require(result.returncode != 0 and not invalid.exists(), "Invalid animation was saved")
+    require(room.read_bytes() == before, "Zoom changed the original project")
+
+    if melt is None:
+        return
+
+    def render_samples(source, filename, *options):
+        output = room.with_name(filename)
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, *options], check=True)
+        pixels = ffmpeg(tool, "-i", str(output), "-vf", "crop=2:2:10:44,scale=1:1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-threads", "1", "-")
+        return [pixels[i:i + 3] for i in range(0, len(pixels), 3)]
+
+    for frame_number, expected in ((31, 15), (43, 45), (59, 15)):
+        pixel, = render_samples(animated, f"zoom-frame-{frame_number}.png", "--frame", str(frame_number))
+        verify_pixel(expected, pixel)
+    cut = render_samples(animated, "zoom-marked.mp4", "--export-range", "31", "60")
+    require(len(cut) == 29, "Zoom changed the marked export duration")
+    for index, expected in ((0, 15), (12, 45), (28, 15)):
+        verify_pixel(expected, cut[index])
+
+    inward, _ = set_zoom(animated, "zoom-in-only", dict(zoom, mode="in", smooth=False))
+    outward, _ = set_zoom(animated, "zoom-out-only", dict(zoom, mode="out"))
+    for project, label, expected in ((inward, "zoom-in-end", 45), (outward, "zoom-out-end", 15)):
+        pixel, = render_samples(project, label + ".png", "--frame", "59")
+        verify_pixel(expected, pixel)
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -1985,6 +2050,8 @@ def main():
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
         verify_framing(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: static clip framing, transparent stills, reset, seek and marked export", flush=True)
+        verify_zoom(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: native zoom animations, split timing, seek and marked export", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

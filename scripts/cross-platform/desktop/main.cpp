@@ -399,6 +399,8 @@ private:
         reverseAction_->setObjectName("reverseClip");
         framingAction_ = edit->addAction(tr("Set clip framing..."), this, [this] { setClipFraming(); });
         framingAction_->setObjectName("setClipFraming");
+        zoomAction_ = edit->addAction(tr("Animate clip zoom..."), this, [this] { setClipZoom(); });
+        zoomAction_->setObjectName("setClipZoom");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -833,6 +835,93 @@ private:
                            QString::number(x->value() / frameSize_.width(), 'g', 12),
                            QString::number(y->value() / frameSize_.height(), 'g', 12),
                            "--selected-clip", id});
+    }
+
+    void setClipZoom() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!zoomAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto duration = clip->duration;
+        const auto current = clip->framing.value("zoom").toObject();
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Clip zoom"));
+        auto *layout = new QFormLayout(&dialog);
+
+        auto *mode = new QComboBox;
+        mode->setObjectName("zoomMode");
+        mode->addItem(tr("None"), QString{});
+        mode->addItem(tr("Zoom in"), "in");
+        mode->addItem(tr("Zoom out"), "out");
+        mode->addItem(tr("Zoom in and out"), "inOut");
+        mode->setCurrentIndex(std::max(0, mode->findData(current.value("mode").toString())));
+        layout->addRow(tr("Animation"), mode);
+
+        auto *scale = new QDoubleSpinBox;
+        scale->setObjectName("zoomStartScale");
+        scale->setRange(5, 1000);
+        scale->setDecimals(1);
+        scale->setSuffix("%");
+        scale->setValue(current.value("from").toDouble(1) * 100);
+        layout->addRow(tr("Starting scale"), scale);
+
+        const auto length = std::min(std::clamp(duration / 4, 0.5, 2.0), duration / 2);
+        const auto addTime = [&](const QString &label, const char *key, double fallback) {
+            auto *field = new QDoubleSpinBox;
+            field->setObjectName(QStringLiteral("zoom") + QString::fromLatin1(key));
+            field->setDecimals(6);
+            field->setSingleStep(1 / fps_);
+            field->setRange(0, duration);
+            field->setSuffix(tr(" s"));
+            field->setValue(current.value(QLatin1String(key)).toDouble(fallback));
+            layout->addRow(label, field);
+            return field;
+        };
+        auto *p1 = addTime(tr("Move in starts at"), "p1", 0);
+        auto *p2 = addTime(tr("Move in ends at"), "p2", length);
+        auto *p3 = addTime(tr("Move out starts at"), "p3", duration - length);
+        auto *p4 = addTime(tr("Move out ends at"), "p4", duration);
+        auto *smooth = new QCheckBox(tr("Ease in and out"));
+        smooth->setObjectName("zoomSmooth");
+        smooth->setChecked(current.value("smooth").toBool(true));
+        layout->addRow(smooth);
+        auto *error = new QLabel(tr("Zoom times must be in order."));
+        layout->addRow(error);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        layout->addRow(buttons);
+        const auto refresh = [=] {
+            const auto chosen = mode->currentData().toString();
+            const bool enabled = !chosen.isEmpty();
+            const bool in = enabled && chosen != "out";
+            const bool out = enabled && chosen != "in";
+            scale->setEnabled(enabled);
+            smooth->setEnabled(enabled);
+            p1->setEnabled(in);
+            p2->setEnabled(in);
+            p3->setEnabled(out);
+            p4->setEnabled(out);
+            const bool valid = (!in || p1->value() <= p2->value())
+                && (!out || p3->value() <= p4->value()) && (!(in && out) || p2->value() <= p3->value());
+            error->setVisible(!valid);
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(valid);
+        };
+        connect(mode, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, refresh);
+        for (auto *field : {p1, p2, p3, p4})
+            connect(field, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, refresh);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        refresh();
+        if (dialog.exec() != QDialog::Accepted) return;
+        const auto chosen = mode->currentData().toString();
+        if (chosen.isEmpty() && current.isEmpty()) return;
+        const QJsonObject zoom{{"mode", chosen}, {"from", scale->value() / 100},
+                               {"p1", chosen == "out" ? 0 : p1->value()},
+                               {"p2", chosen == "out" ? 0 : p2->value()},
+                               {"p3", chosen == "in" ? duration : p3->value()},
+                               {"p4", chosen == "in" ? duration : p4->value()}, {"smooth", smooth->isChecked()}};
+        const auto json = chosen.isEmpty() ? QStringLiteral("null")
+            : QString::fromUtf8(QJsonDocument(zoom).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-zoom", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -1783,6 +1872,7 @@ private:
         editTitleAction_->setEnabled(deleteButton_->isEnabled() && visual && visual->kind == "text");
         framingAction_->setEnabled(deleteButton_->isEnabled() && visual
                                    && (visual->kind == "video" || visual->kind == "solid" || visual->kind == "image"));
+        zoomAction_->setEnabled(framingAction_->isEnabled());
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -1882,6 +1972,7 @@ private:
     QAction *speedAction_;
     QAction *reverseAction_;
     QAction *framingAction_;
+    QAction *zoomAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;
