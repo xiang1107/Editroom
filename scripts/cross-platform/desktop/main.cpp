@@ -169,6 +169,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
                                    clip.value("framing").toObject(), clip.value("transition").toObject(),
+                                   clip.value("grade").toObject(),
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
@@ -408,6 +409,8 @@ private:
         yMoveAction_->setObjectName("setClipYMove");
         transitionAction_ = edit->addAction(tr("Set incoming transition..."), this, [this] { setClipTransition(); });
         transitionAction_->setObjectName("setClipTransition");
+        gradeAction_ = edit->addAction(tr("Color grade..."), this, [this] { setClipGrade(); });
+        gradeAction_->setObjectName("setClipGrade");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -986,6 +989,95 @@ private:
         if (chosen == "none" && transition.isEmpty()) return;
         applyTimelineEdit({"--clip-transition", chosen, QString::number(duration->value(), 'g', 12),
                            "--selected-clip", id});
+    }
+
+    void setClipGrade() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!gradeAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto existing = clip->grade;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Color grade"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable color grade"));
+        enabled->setObjectName("gradeEnabled");
+        enabled->setChecked(!existing.value("off").toBool());
+        layout->addRow(enabled);
+
+        std::vector<std::pair<QString, QDoubleSpinBox *>> numbers;
+        const auto valueField = [&](const QString &key, double limit, int decimals = 1) {
+            auto *field = new QDoubleSpinBox;
+            field->setObjectName(QStringLiteral("grade-") + key);
+            field->setDecimals(decimals);
+            field->setRange(-limit, limit);
+            field->setValue(existing.value(key).toDouble());
+            numbers.emplace_back(key, field);
+            return field;
+        };
+        layout->addRow(tr("Exposure (stops)"), valueField("exposure", 2, 2));
+        layout->addRow(tr("Contrast"), valueField("contrast", 50));
+        layout->addRow(tr("Saturation"), valueField("saturation", 100));
+        layout->addRow(tr("Temperature"), valueField("temperature", 50));
+        layout->addRow(tr("Tint"), valueField("tint", 50));
+
+        QJsonObject values;
+        std::vector<std::pair<QString, QPushButton *>> wheels;
+        constexpr double fullTurn = 6.283185307179586;
+        const auto paintTint = [](QPushButton *button, const QColor &color) {
+            QPixmap swatch(16, 16);
+            swatch.fill(color);
+            button->setIcon(QIcon(swatch));
+        };
+        const auto tintColor = [](const QJsonObject &point) {
+            const auto x = point.value("x").toDouble(), y = point.value("y").toDouble();
+            double hue = std::atan2(y, x) / fullTurn;
+            if (hue < 0) hue += 1;
+            return QColor::fromHsvF(hue, std::min(1.0, std::hypot(x, y)), 1);
+        };
+        const auto addWheel = [&](const QString &label, const QString &key) {
+            auto point = existing.value(key).toObject();
+            point["x"] = point.value("x").toDouble();
+            point["y"] = point.value("y").toDouble();
+            values.insert(key, point);
+            auto *row = new QHBoxLayout;
+            auto *tint = new QPushButton(tr("Color…"));
+            tint->setObjectName(QStringLiteral("grade-") + key);
+            paintTint(tint, tintColor(point));
+            wheels.emplace_back(key, tint);
+            connect(tint, &QPushButton::clicked, &dialog, [&, key, label, tint] {
+                const auto color = QColorDialog::getColor(tintColor(values.value(key).toObject()), &dialog, label);
+                if (!color.isValid()) return;
+                const double radius = color.hsvSaturationF();
+                const double angle = std::max(0.0, double(color.hsvHueF())) * fullTurn;
+                values[key] = QJsonObject{{"x", radius * std::cos(angle)}, {"y", radius * std::sin(angle)}};
+                paintTint(tint, color);
+            });
+            row->addWidget(tint);
+            auto *level = valueField(key + "Level", 100);
+            level->setAccessibleName(tr("%1 level").arg(label));
+            row->addWidget(level);
+            layout->addRow(label, row);
+        };
+        addWheel(tr("Shadows"), "shadows");
+        addWheel(tr("Midtones"), "midtones");
+        addWheel(tr("Highlights"), "highlights");
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            for (const auto &field : numbers) field.second->setValue(0);
+            for (const auto &wheel : wheels) {
+                values[wheel.first] = QJsonObject{{"x", 0}, {"y", 0}};
+                paintTint(wheel.second, Qt::white);
+            }
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+        values["off"] = !enabled->isChecked();
+        for (const auto &field : numbers) values[field.first] = field.second->value();
+        const auto json = QString::fromUtf8(QJsonDocument(values).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-grade", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -1941,6 +2033,7 @@ private:
         yMoveAction_->setEnabled(framingAction_->isEnabled());
         transitionAction_->setEnabled(deleteButton_->isEnabled() && visual
                                       && (visual->canTransition || !visual->transition.isEmpty()));
+        gradeAction_->setEnabled(deleteButton_->isEnabled() && visual);
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -2044,6 +2137,7 @@ private:
     QAction *xMoveAction_;
     QAction *yMoveAction_;
     QAction *transitionAction_;
+    QAction *gradeAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

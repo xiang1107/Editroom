@@ -155,6 +155,72 @@ def plays_source(clip):
     return clip["kind"] in ("video", "audio") and not clip.get("freeze")
 
 
+GRADE_RANGES = ("shadows", "midtones", "highlights")
+GRADE_LIMITS = dict(exposure=2, contrast=50, saturation=100, temperature=50, tint=50,
+                    shadowsLevel=100, midtonesLevel=100, highlightsLevel=100)
+
+
+def grade_settings(grade):
+    if grade is None:
+        return None
+    if not isinstance(grade, dict):
+        raise ValueError("Clip grade must be an object")
+    off = grade.get("off", False)
+    if not isinstance(off, bool):
+        raise ValueError("Choose whether the color grade is enabled")
+    if grade.get("look") and not off:
+        raise ValueError("Color looks are not supported")
+    values = {key: float(grade.get(key, 0)) for key in GRADE_LIMITS}
+    if any(not -limit <= values[key] <= limit for key, limit in GRADE_LIMITS.items()):
+        raise ValueError("Color adjustments must be within their supported ranges")
+    offsets = []
+    for tonal_range in GRADE_RANGES:
+        point = grade.get(tonal_range) or {}
+        if not isinstance(point, dict):
+            raise ValueError("Color wheel positions must be objects")
+        x, y = float(point.get("x", 0)), float(point.get("y", 0))
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise ValueError("Choose finite color wheel positions")
+        angle = math.atan2(y, x)
+        magnitude = min(1, math.hypot(x, y)) * 0.22
+        level = values[tonal_range + "Level"] * 0.002
+        offsets.append(tuple(math.cos(angle + turn) * magnitude + level
+                             for turn in (0, -2 * math.pi / 3, 2 * math.pi / 3)))
+    if off or (not any(values.values()) and not any(channel for offset in offsets for channel in offset)):
+        return None
+    return (2 ** values["exposure"], values["contrast"] * 0.012 + 1, values["saturation"] / 100 + 1,
+            values["temperature"] * 0.0024, values["tint"] * 0.002, *offsets)
+
+
+def color_luma(rgb):
+    red, green, blue = rgb
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def grade_color(rgb, settings):
+    gain, contrast, saturation, temperature, tint, shadows, midtones, highlights = settings
+    red, green, blue = rgb
+    exposed = (red * gain + temperature, green * gain - tint, blue * gain - temperature)
+    luma = min(1, max(0, color_luma(exposed)))
+    middle = 4 * luma * (1 - luma)
+    adjusted = tuple((channel + shadow * (1 - luma) + mid * middle + high * luma - 0.5) * contrast + 0.5
+                     for channel, shadow, mid, high in zip(exposed, shadows, midtones, highlights))
+    luma = color_luma(adjusted)
+    return tuple(min(1, max(0, luma + (channel - luma) * saturation)) for channel in adjusted)
+
+
+def write_grade_cube(path, settings):
+    size = 32
+    samples = [value / (size - 1) for value in range(size)]
+    with path.open("w", encoding="ascii", newline="\n") as lut:
+        lut.write(f"LUT_3D_SIZE {size}\n")
+        for blue in samples:
+            for green in samples:
+                for red in samples:
+                    rgb = grade_color((red, green, blue), settings)
+                    lut.write("{:.8f} {:.8f} {:.8f}\n".format(*rgb))
+
+
 FRAMING_MOTIONS = ("zoom", "xMove", "yMove")
 
 
@@ -211,7 +277,7 @@ def playback_rate(value):
 def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
-    defaults = dict.fromkeys(("grade", "ramp",
+    defaults = dict.fromkeys(("ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
@@ -429,12 +495,16 @@ def load_timeline(room, saved=None):
             if matched is not None:
                 shown["canMatchSequence"] = (matched[:2] != (width, height) or abs(float(matched[2] - fps)) >= 0.001)
         if kind == "video":
+            shown["grade"] = clip.get("grade")
             shown["transition"] = clip.get("transitionIn")
             shown["canTransition"] = clip["id"] in neighbors
         display_tracks[track_id]["clips"].append(shown)
         if not enabled or start == end:
             continue
         speed = validate_clip(clip, kind)
+        grade = grade_settings(clip.get("grade"))
+        if grade and kind != "video":
+            raise ValueError(f"Clip {clip['id']} cannot use a color grade")
         transform = clip.get("transform") or {}
         framing = framing_settings(transform)
         motions = {key: framing_motion(transform[key], key)
@@ -487,6 +557,8 @@ def load_timeline(room, saved=None):
                     entry["wipeAspect"] = asset["width"] / asset["height"]
             if lead and motions:
                 entry["framingOffset"] = -lead
+            if grade:
+                entry["grade"] = grade
             if framing:
                 entry["framing"] = framing
             entry.update(motions)
@@ -830,6 +902,19 @@ def make_transition_room(project, incoming, outgoing, seconds, fps):
         fit_framing(clip)
         limit_fades(clip)
     pull_track_left(project, incoming["trackID"].lower(), previous_end, removed)
+
+
+def clip_grade_copy(room, destination, clip_id, value):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id, "video")
+    updates = json.loads(value)
+    if not isinstance(updates, dict):
+        raise ValueError("Clip grade must be an object")
+    grade = dict(clip.get("grade") or {}, **updates)
+    grade_settings(grade)
+    clip["grade"] = grade
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
 def clip_transition_copy(room, destination, clip_id, kind, seconds):
@@ -2094,6 +2179,7 @@ def write_mlt(timeline, destination):
     aspect = Fraction(width, height)
     tracks = list(playback_lanes(timeline["tracks"]))
     wipe_mask = None
+    grades = {}
     root = ET.Element("mlt", producer="timeline")
     ET.SubElement(root, "profile", width=str(width), height=str(height), progressive="1",
                   frame_rate_num=str(fps.numerator), frame_rate_den=str(fps.denominator),
@@ -2136,6 +2222,14 @@ def write_mlt(timeline, destination):
             else:
                 chain = ET.SubElement(root, "chain", id=identifier)
                 properties(chain, mlt_service="avformat", resource=clip["path"])
+            if "grade" in clip:
+                settings = clip["grade"]
+                if settings not in grades:
+                    grades[settings] = destination.parent / f"grade-{len(grades)}.cube"
+                    write_grade_cube(grades[settings], settings)
+                effect = ET.SubElement(chain, "filter")
+                properties(effect, mlt_service="avfilter.lut3d",
+                           **{"av.file": grades[settings].as_posix(), "av.interp": "trilinear"})
             options = audio_volume_options(clip)
             if options:
                 volume = ET.SubElement(chain, "filter")
@@ -2285,6 +2379,7 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-grade", metavar="JSON", help="Set color adjustments on a visual clip")
     edits.add_argument("--clip-transition", nargs=2, metavar=("KIND", "SECONDS"),
                        help="Set a transition into the selected clip (dipToBlack, dissolve, wipe, or none)")
     edits.add_argument("--clip-axis", nargs=2, metavar=("AXIS", "JSON"),
@@ -2382,6 +2477,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_grade is not None:
+        operation = "clip-grade"
     if args.clip_transition:
         operation = "clip-transition"
     if args.clip_axis:
@@ -2415,7 +2512,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -2456,6 +2553,8 @@ def main():
             else:
                 raise ValueError("Track state must be on or off")
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
+        elif operation == "clip-grade":
+            timeline = clip_grade_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_grade)
         elif operation == "clip-transition":
             timeline = clip_transition_copy(room, args.save_copy.resolve(), args.selected_clip, *args.clip_transition)
         elif operation == "clip-axis":

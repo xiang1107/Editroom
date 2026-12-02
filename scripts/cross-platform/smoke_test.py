@@ -876,6 +876,75 @@ def verify_wipe(room, invocation, tool, melt=None):
     require(slow > 400 and high > 400 and 0.75 < slow / high < 1.25, "Wipe did not preserve the linked audio crossfade")
 
 
+def verify_grade(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    before = room.read_bytes()
+    document = json.loads(before)
+    video, _, audio, _ = document["project"]["clips"]
+    grade = dict(saturation=-100)
+
+    def update(source, name, clip, values):
+        target = room.with_name(name + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--clip-grade", json.dumps(values), "--selected-clip", clip["id"],
+             "--save-copy", str(target)], encoding="utf-8"))
+        return target, plan
+
+    graded, plan = update(room, "graded-video", video, grade)
+    clips = json.loads(graded.read_text(encoding="utf-8"))["project"]["clips"]
+    require(clips[0] == dict(video, grade=grade) and clips[1:] == document["project"]["clips"][1:]
+            and plan["focusClip"] == video["id"], "Color grade changed the source, timing or neighboring clips")
+    bypassed, _ = update(graded, "grade-bypassed", video, dict(off=True))
+    require(json.loads(bypassed.read_text(encoding="utf-8"))["project"]["clips"][0]["grade"] == dict(grade, off=True),
+            "Turning off grade discarded adjustments")
+    rejected = room.with_name("grade-rejected.room")
+    for clip, data in ((audio, grade), (video, dict(exposure=99)), (video, dict(shadows="invalid"))):
+        invalid = subprocess.run([*invocation, "--clip-grade", json.dumps(data), "--selected-clip", clip["id"],
+                                  "--save-copy", str(rejected)], capture_output=True)
+        require(invalid.returncode != 0 and not rejected.exists(), "An invalid color adjustment was saved")
+    require(room.read_bytes() == before, "Color correction changed the original project")
+
+    if melt is None:
+        return
+
+    def render(source, name, *options, sampling="scale=1:1"):
+        output = room.with_name(name)
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, *options], check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", sampling, "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    gray = render(graded, "grade-gray.png", "--frame", "22")
+    require(len(gray) == 3 and 30 < min(gray) and max(gray) - min(gray) <= 5,
+            "Saturation did not produce a neutral preview")
+    verify_pixel(15, render(bypassed, "grade-disabled.png", "--frame", "22"))
+    cut = render(graded, "grade-range.mp4", "--export-range", "19", "26")
+    require(len(cut) == 21 and all(max(cut[i:i + 3]) - min(cut[i:i + 3]) <= 5 for i in range(0, len(cut), 3)),
+            "Marked export did not retain the correction")
+
+    solid = dict(video, kind="solid", assetID=None, color=dict(r=0.45, g=0.45, b=0.45, a=1))
+    project = document["project"]
+    project["clips"] = [solid]
+    neutral = room.with_name("grade-neutral-solid.room")
+    neutral.write_text(json.dumps(document), encoding="utf-8")
+    warm, _ = update(neutral, "grade-warm-solid", solid,
+                     dict(shadows={"x": 1, "y": 0}, shadowsLevel=30, exposure=0.3))
+    pixels = render(warm, "grade-warm.png", "--frame", "22")
+    require(pixels[0] - max(pixels[1:]) > 23 and pixels[0] > 155, "Tonal wheels did not tint and lift the solid")
+
+    alpha_source = room.with_name("framing-alpha-source.room")
+    still = json.loads(alpha_source.read_text(encoding="utf-8"))["project"]["clips"][-1]
+    alpha, _ = update(alpha_source, "graded-alpha", still, grade)
+    isolated = json.loads(alpha.read_text(encoding="utf-8"))
+    isolated["project"]["clips"] = [isolated["project"]["clips"][-1]]
+    black_background = room.with_name("grade-alpha-over-black.room")
+    black_background.write_text(json.dumps(isolated), encoding="utf-8")
+    center = "crop=2:2:80:44,scale=1:1"
+    mix = render(alpha, "grade-transparency.png", "--frame", "22", sampling=center)
+    bare = render(black_background, "grade-transparency-black.png", "--frame", "22", sampling=center)
+    require(85 < mix[0] - bare[0] < 145 and max(bare) < 110,
+            f"Grade changed the still image's alpha channel: {tuple(mix)} over red, {tuple(bare)} over black")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2345,6 +2414,8 @@ def main():
         print("PASS: dissolve using incoming or outgoing handles, linked audio and marked exports", flush=True)
         verify_wipe(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: eased left-to-right wipe, shifted framing, linked audio and marked exports", flush=True)
+        verify_grade(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: clip correction, tonal wheels, bypass, alpha and marked export", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
