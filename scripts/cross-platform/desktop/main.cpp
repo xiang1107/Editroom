@@ -36,6 +36,8 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPainterPath>
+#include <QMouseEvent>
 #include <QPixmap>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -96,6 +98,75 @@ private:
     QString message_;
 };
 
+
+
+class FramingPreview : public QWidget {
+public:
+    explicit FramingPreview(QPixmap frame) : frame_(std::move(frame)) {
+        setMinimumSize(270, 155);
+        setAccessibleName(tr("Output crop preview"));
+    }
+
+    void setFraming(QSize sequence, QSize output, QPointF center) {
+        sequence_ = sequence;
+        output_ = output;
+        center_ = center;
+        update();
+    }
+
+    std::function<void(QPointF)> moveCenter;
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor("#131822"));
+        const auto picture = pictureRect();
+        if (!frame_.isNull()) painter.drawPixmap(picture.toRect(), frame_);
+        else painter.fillRect(picture, QColor("#293449"));
+        if (picture.isEmpty() || output_.isEmpty()) return;
+        QSizeF fit = output_;
+        fit.scale(picture.size(), Qt::KeepAspectRatio);
+        const auto x = std::clamp(picture.left() + center_.x() * picture.width() - fit.width() / 2,
+                                  picture.left(), std::max(picture.left(), picture.right() - fit.width()));
+        const auto y = std::clamp(picture.top() + center_.y() * picture.height() - fit.height() / 2,
+                                  picture.top(), std::max(picture.top(), picture.bottom() - fit.height()));
+        const QRectF crop(QPointF(x, y), fit);
+        QPainterPath dark;
+        dark.addRect(picture);
+        dark.addRect(crop);
+        painter.fillPath(dark, QColor(0, 0, 0, 156));
+        painter.setPen(QPen(QColor("#d5e2ff"), 1));
+        painter.drawRect(crop);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton) reframeAt(event->pos());
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (event->buttons().testFlag(Qt::LeftButton)) reframeAt(event->pos());
+    }
+
+private:
+    QRectF pictureRect() const {
+        if (sequence_.isEmpty()) return {};
+        const QSize fitted = sequence_.scaled(size(), Qt::KeepAspectRatio);
+        return QRectF((width() - fitted.width()) / 2.0, (height() - fitted.height()) / 2.0,
+                      fitted.width(), fitted.height());
+    }
+
+    void reframeAt(QPoint point) {
+        const auto bounds = pictureRect();
+        if (bounds.isEmpty() || !moveCenter) return;
+        moveCenter({std::clamp((point.x() - bounds.left()) / bounds.width(), 0.0, 1.0),
+                    std::clamp((point.y() - bounds.top()) / bounds.height(), 0.0, 1.0)});
+    }
+
+    QPixmap frame_;
+    QSize sequence_;
+    QSize output_;
+    QPointF center_;
+};
 
 class StereoMeter : public QWidget {
 public:
@@ -383,9 +454,12 @@ public:
         if (exporting_.endsWith(".fcpxml", Qt::CaseInsensitive)) {
             arguments << "--export-fcpxml" << exporting_ << ("--project-title=" + QFileInfo(document_).completeBaseName());
         } else {
-            arguments << "--render" << exporting_ << "--melt" << melt_;
+            arguments << "--render" << exporting_ << "--melt" << melt_ << "--ffmpeg" << ffmpeg_;
+            if (exporting_.endsWith(".mp4", Qt::CaseInsensitive) && (exportShape_ != "original" || exportSize_))
+                arguments << "--video-framing" << exportShape_ << QString::number(exportSize_)
+                          << QString::number(exportCenter_.x()) << QString::number(exportCenter_.y());
             if (const auto *target = loudnessTargets_->checkedAction(); target && target->data().isValid())
-                arguments << "--loudness-target" << target->data().toString() << "--ffmpeg" << ffmpeg_;
+                arguments << "--loudness-target" << target->data().toString();
         }
         if (rangeOnly) {
             arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
@@ -623,6 +697,8 @@ private:
             chooseExport(".wav", tr("WAV audio (*.wav)"), true);
         });
         formats->addSeparator();
+        auto *framing = formats->addAction(tr("MP4 framing..."), this, [this] { chooseVideoFraming(); });
+        framing->setObjectName("configureExportFraming");
         auto *loudness = formats->addMenu(tr("Loudness target"));
         loudnessTargets_ = new QActionGroup(loudness);
         loudnessTargets_->setExclusive(true);
@@ -2212,6 +2288,81 @@ private:
         }
     }
 
+
+    void chooseVideoFraming() {
+        if (frameSize_.isEmpty() || !exportButton_->isEnabled()) return;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("MP4 framing"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *shape = new QComboBox;
+        shape->setObjectName("exportVideoShape");
+        shape->addItem(tr("Sequence shape"), "original");
+        shape->addItem(tr("Vertical 9:16"), "vertical");
+        shape->addItem(tr("Square 1:1"), "square");
+        shape->addItem(tr("Portrait 4:5"), "portrait");
+        shape->setCurrentIndex(shape->findData(exportShape_));
+        layout->addRow(tr("Shape"), shape);
+
+        auto *resolution = new QComboBox;
+        resolution->setObjectName("exportVideoSize");
+        resolution->addItem(tr("Source resolution"), 0);
+        for (const int size : {360, 480, 720, 1080, 1440, 2160})
+            resolution->addItem(tr("%1 px").arg(size), size);
+        resolution->setCurrentIndex(resolution->findData(exportSize_));
+        layout->addRow(tr("Resolution"), resolution);
+
+        auto *dimensions = new QLabel;
+        dimensions->setObjectName("exportVideoDimensions");
+        layout->addRow(tr("Output"), dimensions);
+        auto *picture = new FramingPreview(QPixmap(previewFile()));
+        picture->setObjectName("exportCropPreview");
+        layout->addRow(picture);
+
+        auto *x = new QDoubleSpinBox;
+        auto *y = new QDoubleSpinBox;
+        const auto setCenter = [](QDoubleSpinBox *field, const QString &name, double center) {
+            field->setObjectName(name);
+            field->setRange(0, 100);
+            field->setDecimals(1);
+            field->setValue(center * 100);
+            field->setSuffix("%");
+        };
+        setCenter(x, "exportVideoX", exportCenter_.x());
+        setCenter(y, "exportVideoY", exportCenter_.y());
+        layout->addRow(tr("Horizontal center"), x);
+        layout->addRow(tr("Vertical center"), y);
+        const auto refresh = [&] {
+            const auto even = [](double value) { return std::max(2, 2 * int(std::floor(value / 2 + 0.5))); };
+            const int side = resolution->currentData().toInt();
+            const int shortSide = even(side ? side : std::min(frameSize_.width(), frameSize_.height()));
+            const int height = even(side ? side : frameSize_.height());
+            const QSize sizes[] = {{even(double(height) * frameSize_.width() / frameSize_.height()), height},
+                                   {shortSide, even(shortSide * 16.0 / 9.0)}, {shortSide, shortSide},
+                                   {shortSide, even(shortSide * 5.0 / 4.0)}};
+            const auto output = sizes[shape->currentIndex()];
+            dimensions->setText(tr("%1 × %2").arg(output.width()).arg(output.height()));
+            picture->setFraming(frameSize_, output, {x->value() / 100, y->value() / 100});
+        };
+        connect(shape, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, refresh);
+        connect(resolution, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, refresh);
+        connect(x, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, refresh);
+        connect(y, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, refresh);
+        picture->moveCenter = [=](QPointF center) {
+            x->setValue(center.x() * 100);
+            y->setValue(center.y() * 100);
+        };
+        refresh();
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+        exportShape_ = shape->currentData().toString();
+        exportSize_ = resolution->currentData().toInt();
+        exportCenter_ = {x->value() / 100, y->value() / 100};
+    }
+
     void chooseExport(const QString &extension, const QString &filter, bool rangeOnly = false) {
         const QFileInfo project(document_);
         const auto suggested = project.dir().filePath(project.completeBaseName()
@@ -2888,6 +3039,9 @@ private:
     QTemporaryDir workspace_;
     quint64 revisionNumber_ = 0;
     QString exporting_;
+    QString exportShape_ = "original";
+    int exportSize_ = 0;
+    QPointF exportCenter_{0.5, 0.5};
     bool measuringLoudness_ = false;
     QTemporaryDir previewDir_;
     QProcess load_;

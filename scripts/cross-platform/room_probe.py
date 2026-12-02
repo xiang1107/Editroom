@@ -3544,11 +3544,11 @@ def ebur128_report(ffmpeg, source_options, stdin=None, filters=()):
     return dict(lufs=integrated, peakDB=peak, truePeakDB=true_peak)
 
 
-def normalize_export(ffmpeg, draft, output, target, duration):
+def finalize_export(ffmpeg, draft, output, target, duration, picture_filters):
     video = output.suffix == ".mp4"
     audio = ["-i", str(draft)]
     filters = []
-    if duration >= 0.4:
+    if target is not None and duration >= 0.4:
         measured = ebur128_report(ffmpeg, audio)
         if measured["lufs"] is not None:
             gain = min(target - measured["lufs"], 40)
@@ -3569,12 +3569,16 @@ def normalize_export(ffmpeg, draft, output, target, duration):
                         break
                     gain = revised
             filters = [f"volume={gain:.8g}dB:precision=double", *limiter]
-    options = ["-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart"] if video else []
+    options = []
+    if video:
+        options = ["-map", "0:v:0", "-movflags", "+faststart"]
+        options += (["-vf", ",".join(picture_filters), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"]
+                    if picture_filters else ["-c:v", "copy"])
     codec = "aac" if video else "pcm_s16le"
     if filters:
         options += ["-af", ",".join(filters)]
     subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n", *audio, *options,
-                    "-map", "0:a:0", "-c:a", codec, "-ar", "48000", str(output)], check=True)
+                    "-map", "0:a:0", "-c:a", codec, str(output)], cwd=draft.parent, check=True)
 
 
 def playback_levels(ffmpeg, media):
@@ -3600,8 +3604,42 @@ def playback_levels(ffmpeg, media):
     return dict(intervalMs=interval_ms, peaks=pairs)
 
 
+VIDEO_SHAPES = {"original": None, "vertical": Fraction(16, 9), "square": Fraction(1),
+                "portrait": Fraction(5, 4)}
+
+
+def even_size(value):
+    return max(2, 2 * math.floor(value / 2 + 0.5))
+
+
+def export_framing(width, height, values):
+    shape, size, x, y = values
+    if shape not in VIDEO_SHAPES:
+        raise ValueError("Choose original, vertical, square or portrait video")
+    size, x, y = int(size), float(x), float(y)
+    if size < 0 or not (0 <= x <= 1 and 0 <= y <= 1):
+        raise ValueError("Video framing needs a nonnegative resolution and a center within the picture")
+    ratio = VIDEO_SHAPES[shape]
+    if ratio is None:
+        output_height = even_size(size or height)
+        output_width = even_size(Fraction(output_height * width, height))
+    else:
+        output_width = even_size(size or min(width, height))
+        output_height = even_size(output_width * ratio)
+    if (output_width, output_height) == (width, height):
+        return None
+    crop_width, crop_height = width, height
+    if ratio is not None:
+        crop_width = min(width, even_size(Fraction(height * output_width, output_height)))
+        crop_height = min(height, even_size(Fraction(width * output_height, output_width)))
+    # Chroma-aligned offsets in the even 4:2:0 sequence canvas.
+    left = min(width - crop_width, max(0, 2 * round((width * x - crop_width / 2) / 2)))
+    top = min(height - crop_height, max(0, 2 * round((height * y - crop_height / 2) / 2)))
+    return (crop_width, crop_height, left, top), (output_width, output_height)
+
+
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
-           loudness_target=None, ffmpeg="ffmpeg", show_levels=False):
+           loudness_target=None, ffmpeg="ffmpeg", show_levels=False, framing=None):
     source = timeline
     if export_range is not None:
         timeline = timeline_range(timeline, *export_range)
@@ -3630,15 +3668,18 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         raise ValueError(f"Output already exists: {output}")
     melt = find_tool(melt)
     normalize = loudness_target is not None and any(track["kind"] == "audio" for track in timeline["tracks"])
-    if normalize:
+    resize = export_framing(timeline["width"], timeline["height"], framing) if framing else None
+    if normalize or resize:
         ffmpeg = find_tool(ffmpeg)
         encoding = [value for value in encoding if not value.startswith(("f=", "acodec="))]
         encoding.extend(("f=matroska", "acodec=pcm_f32le"))
+    if resize:
+        encoding.extend(("preset=ultrafast", "crf=0"))
     with TemporaryDirectory(prefix="editroom-", dir=output.parent) as working:
         xml = Path(working) / "timeline.mlt"
         result = Path(working) / ("render" + output.suffix.lower())
-        draft = Path(working) / "mix.mkv" if normalize else result
-        draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"])
+        draft = Path(working) / "draft.mkv" if normalize or resize else result
+        draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"]) and not resize
         environment = mlt_environment(melt)
         if seek_frame is None and any(track.get("duckUnder") for track in timeline["tracks"]):
             offset = export_range[0] if export_range is not None else 0
@@ -3665,8 +3706,19 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         subprocess.run(command, cwd=working, env=environment, check=True)
         if not draft.is_file() or draft.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
-        if normalize:
-            normalize_export(ffmpeg, draft, result, loudness_target, timeline["frames"] / float(Fraction(timeline["fps"])))
+        if normalize or resize:
+            picture_filters = []
+            rate = Fraction(timeline["fps"])
+            if resize:
+                (width, height, left, top), (output_width, output_height) = resize
+                picture_filters.extend(("setpts=PTS-STARTPTS", f"crop={width}:{height}:{left}:{top}",
+                                        f"scale={output_width}:{output_height}:flags=lanczos", "setsar=1"))
+                if timeline["captionSegments"]:
+                    write_captions(Path(working) / "reframed-captions.ass", timeline["captionSegments"],
+                                   output_width, output_height, rate)
+                    picture_filters.append("ass=reframed-captions.ass")
+            target = loudness_target if normalize else None
+            finalize_export(ffmpeg, draft, result, target, float(timeline["frames"] / rate), picture_filters)
         levels = None
         if show_levels and any(track["kind"] == "audio" for track in timeline["tracks"]):
             try:
@@ -3959,6 +4011,8 @@ def main():
     parser.add_argument("--project-title", help="Project name for --export-fcpxml")
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
+                        help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
     parser.add_argument("--waveforms", action="store_true", help="Read source audio peaks for the timeline")
     parser.add_argument("--waveform-clip", action="append", default=[], metavar="CLIP")
@@ -4060,6 +4114,9 @@ def main():
         parser.error("--playback-levels requires --playback-preview")
     if args.waveform_clip and not args.waveforms:
         parser.error("--waveform-clip requires --waveforms")
+    if args.video_framing and (args.render is None or args.render.suffix.lower() != ".mp4"
+                               or args.frame is not None or args.playback_preview):
+        parser.error("--video-framing requires an MP4 export")
     if args.loudness_target is not None and (args.render is None or args.frame is not None or args.playback_preview):
         parser.error("--loudness-target requires a video or audio export")
     if args.frame is not None and (args.export_range is not None or args.playback_preview):
@@ -4315,7 +4372,8 @@ def main():
             timeline = load_timeline(room)
         if args.render:
             levels = render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range,
-                            loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, show_levels=args.playback_levels)
+                            loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, show_levels=args.playback_levels,
+                            framing=args.video_framing)
             print(json.dumps(levels or {}) if args.playback_levels else args.render)
         elif args.measure_loudness:
             print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))

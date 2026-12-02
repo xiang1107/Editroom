@@ -2041,6 +2041,70 @@ def verify_fcpxml(room, invocation, tool):
     require(overwrite.returncode and output.read_bytes() == before, "FCPXML export overwrote an existing document")
 
 
+def verify_export_framing(room, invocation, tool, probe=None, melt=None):
+    if melt is None:
+        return
+    command = invocation[:-1]
+    session = json.loads(room.read_text(encoding="utf-8"))
+    project = session["project"]
+    project.update(width=320, height=180)
+    clip = project["clips"][0]
+    clip.update(start=0, duration=2, sourceStart=0)
+    project["clips"] = [clip]
+    media = room.with_name("media & clips") / "Framing colors.mp4"
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=2", "-vf",
+           "drawbox=x=160:y=0:w=160:h=180:color=blue:t=fill", "-c:v", "mpeg4", str(media))
+    asset = next(asset for asset in project["assets"] if asset["id"] == clip["assetID"])
+    asset.update(path=str(media), relativePath=media.relative_to(room.parent).as_posix(), width=320, height=180)
+    source = room.with_name("reframe-source.room")
+    source.write_text(json.dumps(session), encoding="utf-8")
+    before = source.read_bytes()
+
+    def export(project, label, shape, size, x, y, *extra):
+        output = room.with_name(label + ".mp4")
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--ffmpeg", tool,
+                        "--video-framing", shape, str(size), str(x), str(y), *extra],
+                       check=True, capture_output=True)
+        stream = json.loads(subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0",
+                                                     "-show_streams", "-of", "json", str(output)], encoding="utf-8"))
+        return output, stream["streams"][0]
+
+    left, info = export(source, "reframe-left", "vertical", 180, 0, 0.5)
+    right, _ = export(source, "reframe-right", "vertical", 180, 1, 0.5)
+    square, sq = export(source, "reframe-square", "square", 0, 0.5, 0.5)
+    _, portrait = export(source, "reframe-portrait", "portrait", 144, 0.5, 0.5)
+    _, original = export(source, "reframe-resized", "original", 90, 0.5, 0.5)
+    require((info["width"], info["height"], info["sample_aspect_ratio"], int(info["nb_frames"]))
+            == (180, 320, "1:1", 60) and (sq["width"], sq["height"]) == (180, 180)
+            and (portrait["width"], portrait["height"]) == (144, 180)
+            and (original["width"], original["height"]) == (160, 90),
+            "Exported video dimensions, frame count or pixel aspect did not match the selected shape")
+
+    def pixels(path, size):
+        return ffmpeg(tool, "-i", str(path), "-vf", f"scale={size}:1", "-frames:v", "1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    left_pixel, right_pixel = pixels(left, 1), pixels(right, 1)
+    require(left_pixel[0] > 215 and left_pixel[2] < 20 and right_pixel[0] < 25 and right_pixel[2] > 215,
+            "Changing the crop center did not choose a different source region")
+    centered = [ffmpeg(tool, "-i", str(square), "-vf", f"crop=2:2:{x}:90,scale=1:1", "-frames:v", "1",
+                       "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-") for x in (40, 140)]
+    require(centered[0][0] > 180 and centered[0][2] < 30 and centered[1][0] < 30 and centered[1][2] > 180,
+            "The square crop did not keep both sides of the source composition")
+
+    captioned, cropped = export(room.with_name("captions-imported.room"), "reframe-captions", "vertical", 180,
+                                0, 0.5, "--export-range", "24", "45", "--loudness-target", "-14")
+    require(cropped["width"] == 180 and cropped["height"] == 320 and int(cropped["nb_frames"]) == 21,
+            "Marked and target-loudness exports lost their video framing")
+    sample = ffmpeg(tool, "-i", str(captioned), "-vf", "crop=180:72:0:214", "-frames:v", "1", "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-threads", "1", "-")
+    whites = [index % 180 for index, (r, g, b) in enumerate(struct.iter_unpack("BBB", sample))
+              if min(r, g, b) > 155]
+    require(len(whites) > 8 and 55 < sum(whites) / len(whites) < 137,
+            "Captions did not stay in the reframed output")
+    require(source.read_bytes() == before, "Reframing changed the saved sequence")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3547,6 +3611,9 @@ def main():
         print("PASS: stereo playback peaks, silence and marked meter alignment", flush=True)
         verify_fcpxml(room, invocation, tool)
         print("PASS: FCPXML timeline, media paths, connected clips, titles, markers and time maps", flush=True)
+        verify_export_framing(room, invocation, tool, None if args.prepare_only else probe,
+                              None if args.prepare_only else melt)
+        print("PASS: MP4 shape, crop center, resolution, captions and marked playback duration", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
