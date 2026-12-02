@@ -168,6 +168,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("fadeIn").toDouble(), clip.value("fadeOut").toDouble(),
                                    clip.value("fadeInCurve").toString(), clip.value("fadeOutCurve").toString(),
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
+                                   clip.value("framing").toObject(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
                                    clip.value("reversed").toBool()});
@@ -396,6 +397,8 @@ private:
             applyTimelineEdit({"--reverse-clip", "--selected-clip", timeline_->selectedClip()});
         });
         reverseAction_->setObjectName("reverseClip");
+        framingAction_ = edit->addAction(tr("Set clip framing..."), this, [this] { setClipFraming(); });
+        framingAction_->setObjectName("setClipFraming");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -776,6 +779,60 @@ private:
                                                     oldPercent, 5, 10000, 2, &ok);
         if (ok && std::abs(oldPercent - percent) >= 0.005)
             applyTimelineEdit({"--clip-speed", QString::number(percent / 100, 'g', 12), "--selected-clip", id});
+    }
+
+    void setClipFraming() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!framingAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto existing = clip->framing;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Clip framing"));
+        auto *layout = new QFormLayout(&dialog);
+
+        auto *scale = new QDoubleSpinBox;
+        scale->setObjectName("framingScale");
+        scale->setSuffix("%");
+        scale->setDecimals(1);
+        scale->setRange(5, 1000);
+        scale->setValue(existing.value("scale").toDouble(1) * 100);
+        layout->addRow(tr("Scale"), scale);
+        auto *x = new QDoubleSpinBox;
+        auto *y = new QDoubleSpinBox;
+        x->setObjectName("framingX");
+        y->setObjectName("framingY");
+        x->setSuffix(tr(" px"));
+        y->setSuffix(tr(" px"));
+        x->setDecimals(1);
+        y->setDecimals(1);
+        const auto bounds = [=](double percent) {
+            const auto factor = percent / 100;
+            const auto reach = factor > 1.001 ? (factor - 1) / 2 : (1 + factor) / 2;
+            const auto horizontal = reach * frameSize_.width(), vertical = reach * frameSize_.height();
+            x->setRange(-horizontal, horizontal);
+            y->setRange(-vertical, vertical);
+        };
+        bounds(scale->value());
+        x->setValue(existing.value("x").toDouble() * frameSize_.width());
+        y->setValue(existing.value("y").toDouble() * frameSize_.height());
+        connect(scale, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dialog, bounds);
+        layout->addRow(tr("Horizontal position"), x);
+        layout->addRow(tr("Vertical position"), y);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Reset);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [=] {
+            scale->setValue(100);
+            x->setValue(0);
+            y->setValue(0);
+        });
+        layout->addRow(buttons);
+        if (dialog.exec() != QDialog::Accepted) return;
+        applyTimelineEdit({"--clip-framing", QString::number(scale->value() / 100, 'g', 12),
+                           QString::number(x->value() / frameSize_.width(), 'g', 12),
+                           QString::number(y->value() / frameSize_.height(), 'g', 12),
+                           "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -1724,6 +1781,8 @@ private:
         addTitleAction_->setEnabled(saveAsAction_->isEnabled());
         const auto *visual = timeline_->selectedClipOfKind(true);
         editTitleAction_->setEnabled(deleteButton_->isEnabled() && visual && visual->kind == "text");
+        framingAction_->setEnabled(deleteButton_->isEnabled() && visual
+                                   && (visual->kind == "video" || visual->kind == "solid" || visual->kind == "image"));
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -1822,6 +1881,7 @@ private:
     QAction *freezeAction_;
     QAction *speedAction_;
     QAction *reverseAction_;
+    QAction *framingAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

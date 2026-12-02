@@ -456,6 +456,76 @@ def verify_sequence_rounding(room, invocation, tool, melt):
             "A clip shorter than one new output frame was erased or moved")
 
 
+def verify_framing(room, invocation, tool, melt=None):
+    before = room.read_bytes()
+    document = json.loads(before)
+    lower, upper, audio, _ = document["project"]["clips"]
+    command = invocation[:-1]
+
+    def set_framing(source, name, clip, values):
+        target = room.with_name(name + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--selected-clip", clip["id"], "--clip-framing", *values,
+             "--save-copy", str(target)], encoding="utf-8"))
+        return target, plan
+
+    framed, plan = set_framing(room, "framed-video", upper, ("0.5", "0.2", "-0.15"))
+    changed = json.loads(framed.read_text(encoding="utf-8"))["project"]["clips"]
+    framing = dict(scale=0.5, x=0.2, y=-0.15)
+    require(changed == [lower, dict(upper, transform=framing), *document["project"]["clips"][2:]]
+            and plan["focusClip"] == upper["id"] and plan["composite"],
+            "Framing did not preserve the clip and underlying timeline")
+    reset, _ = set_framing(framed, "reset-framing", upper, ("1", "0", "0"))
+    require(json.loads(reset.read_text(encoding="utf-8"))["project"]["clips"] == document["project"]["clips"],
+            "Resetting framing changed the source or left non-default positions")
+    rejected = room.with_name("framing-rejected.room")
+    for clip, values in ((audio, ("0.5", "0", "0")), (upper, ("0.01", "0", "0")), (upper, ("0.5", "nan", "0"))):
+        result = subprocess.run([*invocation, "--selected-clip", clip["id"], "--clip-framing", *values,
+                                 "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode != 0 and not rejected.exists(), "Invalid framing was saved")
+    require(room.read_bytes() == before, "Framing changed the original project")
+
+    if melt is None:
+        return
+
+    def samples(source, name, points, *options):
+        output = room.with_name(name)
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, *options], check=True)
+        pictures = ffmpeg(tool, "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+        offsets = [((frame * HEIGHT + y) * WIDTH + x) * 3 for frame, x, y in points]
+        return [pictures[index:index + 3] for index in offsets]
+
+    inside, left, below = samples(framed, "framed-still.png", ((0, 112, 31), (0, 25, 31), (0, 112, 72)),
+                                  "--frame", "45")
+    verify_pixel(45, inside)
+    verify_pixel(15, left)
+    verify_pixel(15, below)
+    inside, left, below = samples(framed, "framed-marked.mp4", ((7, 112, 31), (7, 25, 31), (7, 112, 72)),
+                                  "--export-range", "34", "52")
+    verify_pixel(45, inside)
+    verify_pixel(15, left)
+    verify_pixel(15, below)
+
+    image = room.parent / "media & clips" / "framing alpha.png"
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=c=green@0.5:s=80x80:d=0.1,format=rgba",
+           "-frames:v", "1", "-threads", "1", str(image))
+    project = document["project"]
+    asset = dict(id=uid("framed still source"), path=str(image), relativePath=image.relative_to(room.parent).as_posix(),
+                 name=image.stem, kind="image", duration=0, hasAudio=False, width=80, height=80, fps=0)
+    project["assets"].append(asset)
+    still = dict(upper, id=uid("framed still"), kind="image", assetID=asset["id"], sourceStart=0,
+                 start=0.5, duration=0.5, linkID=None)
+    project["clips"].append(still)
+    image_source = room.with_name("framing-alpha-source.room")
+    image_source.write_text(json.dumps(document), encoding="utf-8")
+    image_framed, _ = set_framing(image_source, "framing-alpha", still, ("0.6", "-0.15", "0.1"))
+    inside, outside = samples(image_framed, "framing-alpha-frame.png", ((0, 56, 54), (0, 108, 54)),
+                              "--frame", "22")
+    require(60 < inside[0] < 200 and 45 < inside[1] < 125 and inside[2] < 45,
+            f"Framing did not preserve the transparency of a still image: {tuple(inside)}")
+    verify_pixel(15, outside)
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -1913,6 +1983,8 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        verify_framing(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: static clip framing, transparent stills, reset, seek and marked export", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

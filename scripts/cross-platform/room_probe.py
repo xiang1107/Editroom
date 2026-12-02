@@ -133,6 +133,16 @@ def plays_source(clip):
     return clip["kind"] in ("video", "audio") and not clip.get("freeze")
 
 
+def framing_settings(transform):
+    values = transform or {}
+    if any(values.get(key) is not None for key in ("zoom", "xMove", "yMove")):
+        raise ValueError("Animated clip framing is not supported")
+    scale, x, y = (float(values.get(key, default)) for key, default in (("scale", 1), ("x", 0), ("y", 0)))
+    if not all(math.isfinite(value) for value in (scale, x, y)) or not 0.05 <= scale <= 10:
+        raise ValueError("Clip framing needs finite positions and a scale from 5% to 1,000%")
+    return (scale, x, y) if (scale, x, y) != (1, 0, 0) else None
+
+
 def playback_rate(value):
     rate = Fraction(1) if value is None else Fraction(str(value))
     if not Fraction(1, 20) <= rate <= 100:
@@ -143,7 +153,7 @@ def playback_rate(value):
 def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
-    defaults = dict.fromkeys(("grade", "transform", "transitionIn", "ramp",
+    defaults = dict.fromkeys(("grade", "transitionIn", "ramp",
                               "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
                               "voiceIsolation"))
     if clip.get("freeze") and clip["kind"] != "video":
@@ -230,6 +240,8 @@ def load_timeline(room, saved=None):
                      fadeIn=clip.get("fadeIn", 0), fadeOut=clip.get("fadeOut", 0),
                      fadeInCurve=clip.get("fadeInCurve") or "linear",
                      fadeOutCurve=clip.get("fadeOutCurve") or "linear")
+        if clip["kind"] in ("video", "image", "solid"):
+            shown["framing"] = clip.get("transform")
         if clip["kind"] == "text":
             shown["textStyle"] = clip.get("text")
         elif clip["kind"] == "video":
@@ -240,6 +252,9 @@ def load_timeline(room, saved=None):
         if not enabled or start == end:
             continue
         speed = validate_clip(clip, kind)
+        framing = framing_settings(clip.get("transform"))
+        if framing and clip["kind"] not in ("video", "image", "solid"):
+            raise ValueError(f"Clip {clip['id']} cannot use clip framing")
         if kind == "audio" and track.get("duckUnder"):
             raise ValueError(f"Audio track {track['id']} uses ducking")
         solid, still, title = (clip["kind"] == kind for kind in ("solid", "image", "text"))
@@ -271,6 +286,8 @@ def load_timeline(room, saved=None):
             offline_clips.append(dict(name=shown["name"], start=start, end=end))
         else:
             entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
+            if framing:
+                entry["framing"] = framing
             if source_limit is not None:
                 entry["sourceLimit"] = source_limit
             if frozen_frame is not None:
@@ -316,7 +333,7 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
-    composite = any("videoFades" in clip or "generatorLength" in clip
+    composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip
                     for track in active_tracks for clip in track["clips"])
     markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
                     tint=marker.get("tint", "yellow"))
@@ -567,6 +584,22 @@ def clip_gain_copy(room, destination, clip_id, gain):
     saved = read_room(room)
     editable_clip(saved["project"], clip_id, "audio")["gainDB"] = gain
     return write_project_copy(saved, room, destination)
+
+
+def clip_framing_copy(room, destination, clip_id, values):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id)
+    if clip["kind"] not in ("video", "image", "solid"):
+        raise ValueError("Select a video, still image, or solid clip")
+    framing = dict(zip(("scale", "x", "y"), map(float, values)))
+    settings = framing_settings(framing)
+    existing = dict(clip.get("transform") or {})
+    if settings or existing.keys() - framing.keys():
+        clip["transform"] = dict(existing, **framing)
+    else:
+        clip.pop("transform", None)
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
 def clip_fades_copy(room, destination, clip_id, fade_options, kind="audio"):
@@ -1612,6 +1645,28 @@ def image_resource(source, directory, identifier):
     return source
 
 
+def track_geometry(clips, width, height):
+    default = f"0/0:{width}x{height}:100"
+    if not any("framing" in clip for clip in clips):
+        return default
+
+    def origin(position, canvas, extent):
+        reach = (1 + extent / canvas) / 2
+        position = min(reach, max(-reach, position))
+        return round(canvas * (0.5 + position) - extent / 2)
+
+    values = {}
+    for clip in clips:
+        geometry = default
+        if "framing" in clip:
+            scale, x, y = clip["framing"]
+            w, h = max(1, round(width * scale)), max(1, round(height * scale))
+            geometry = f"{origin(x, width, w)}/{origin(y, height, h)}:{w}x{h}:100"
+        values[clip["start"]] = geometry
+        values[clip["end"] - 1] = geometry
+    return ";".join(f"{position}={geometry}" for position, geometry in values.items())
+
+
 def write_mlt(timeline, destination):
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
@@ -1699,7 +1754,7 @@ def write_mlt(timeline, destination):
         elif timeline["composite"]:
             transition = ET.SubElement(tractor, "transition", **duration)
             properties(transition, mlt_service="composite", a_track=0, b_track=number,
-                       geometry=f"0/0:{width}x{height}:100", progressive=1, fill=1,
+                       geometry=track_geometry(track["clips"], width, height), progressive=1, fill=1,
                        halign="centre", valign="middle")
     ET.ElementTree(root).write(destination, encoding="utf-8", xml_declaration=True)
 
@@ -1803,6 +1858,8 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-framing", nargs=3, metavar=("SCALE", "X", "Y"),
+                       help="Set the selected visual clip's scale and normalized position")
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
     edits.add_argument("--audio-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
                        help="Set both fades for the selected audio clip")
@@ -1893,6 +1950,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_framing:
+        operation = "clip-framing"
     if args.clip_gain is not None:
         operation = "clip-gain"
     if args.audio_fades is not None:
@@ -1918,7 +1977,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -1959,6 +2018,8 @@ def main():
             else:
                 raise ValueError("Track state must be on or off")
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
+        elif args.clip_framing:
+            timeline = clip_framing_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_framing)
         elif operation == "clip-gain":
             timeline = clip_gain_copy(room, args.save_copy.resolve(), args.selected_clip, edit_gain(args.clip_gain))
         elif operation == "audio-fades":
