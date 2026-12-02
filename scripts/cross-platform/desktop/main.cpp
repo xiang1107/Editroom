@@ -115,6 +115,7 @@ struct ProjectView {
     QString documentHash;
     QString focusClip;
     QJsonObject sequenceSuggestion;
+    std::optional<bool> captionsVisible;
     std::vector<TimelineTrack> tracks;
     std::vector<TimelineMarker> markers;
     std::vector<MediaEntry> media;
@@ -144,6 +145,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.focusFrame = root.value("focusFrame").toInt(-1);
     project.focusClip = root.value("focusClip").toString();
     project.sequenceSuggestion = root.value("sequenceSuggestion").toObject();
+    if (root.value("captions").isObject())
+        project.captionsVisible = !root.value("captions").toObject().value("hidden").toBool();
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
@@ -473,6 +476,16 @@ private:
         });
         clearMarkerAction_->setObjectName("clearTimelineMarkers");
 
+        auto *captions = menuBar()->addMenu(tr("&Captions"));
+        attachTranscriptAction_ = captions->addAction(tr("Import timed transcript..."), this,
+                                                      [this] { attachTranscript(); });
+        attachTranscriptAction_->setObjectName("attachTranscript");
+        showCaptionsAction_ = captions->addAction(tr("Show captions"), this, [this](bool visible) {
+            applyTimelineEdit({"--captions-visible", visible ? "true" : "false"});
+        });
+        showCaptionsAction_->setObjectName("showCaptions");
+        showCaptionsAction_->setCheckable(true);
+
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
         addAudioTrack_ = tracks->addAction(tr("Add audio track"), this, [this] { addTrack("audio"); });
@@ -798,6 +811,15 @@ private:
         if (const auto *video = timeline_->selectedClipOfKind(true))
             return video->kind == "video" && !video->frozen ? video : nullptr;
         return timeline_->selectedClipOfKind(false);
+    }
+
+    void attachTranscript() {
+        if (!attachTranscriptAction_->isEnabled()) return;
+        const auto id = timeline_->selectedClip();
+        const auto filename = QFileDialog::getOpenFileName(this, tr("Import timed transcript"), {},
+                                                            tr("Timed transcript (*.json)"));
+        if (!filename.isEmpty())
+            applyTimelineEdit({"--attach-transcript", filename, "--selected-clip", id});
     }
 
     void setClipSpeedRamp() {
@@ -2099,6 +2121,7 @@ private:
         const auto revision = applyRevision(project);
         room_ = revision.filename;
         frames_ = project.frames;
+        captionsVisible_ = project.captionsVisible;
         fps_ = project.fps;
         frameSize_ = QSize(project.width, project.height);
         frameRate_ = project.frameRate;
@@ -2449,6 +2472,9 @@ private:
         const auto *source = selectedSourceClip();
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);
         speedRampAction_->setEnabled(speedAction_->isEnabled());
+        attachTranscriptAction_->setEnabled(speedAction_->isEnabled() && (source->kind == "audio" || source->linked));
+        showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
+        showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         reverseAction_->setEnabled(speedAction_->isEnabled());
         reverseAction_->setText(source && source->reversed ? tr("Play clip forward") : tr("Reverse clip"));
         updatePlayheadActions();
@@ -2509,6 +2535,7 @@ private:
     QString room_;
     QString document_;
     QString documentHash_;
+    std::optional<bool> captionsVisible_;
     QString pendingDocument_;
     QStringList pendingImport_;
     QString opening_;
@@ -2572,6 +2599,8 @@ private:
     QAction *freezeAction_;
     QAction *speedAction_;
     QAction *speedRampAction_;
+    QAction *attachTranscriptAction_;
+    QAction *showCaptionsAction_;
     QAction *reverseAction_;
     QAction *framingAction_;
     QAction *zoomAction_;

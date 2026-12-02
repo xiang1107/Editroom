@@ -2,7 +2,7 @@
 
 import argparse
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import colorsys
 from hashlib import sha256
 import json
@@ -853,14 +853,180 @@ def transition_layout(project, neighbors, assets, fps):
     return layout
 
 
+CAPTION_COLORS = {
+    "textColor": dict(r=1, g=1, b=1, a=1),
+    "highlightColor": dict(r=1, g=0.84, b=0.25, a=1),
+    "outlineColor": dict(r=0, g=0, b=0, a=1),
+}
+
+
+def transcript_data(value):
+    if not isinstance(value, dict) or not isinstance(value.get("words"), list):
+        raise ValueError("A transcript must contain a list of timed words")
+    language = value.get("language", "und")
+    if not isinstance(language, str):
+        raise ValueError("The transcript language must be text")
+    words = []
+    for item in value["words"]:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            raise ValueError("Each transcript word needs text and source times")
+        start, end = (float(item[key]) for key in ("start", "end"))
+        if not (0 <= start < end and math.isfinite(end)):
+            raise ValueError("Transcript word times must be finite and in source order")
+        if any(ord(char) < 32 and char not in "\t\r\n" for char in item["text"]):
+            raise ValueError("Transcript words must not contain control characters")
+        text = item["text"].strip()
+        if text:
+            words.append(dict(start=start, end=end, text=text))
+    return dict(language=language, words=sorted(words, key=lambda item: item["start"]))
+
+
+def caption_style(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("Caption style must be an object")
+    style = dict(size=float(raw.get("size", 64)), y=float(raw.get("y", 0.78)),
+                 highlight=raw.get("highlight", True), outline=raw.get("outline", True))
+    if not (28 <= style["size"] <= 140 and 0 <= style["y"] <= 1
+            and all(isinstance(style[key], bool) for key in ("highlight", "outline"))):
+        raise ValueError("Caption size, placement, or visibility options are invalid")
+    for key, default in CAPTION_COLORS.items():
+        color = raw.get(key, default)
+        solid_color(color)
+        style[key] = color
+    return style
+
+
+def fixed_caption_words(clip, words, fixes):
+    source_start, timeline_start, length = (float(clip[key]) for key in ("sourceStart", "start", "duration"))
+    speed = playback_rate(clip.get("speed"))
+    ramp = clip_ramp(clip, speed)
+    source_end = float(clip_source_after(clip, Fraction(str(clip["duration"])), speed))
+    edits = sorted((float(fix["start"]), index, fix) for index, fix in enumerate(fixes))
+    entries = []
+    previous = None
+
+    def timeline_time(source):
+        offset = ramp.span(source_start, source) if ramp else (source - source_start) / float(speed)
+        return timeline_start + min(length, max(0, offset))
+
+    for word in words:
+        a, b = word["start"], word["end"]
+        if not source_start <= (a + b) / 2 < source_end:
+            continue
+        index = bisect_left(edits, (a - 0.0005,))
+        fix = edits[index][2] if index < len(edits) and abs(edits[index][0] - a) < 0.0005 else {}
+        start, end = timeline_time(a), timeline_time(b)
+        if fix.get("merged"):
+            if entries and entries[-1]["lastSource"] == previous:
+                entries[-1].update(end=max(entries[-1]["end"], end), lastSource=a)
+        else:
+            text = fix.get("text", word["text"])
+            if isinstance(text, str) and text.strip() and end > start:
+                entries.append(dict(text=text, source=a, lastSource=a, start=start, end=end))
+        previous = a
+
+    for entry in entries:
+        parts = entry["text"].split()
+        weights = [len(part) + 1 for part in parts]
+        seconds = (entry["end"] - entry["start"]) / sum(weights)
+        at = entry["start"]
+        for part, weight in zip(parts, weights):
+            end = at + seconds * weight
+            yield dict(text=part, source=entry["source"], start=at, end=end)
+            at = end
+
+
+def caption_phrases(run):
+    ends = []
+    size = -1
+    for word in run:
+        size += 1 + len(word["text"])
+        ends.append(size)
+    count = min(len(run), max(1, math.ceil(size / 26), math.ceil((run[-1]["end"] - run[0]["start"]) / 2.6)))
+    first = 0
+    for part in range(1, count):
+        target = size * part / count
+        candidates = [index for index in range(first, len(run) - (count - part))
+                      if run[index]["source"] != run[index + 1]["source"]]
+        if not candidates:
+            break
+        edge = min(candidates, key=lambda index: abs(ends[index] - target)
+                   - (6 if run[index]["text"].endswith(",") else 0)) + 1
+        yield run[first:edge]
+        first = edge
+    yield run[first:]
+
+
+def caption_fixes(project):
+    raw_fixes = project.get("captionFixes") or {}
+    if isinstance(raw_fixes, list):
+        raw_fixes = dict(zip(raw_fixes[::2], raw_fixes[1::2]))
+    return {key.lower(): value for key, value in raw_fixes.items()}
+
+
+def caption_blocks(project, assets):
+    fixes = caption_fixes(project)
+    scripts = {}
+    blocks = []
+    for clip in project["clips"]:
+        if (clip["kind"] != "audio" or not clip.get("captioned") or not plays_source(clip)
+                or clip.get("reversed") or clip.get("reversedFrom")):
+            continue
+        asset_id = (clip.get("assetID") or "").lower()
+        asset = assets.get(asset_id)
+        if asset is None or asset.get("transcript") is None:
+            continue
+        if asset_id not in scripts:
+            scripts[asset_id] = transcript_data(asset["transcript"])["words"]
+        runs = []
+        for word in fixed_caption_words(clip, scripts[asset_id], fixes.get(asset_id, [])):
+            previous = runs[-1][-1] if runs else None
+            if previous and word["start"] - previous["end"] < 0.5 and not previous["text"].endswith((".", "?", "!")):
+                runs[-1].append(word)
+            else:
+                runs.append([word])
+        phrases = [phrase for run in runs for phrase in caption_phrases(run)]
+        clip_end = float(clip["start"]) + float(clip["duration"])
+        starts = [phrase[0]["start"] for phrase in phrases] + [clip_end]
+        for index, words in enumerate(phrases):
+            start, spoken_end = starts[index], words[-1]["end"]
+            end = max(spoken_end, min(starts[index + 1], clip_end, max(spoken_end + 0.25, start + 0.6)))
+            blocks.append(dict(start=start, end=end, words=words))
+    blocks.sort(key=lambda block: block["start"])
+    for block, following in zip(blocks, blocks[1:]):
+        block["end"] = min(block["end"], following["start"])
+    return blocks
+
+
+def caption_segments(project, track, assets, fps):
+    style = caption_style(track.get("style") or {})
+    segments = []
+    for block in caption_blocks(project, assets):
+        words = block["words"]
+        texts = [word["text"] for word in words]
+        if style["highlight"]:
+            starts = [word["start"] for word in words] + [block["end"]]
+            intervals = [(start, stop, index) for index, (start, stop) in enumerate(zip(starts, starts[1:]))]
+        else:
+            intervals = [(block["start"], block["end"], None)]
+        for start, stop, lit in intervals:
+            start, stop = frame(start, fps), frame(min(stop, block["end"]), fps)
+            if start < stop:
+                segments.append(dict(start=start, end=stop, caption=dict(texts=texts, lit=lit, style=style)))
+    return segments
+
+
 def load_timeline(room, saved=None):
     if saved is None:
         saved = read_room(room)
     if saved["version"] != 1:
         raise ValueError(f"Unsupported .room version: {saved['version']}")
     project = saved["project"]
-    if project.get("hdr") or project.get("captions") is not None:
-        raise ValueError("The prototype supports SDR timelines without captions")
+    if project.get("hdr"):
+        raise ValueError("The renderer currently supports SDR timelines")
+    captions = project.get("captions")
+    if captions is not None and (not isinstance(captions, dict) or not isinstance(captions.get("hidden", False), bool)):
+        raise ValueError("Caption track must have a valid visibility setting")
     fps = Fraction(str(project["fps"])).limit_denominator(1001)
     width, height = project["width"], project["height"]
     if fps <= 0 or any(type(size) is not int or size <= 0 or size % 2 for size in (width, height)):
@@ -1090,6 +1256,7 @@ def load_timeline(room, saved=None):
         points["inPoint"], points["outPoint"] = points["outPoint"], points["inPoint"]
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
+    segments = caption_segments(project, captions, assets, fps) if captions is not None and not captions.get("hidden") else []
     composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip or "wipe" in clip
                     or "greenScreen" in clip or "mask" in clip or "dropShadow" in clip
                     for track in active_tracks for clip in track["clips"])
@@ -1097,7 +1264,7 @@ def load_timeline(room, saved=None):
                     tint=marker.get("tint", "yellow"))
                for marker in sorted(project.get("markers") or [], key=lambda marker: marker["time"])]
     return dict(width=width, height=height, fps=str(fps), frames=length, tracks=active_tracks, markers=markers,
-                composite=composite,
+                composite=composite, captions=captions, captionSegments=segments,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
                 offlineClips=offline_clips, **points)
 
@@ -1882,6 +2049,33 @@ def clipboard_assets(project, source, clips, folder):
     return assets
 
 
+def paste_captions(source, project, originals, copies):
+    pairs = [(before, after) for before, after in zip(originals, copies)
+             if before.get("captioned") and before["kind"] == "audio"]
+    if source.get("captions") is None or not pairs:
+        return
+    if project.get("captions") is None:
+        project["captions"] = source["captions"]
+    source_assets = {asset["id"].lower(): asset for asset in source["assets"]}
+    target_assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    fixes = caption_fixes(project)
+    source_fixes = caption_fixes(source)
+    changed = False
+    for before, after in pairs:
+        old, new = before["assetID"].lower(), after["assetID"].lower()
+        transcript = source_assets[old].get("transcript")
+        if transcript is not None and target_assets[new].get("transcript") is None:
+            target_assets[new]["transcript"] = transcript
+        if old in source_fixes and new not in fixes and target_assets[new].get("transcript") == transcript:
+            fixes[new] = source_fixes[old]
+            changed = True
+    if changed:
+        if isinstance(project.get("captionFixes"), dict):
+            project["captionFixes"] = fixes
+        else:
+            project["captionFixes"] = [item for pair in fixes.items() for item in pair]
+
+
 def paste_copy(room, destination, source_room, selected_clip, position, same_project):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -1907,6 +2101,7 @@ def paste_copy(room, destination, source_room, selected_clip, position, same_pro
         if clip.get("reversedFrom"):
             previous = clip["reversedFrom"]
             clip["reversedFrom"] = dict(previous, assetID=assets[previous["assetID"].lower()])
+    paste_captions(source, project, originals, copies)
     overwrite_clips(project, copies)
     project["settingsLocked"] = True
     focus = next(copy["id"] for clip, copy in zip(originals, copies) if clip["id"].lower() == selected_clip.lower())
@@ -2347,6 +2542,85 @@ def title_producer(root, identifier, style, length, width, height):
     return title
 
 
+def attach_transcript_copy(room, destination, selected_clip, path):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    group = selected_group(project, selected_clip)
+    selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
+    targets = [selected] if selected["kind"] == "audio" else [clip for clip in group if clip["kind"] == "audio"]
+    if len(targets) != 1 or not plays_source(targets[0]):
+        raise ValueError("Select a moving audio clip or a video with one linked audio clip")
+    target = targets[0]
+    asset = next(item for item in project["assets"] if item["id"].lower() == target["assetID"].lower())
+    with path.open(encoding="utf-8-sig") as transcript:
+        data = transcript_data(json.load(transcript))
+    if not data["words"]:
+        raise ValueError("The transcript has no timed words")
+    asset["transcript"] = data
+    target["captioned"] = True
+    if project.get("captions") is None:
+        project["captions"] = dict(hidden=False, style={})
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+
+
+def caption_visibility_copy(room, destination, visible):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    track = saved["project"].get("captions")
+    if not isinstance(track, dict):
+        raise ValueError("This project has no caption track")
+    track["hidden"] = not visible
+    return write_project_copy(saved, room, destination)
+
+
+def ass_color(color):
+    red, green, blue, alpha = (round(255 * float(color[key])) for key in "rgba")
+    return f"{255 - alpha:02X}", f"{blue:02X}{green:02X}{red:02X}"
+
+
+def ass_timestamp(position, fps):
+    centiseconds = int(position * 100 / fps)
+    minutes, remainder = divmod(centiseconds, 6000)
+    hours, minutes = divmod(minutes, 60)
+    seconds, centiseconds = divmod(remainder, 100)
+    return f"{hours}:{minutes:02}:{seconds:02}.{centiseconds:02}"
+
+
+def ass_text(text):
+    return text.replace("\\", "\\\u2060").replace("{", "\\{").replace("}", "\\}")
+
+
+def write_captions(path, segments, width, height, fps):
+    style = segments[0]["caption"]["style"]
+    size = max(1, round(style["size"] * min(width, height) / 1080))
+    border = max(1, round(size * 0.16)) if style["outline"] else 0
+    margin = round(width * 0.07)
+    x = round(width / 2)
+    y = round(max(size * 0.7, min(height - size * 0.7, height * style["y"])))
+    outline_alpha, outline_rgb = ass_color(style["outlineColor"])
+    rows = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {width}", f"PlayResY: {height}",
+        "WrapStyle: 0", "YCbCr Matrix: TV.709", "", "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Caption,Arial,{size},&H00FFFFFF,&H00FFFFFF,&H{outline_alpha}{outline_rgb},&H00000000,"
+        f"-1,0,0,0,100,100,0,0,1,{border},0,5,{margin},{margin},0,1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    colors = {key: ass_color(style[key]) for key in ("textColor", "highlightColor")}
+    for segment in segments:
+        caption = segment["caption"]
+        words = [rf"{{\pos({x},{y})}}"]
+        for index, word in enumerate(caption["texts"]):
+            alpha, rgb = colors["highlightColor" if index == caption["lit"] else "textColor"]
+            words.append(rf"{{\1c&H{rgb}&\1a&H{alpha}&}}{ass_text(word)}")
+        start, end = (ass_timestamp(segment[key], fps) for key in ("start", "end"))
+        rows.append(f"Dialogue: 0,{start},{end},Caption,,0,0,0,,{words[0]}{' '.join(words[1:])}")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
 def add_solid_copy(room, destination, position, length_seconds, color_text):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -2764,7 +3038,7 @@ def shadow_lanes(tracks):
         yield track
 
 
-def write_mlt(timeline, destination):
+def write_mlt(timeline, destination, *, draw_captions=True):
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
     aspect = Fraction(width, height)
@@ -2892,6 +3166,12 @@ def write_mlt(timeline, destination):
                     wipe_mask = destination.parent / "wipe.pgm"
                     wipe_gradient(wipe_mask, width)
                 properties(transition, luma=wipe_mask.as_posix(), softness=0)
+    if draw_captions and timeline["captionSegments"]:
+        subtitle_file = destination.parent / "captions.ass"
+        write_captions(subtitle_file, timeline["captionSegments"], width, height, fps)
+        caption_filter = ET.SubElement(tractor, "filter", **duration)
+        properties(caption_filter, mlt_service="avfilter.ass", position="filter",
+                   **{"av.filename": subtitle_file.as_posix()})
     ET.ElementTree(root).write(destination, encoding="utf-8", xml_declaration=True)
 
 
@@ -2915,7 +3195,9 @@ def timeline_range(timeline, start, end):
         if clips:
             tracks.append(dict(track, clips=clips))
     missing = [clip for clip in timeline["offlineClips"] if clip["start"] < end and clip["end"] > start]
-    return dict(timeline, frames=end - start, tracks=tracks, offlineClips=missing)
+    captions = [dict(segment, start=max(segment["start"], start) - start, end=min(segment["end"], end) - start)
+                for segment in timeline["captionSegments"] if segment["start"] < end and segment["end"] > start]
+    return dict(timeline, frames=end - start, tracks=tracks, offlineClips=missing, captionSegments=captions)
 
 
 def playback_profile(timeline):
@@ -2940,7 +3222,7 @@ def mlt_environment(melt):
     return environment
 
 
-def require_alpha_filters(melt, environment, required):
+def require_filters(melt, environment, required):
     filters = subprocess.run([melt, "-query", "filters"], env=environment, check=True,
                              capture_output=True, text=True, encoding="utf-8", errors="replace")
     available = (filters.stdout + filters.stderr).splitlines()
@@ -2977,22 +3259,25 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
     with TemporaryDirectory(prefix="editroom-", dir=output.parent) as working:
         xml = Path(working) / "timeline.mlt"
         result = Path(working) / ("render" + output.suffix.lower())
-        write_mlt(timeline, xml)
+        draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"])
+        write_mlt(timeline, xml, draw_captions=draw_captions)
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
         environment = mlt_environment(melt)
         clips = [clip for track in timeline["tracks"] for clip in track["clips"]]
         needs_alpha = any("greenScreen" in clip or "mask" in clip or "dropShadow" in clip for clip in clips)
+        required = ["avfilter.ass"] if draw_captions else []
         if needs_alpha:
             environment = dict(environment or os.environ, QT_QPA_PLATFORM="offscreen")
             if sys.platform.startswith("linux"):
                 # Older MLT validates the presence of DISPLAY even with Qt offscreen.
                 environment.setdefault("DISPLAY", "")
-            required = ["avfilter.geq", "qtblend"]
+            required.extend(("avfilter.geq", "qtblend"))
             if any(clip["dropShadow"][2] for clip in clips if "dropShadow" in clip):
                 required.append("avfilter.gblur")
-            require_alpha_filters(melt, environment, required)
+        if required:
+            require_filters(melt, environment, required)
         subprocess.run(command, cwd=working, env=environment, check=True)
         if not result.is_file() or result.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
@@ -3029,6 +3314,8 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--attach-transcript", type=Path, help="Attach timed transcript JSON to selected audio")
+    edits.add_argument("--captions-visible", choices=("true", "false"), help="Set caption track visibility")
     edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
     edits.add_argument("--clip-drop-shadow", metavar="JSON", help="Set a visual clip shadow")
     edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
@@ -3133,6 +3420,10 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.attach_transcript is not None:
+        operation = "attach-transcript"
+    if args.captions_visible is not None:
+        operation = "captions-visible"
     if args.speed_ramp is not None:
         operation = "speed-ramp"
     if args.clip_drop_shadow is not None:
@@ -3174,13 +3465,13 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap", "captions-visible"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -3281,6 +3572,11 @@ def main():
             timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed)
         elif operation == "speed-ramp":
             timeline = speed_ramp_copy(room, args.save_copy.resolve(), args.selected_clip, args.speed_ramp)
+        elif operation == "attach-transcript":
+            timeline = attach_transcript_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                              args.attach_transcript.resolve())
+        elif operation == "captions-visible":
+            timeline = caption_visibility_copy(room, args.save_copy.resolve(), args.captions_visible == "true")
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)

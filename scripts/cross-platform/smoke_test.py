@@ -1506,6 +1506,105 @@ def verify_speed_ramp(room, invocation, tool, melt=None):
                 f"Variable speed changed the 440 Hz source pitch near sample {start}: {count * 10} Hz")
 
 
+def verify_captions(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    original = room.read_bytes()
+    document = json.loads(original)
+    video, audio = document["project"]["clips"][1:3]
+    source = room.with_name("caption-source.room")
+    width, height = 320, 180
+    document["project"].update(width=width, height=height)
+    source.write_text(json.dumps(document), encoding="utf-8")
+    script = dict(language="en-US", words=[dict(start=0.12, end=0.36, text="FIRST"),
+                                           dict(start=0.46, end=0.71, text="<SECOND>")])
+    transcript = room.with_name("timed caption transcript.json")
+    transcript.write_text(json.dumps(script), encoding="utf-8")
+
+    def update(source, label, *options):
+        output = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output([*command, str(source), *options, "--save-copy", str(output)],
+                                                  encoding="utf-8"))
+        return output, plan
+
+    def segments(plan):
+        return plan["captionSegments"]
+
+    captioned, plan = update(source, "captions-imported", "--attach-transcript", str(transcript),
+                             "--selected-clip", video["id"])
+    saved = json.loads(captioned.read_text(encoding="utf-8"))["project"]
+    narrating = next(asset for asset in saved["assets"] if asset["id"] == audio["assetID"])
+    require(narrating["transcript"] == script and saved["clips"][2]["captioned"] is True
+            and plan["focusClip"] == video["id"], "The timed transcript did not attach to the linked audio")
+    shown = segments(plan)
+    require([(clip["start"], clip["end"], clip["caption"]["lit"]) for clip in shown]
+            == [(19, 29, 0), (29, 44, 1)], "Word highlights did not follow the source audio timing")
+
+    hidden, hidden_plan = update(captioned, "captions-hidden", "--captions-visible", "false")
+    require(hidden_plan["captions"]["hidden"] is True and not segments(hidden_plan),
+            "Hiding captions left them in the render plan")
+    visible, visible_plan = update(hidden, "captions-visible", "--captions-visible", "true")
+    require(segments(visible_plan) == shown, "Showing captions failed to restore the word timing")
+    _, moved_plan = update(captioned, "captions-moved", "--move-to", "6", "--selected-clip", audio["id"])
+    require(segments(moved_plan)[0]["start"] == 10, "Moving linked audio did not move its captions")
+    _, trimmed_plan = update(captioned, "captions-trimmed", "--trim-head", "27", "--selected-clip", audio["id"])
+    require(all(clip["caption"]["texts"] == ["<SECOND>"] for clip in segments(trimmed_plan))
+            and len(segments(trimmed_plan)) == 1, "Head trim retained the earlier transcript word")
+
+    saved["captionFixes"] = [audio["assetID"], [dict(start=0.12, text="Hello world"),
+                                              dict(start=0.46, text="", merged=True)]]
+    fixed = room.with_name("captions-fixed.room")
+    fixed.write_text(json.dumps(dict(document, project=saved)), encoding="utf-8")
+    fix_plan = json.loads(subprocess.check_output([*command, str(fixed)], encoding="utf-8"))
+    require([clip["caption"]["texts"] for clip in segments(fix_plan)] == [["Hello", "world"]] * 2,
+            "Mac-style caption corrections and merged words were not applied")
+    blank = room.with_name("caption-blank.room")
+    subprocess.run([*command, str(blank), "--new"], check=True, capture_output=True)
+    _, paste_plan = update(blank, "captions-pasted", "--paste-clips", "0", str(fixed), audio["id"], "other")
+    require(segments(paste_plan) and segments(paste_plan)[0]["caption"]["texts"] == ["Hello", "world"],
+            "Cross-project paste dropped the transcript or edited words")
+    broken = room.with_name("invalid transcript.json")
+    broken.write_text(json.dumps(dict(words=[dict(start=0, end=-1, text="wrong")])), encoding="utf-8")
+    rejected = room.with_name("caption-rejected.room")
+    error = subprocess.run([*invocation, "--attach-transcript", str(broken), "--selected-clip",
+                            audio["id"], "--save-copy", str(rejected)], capture_output=True)
+    require(error.returncode and not rejected.exists() and room.read_bytes() == original,
+            "Invalid timed words were saved or the original project changed")
+
+    if melt is None:
+        return
+
+    def coordinates(data):
+        golden, white = [], []
+        for index, (r, g, b) in enumerate(struct.iter_unpack("BBB", data)):
+            if r > 145 and g > 110 and b < 130:
+                golden.append(index % width)
+            if min(r, g, b) > 150:
+                white.append(index % width)
+        return golden, white
+
+    def sample(source, label, position):
+        output = room.with_name(label + ".png")
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, "--frame", str(position)],
+                       check=True)
+        return coordinates(ffmpeg(tool, "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-"))
+
+    gold1, white1 = sample(captioned, "caption-first-word", 25)
+    gold2, white2 = sample(visible, "caption-second-word", 33)
+    require(min(len(gold1), len(white1), len(gold2), len(white2)) > 7
+            and sum(gold1) / len(gold1) + 10 < sum(gold2) / len(gold2),
+            "The current word did not highlight while the other word remained readable")
+    require(sample(hidden, "caption-hidden-frame", 25) == ([], []), "Hidden caption text appeared in the preview")
+    marked = room.with_name("captions-marked.mp4")
+    subprocess.run([*command, str(captioned), "--render", str(marked), "--melt", melt, "--export-range", "23", "35"],
+                   check=True)
+    pixels = ffmpeg(tool, "-i", str(marked), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+    frame_bytes = width * height * 3
+    first = coordinates(pixels[:frame_bytes])[0]
+    last = coordinates(pixels[-frame_bytes:])[0]
+    require(len(pixels) == 12 * frame_bytes and first and last
+            and sum(first) / len(first) < sum(last) / len(last), "Marked video export lost word highlighting")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2993,6 +3092,8 @@ def main():
         print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
         verify_speed_ramp(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
+        verify_captions(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: timed transcript captions, highlights, linked trims, corrections and marked export", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
