@@ -1080,6 +1080,68 @@ def verify_custom_lut(room, invocation, tool, melt=None):
             "A missing LUT blocked or changed the original image")
 
 
+def verify_hue_saturation(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    original = room.read_bytes()
+    clips = json.loads(original)["project"]["clips"]
+    video, audio = clips[0], clips[2]
+    adjustments = dict(on=True, shifts={"reds": dict(hue=120, saturation=0, lightness=0)})
+
+    def update(source, label, target, effect):
+        destination = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--clip-hue-saturation", json.dumps(effect), "--selected-clip", target["id"],
+             "--save-copy", str(destination)], encoding="utf-8"))
+        require(plan["focusClip"] == target["id"], "Hue/Saturation changed the selected clip")
+        return destination
+
+    colored = update(room, "hue-red-to-green", video, adjustments)
+    require(json.loads(colored.read_text(encoding="utf-8"))["project"]["clips"]
+            == [dict(video, hueSaturation=adjustments), *clips[1:]], "Hue/Saturation changed other clip settings")
+    disabled = update(colored, "hue-disabled", video, dict(adjustments, on=False))
+    removed = update(disabled, "hue-removed", video, None)
+    require("hueSaturation" not in json.loads(removed.read_text(encoding="utf-8"))["project"]["clips"][0],
+            "Removing Hue/Saturation left its settings active")
+    rejected = room.with_name("hue-rejected.room")
+    for target, effect in ((audio, adjustments), (video, dict(shifts={"red": dict(hue=120)})),
+                           (video, dict(shifts={"reds": dict(saturation=101)}))):
+        result = subprocess.run([*invocation, "--clip-hue-saturation", json.dumps(effect), "--selected-clip",
+                                 target["id"], "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "An invalid Hue/Saturation edit was saved")
+    require(room.read_bytes() == original, "Hue/Saturation changed the original project")
+
+    if melt is None:
+        return
+
+    def sample(source, label, at="22", sampling="scale=1:1"):
+        output = room.with_name(label + ".png")
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, "--frame", at], check=True)
+        return ffmpeg(tool, "-i", str(output), "-vf", sampling, "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+
+    original_red = sample(room, "hue-original")
+    shifted = sample(colored, "hue-shifted")
+    require(shifted[1] > 205 and max(shifted[0], shifted[2]) < 25, "The Reds hue shift did not produce green")
+    require(sample(disabled, "hue-bypass") == original_red and sample(removed, "hue-clear") == original_red,
+            "Bypassing and removing Hue/Saturation did not restore the original")
+    require(sample(colored, "hue-blue-unchanged", "40") == sample(room, "hue-blue-reference", "40"),
+            "Shifting Reds affected a blue clip")
+
+    grade_before = room.with_name("hue-with-grade.room")
+    subprocess.run([*command, str(colored), "--clip-grade", '{"saturation":-100}', "--selected-clip", video["id"],
+                    "--save-copy", str(grade_before)], capture_output=True, check=True)
+    gray = sample(grade_before, "hue-grade-first")
+    require(max(gray) - min(gray) <= 5, "Hue/Saturation ran ahead of the clip grade")
+
+    alpha_source = room.with_name("framing-alpha-source.room")
+    still = json.loads(alpha_source.read_text(encoding="utf-8"))["project"]["clips"][-1]
+    alpha = update(alpha_source, "hue-green-to-blue", still,
+                   dict(shifts={"greens": dict(hue=120, lightness=25)}))
+    mixed = sample(alpha, "hue-alpha", sampling="crop=2:2:80:44,scale=1:1")
+    require(70 < mixed[0] < 200 and mixed[2] > 95 and mixed[1] < 55,
+            f"Hue/Saturation changed the still's alpha or failed to rotate its hue: {tuple(mixed)}")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2555,6 +2617,8 @@ def main():
         print("PASS: portable built-in looks, legacy Faded, intensity and correction order", flush=True)
         verify_custom_lut(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: custom LUT parsing, interpolation, intensity, move, Save As, paste and offline fallback", flush=True)
+        verify_hue_saturation(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: clip Hue/Saturation ranges, bypass, grade order and still alpha", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

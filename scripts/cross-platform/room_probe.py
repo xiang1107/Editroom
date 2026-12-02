@@ -362,9 +362,7 @@ def builtin_look(rgb, name):
     raise ValueError("Unknown built-in look")
 
 
-def write_grade_cube(path, settings):
-    user, look, intensity = settings
-    external = read_cube(Path(look)) if look and look not in BUILTIN_LOOKS else None
+def write_cube(path, transform):
     size = 32
     samples = [value / (size - 1) for value in range(size)]
     with path.open("w", encoding="ascii", newline="\n") as lut:
@@ -372,12 +370,64 @@ def write_grade_cube(path, settings):
         for blue in samples:
             for green in samples:
                 for red in samples:
-                    rgb = (red, green, blue)
-                    if look:
-                        styled = sample_cube(rgb, *external) if external else builtin_look(rgb, look)
-                        rgb = tuple(source + (target - source) * intensity for source, target in zip(rgb, styled))
-                    graded = tuple(unit(value) for value in grade_color(rgb, user))
-                    lut.write("{:.8f} {:.8f} {:.8f}\n".format(*graded))
+                    rgb = transform((red, green, blue))
+                    lut.write("{:.8f} {:.8f} {:.8f}\n".format(*rgb))
+
+
+def write_grade_cube(path, settings):
+    user, look, intensity = settings
+    external = read_cube(Path(look)) if look and look not in BUILTIN_LOOKS else None
+
+    def transform(rgb):
+        if look:
+            styled = sample_cube(rgb, *external) if external else builtin_look(rgb, look)
+            rgb = tuple(source + (target - source) * intensity for source, target in zip(rgb, styled))
+        return tuple(unit(value) for value in grade_color(rgb, user))
+
+    write_cube(path, transform)
+
+
+HUE_CENTERS = dict(master=None, reds=0, yellows=60, greens=120, cyans=180, blues=240, magentas=300)
+HUE_LIMITS = dict(hue=180, saturation=100, lightness=100)
+
+
+def hue_saturation_settings(effect):
+    if effect is None:
+        return ()
+    if not isinstance(effect, dict) or not isinstance(effect.get("on", True), bool):
+        raise ValueError("Hue/Saturation must be an object with a valid enable setting")
+    shifts = effect.get("shifts", {})
+    if not isinstance(shifts, dict) or shifts.keys() - HUE_CENTERS.keys():
+        raise ValueError("Choose a supported Hue/Saturation range")
+    settings = []
+    for name, shift in shifts.items():
+        if not isinstance(shift, dict):
+            raise ValueError("Hue/Saturation shifts must be objects")
+        values = tuple(float(shift.get(key, 0)) for key in HUE_LIMITS)
+        if not all(-limit <= value <= limit for value, limit in zip(values, HUE_LIMITS.values())):
+            raise ValueError("Hue/Saturation shifts must be within their supported ranges")
+        if any(values):
+            hue, saturation, lightness = values
+            settings.append((HUE_CENTERS[name], hue, saturation / 100, lightness / 100))
+    return tuple(settings) if effect.get("on", True) else ()
+
+
+def apply_hue_saturation(rgb, settings):
+    hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
+    position = hue * 360
+    dh = ds = dl = 0
+    for center, shift, sat, light in settings:
+        weight = 1
+        if center is not None:
+            distance = abs((position - center + 180) % 360 - 180)
+            weight = unit((45 - distance) / 30)
+        dh += weight * shift
+        ds += weight * sat
+        dl += weight * light
+    ds, dl = max(-1, min(1, ds)), max(-1, min(1, dl))
+    saturation += ds * (saturation if ds < 0 else 1 - saturation)
+    lightness += dl * (lightness if dl < 0 else 1 - lightness)
+    return colorsys.hls_to_rgb((hue + dh / 360) % 1, unit(lightness), unit(saturation))
 
 
 FRAMING_MOTIONS = ("zoom", "xMove", "yMove")
@@ -437,7 +487,7 @@ def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("ramp",
-                              "mask", "greenScreen", "dropShadow", "hueSaturation", "levels",
+                              "mask", "greenScreen", "dropShadow", "levels",
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
     if transition is not None:
@@ -655,6 +705,7 @@ def load_timeline(room, saved=None):
                 shown["canMatchSequence"] = (matched[:2] != (width, height) or abs(float(matched[2] - fps)) >= 0.001)
         if kind == "video":
             shown["grade"] = clip.get("grade")
+            shown["hueSaturation"] = clip.get("hueSaturation")
             shown["transition"] = clip.get("transitionIn")
             shown["canTransition"] = clip["id"] in neighbors
         display_tracks[track_id]["clips"].append(shown)
@@ -662,6 +713,8 @@ def load_timeline(room, saved=None):
             continue
         speed = validate_clip(clip, kind)
         grade = grade_settings(clip.get("grade"), room.parent)
+        hue_saturation = (hue_saturation_settings(clip.get("hueSaturation"))
+                          if clip["kind"] in ("video", "image") else ())
         if grade and kind != "video":
             raise ValueError(f"Clip {clip['id']} cannot use a color grade")
         transform = clip.get("transform") or {}
@@ -718,6 +771,8 @@ def load_timeline(room, saved=None):
                 entry["framingOffset"] = -lead
             if grade:
                 entry["grade"] = grade
+            if hue_saturation:
+                entry["hueSaturation"] = hue_saturation
             if framing:
                 entry["framing"] = framing
             entry.update(motions)
@@ -1093,6 +1148,21 @@ def clip_grade_copy(room, destination, clip_id, value):
             read_cube(location)
     grade_settings(grade, room.parent)
     clip["grade"] = grade
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
+
+
+def clip_hue_saturation_copy(room, destination, clip_id, value):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id, "video")
+    if clip["kind"] not in ("video", "image"):
+        raise ValueError("Hue/Saturation needs a video or image clip")
+    effect = json.loads(value)
+    hue_saturation_settings(effect)
+    if effect is None:
+        clip.pop("hueSaturation", None)
+    else:
+        clip["hueSaturation"] = effect
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
@@ -2359,6 +2429,7 @@ def write_mlt(timeline, destination):
     tracks = list(playback_lanes(timeline["tracks"]))
     wipe_mask = None
     grades = {}
+    adjustments = {}
     root = ET.Element("mlt", producer="timeline")
     ET.SubElement(root, "profile", width=str(width), height=str(height), progressive="1",
                   frame_rate_num=str(fps.numerator), frame_rate_den=str(fps.denominator),
@@ -2409,6 +2480,15 @@ def write_mlt(timeline, destination):
                 effect = ET.SubElement(chain, "filter")
                 properties(effect, mlt_service="avfilter.lut3d",
                            **{"av.file": grades[settings].as_posix(), "av.interp": "trilinear"})
+            if "hueSaturation" in clip:
+                settings = clip["hueSaturation"]
+                if settings not in adjustments:
+                    table = destination.parent / f"adjust-{len(adjustments)}.cube"
+                    write_cube(table, lambda rgb: apply_hue_saturation(rgb, settings))
+                    adjustments[settings] = table
+                effect = ET.SubElement(chain, "filter")
+                properties(effect, mlt_service="avfilter.lut3d",
+                           **{"av.file": adjustments[settings].as_posix(), "av.interp": "trilinear"})
             options = audio_volume_options(clip)
             if options:
                 volume = ET.SubElement(chain, "filter")
@@ -2558,6 +2638,7 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-hue-saturation", metavar="JSON", help="Set Hue/Saturation on video or images")
     edits.add_argument("--clip-grade", metavar="JSON", help="Set color adjustments on a visual clip")
     edits.add_argument("--clip-transition", nargs=2, metavar=("KIND", "SECONDS"),
                        help="Set a transition into the selected clip (dipToBlack, dissolve, wipe, or none)")
@@ -2656,6 +2737,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_hue_saturation is not None:
+        operation = "clip-hue-saturation"
     if args.clip_grade is not None:
         operation = "clip-grade"
     if args.clip_transition:
@@ -2691,7 +2774,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -2734,6 +2817,8 @@ def main():
             timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
         elif operation == "clip-grade":
             timeline = clip_grade_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_grade)
+        elif operation == "clip-hue-saturation":
+            timeline = clip_hue_saturation_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_hue_saturation)
         elif operation == "clip-transition":
             timeline = clip_transition_copy(room, args.save_copy.resolve(), args.selected_clip, *args.clip_transition)
         elif operation == "clip-axis":

@@ -21,6 +21,7 @@
 #include <QFormLayout>
 #include <QFontComboBox>
 #include <QHBoxLayout>
+#include <QGridLayout>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -170,6 +171,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("kind").toString(), clip.value("textStyle").toObject(),
                                    clip.value("framing").toObject(), clip.value("transition").toObject(),
                                    clip.value("grade").toObject(),
+                                   clip.value("hueSaturation").toObject(),
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
@@ -411,6 +413,8 @@ private:
         transitionAction_->setObjectName("setClipTransition");
         gradeAction_ = edit->addAction(tr("Color grade..."), this, [this] { setClipGrade(); });
         gradeAction_->setObjectName("setClipGrade");
+        hueSaturationAction_ = edit->addAction(tr("Hue/Saturation..."), this, [this] { setClipHueSaturation(); });
+        hueSaturationAction_->setObjectName("setClipHueSaturation");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -1122,6 +1126,74 @@ private:
         for (const auto &field : numbers) values[field.first] = field.second->value();
         const auto json = QString::fromUtf8(QJsonDocument(values).toJson(QJsonDocument::Compact));
         applyTimelineEdit({"--clip-grade", json, "--selected-clip", id});
+    }
+
+    void setClipHueSaturation() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!hueSaturationAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        const auto existing = clip->hueSaturation;
+        const auto shifts = existing.value("shifts").toObject();
+
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Hue/Saturation"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable Hue/Saturation"));
+        enabled->setObjectName("hueSaturationEnabled");
+        enabled->setChecked(existing.value("on").toBool(true));
+        layout->addWidget(enabled);
+        auto *fields = new QGridLayout;
+        layout->addLayout(fields);
+        const QStringList keys{"hue", "saturation", "lightness"};
+        const QStringList labels{tr("Hue"), tr("Saturation"), tr("Lightness")};
+        const QStringList ranges{"master", "reds", "yellows", "greens", "cyans", "blues", "magentas"};
+        const QStringList names{tr("Master"), tr("Reds"), tr("Yellows"), tr("Greens"), tr("Cyans"),
+                                tr("Blues"), tr("Magentas")};
+        std::vector<std::vector<QDoubleSpinBox *>> inputs;
+        for (int column = 0; column < keys.size(); ++column)
+            fields->addWidget(new QLabel(labels[column]), 0, column + 1);
+        for (int row = 0; row < ranges.size(); ++row) {
+            fields->addWidget(new QLabel(names[row]), row + 1, 0);
+            const auto shift = shifts.value(ranges[row]).toObject();
+            auto &controls = inputs.emplace_back();
+            for (int column = 0; column < keys.size(); ++column) {
+                auto *field = new QDoubleSpinBox;
+                const auto limit = column == 0 ? 180 : 100;
+                field->setRange(-limit, limit);
+                field->setDecimals(1);
+                field->setSuffix(column == 0 ? tr("°") : tr("%"));
+                field->setValue(shift.value(keys[column]).toDouble());
+                field->setAccessibleName(tr("%1 %2").arg(names[row], labels[column]));
+                field->setObjectName(QStringLiteral("hueSaturation-") + ranges[row] + "-" + keys[column]);
+                fields->addWidget(field, row + 1, column + 1);
+                controls.push_back(field);
+            }
+        }
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addWidget(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            for (const auto &row : inputs)
+                for (auto *field : row) field->setValue(0);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        QJsonObject values;
+        for (int row = 0; row < ranges.size(); ++row) {
+            QJsonObject shift;
+            bool adjusted = false;
+            for (int column = 0; column < keys.size(); ++column) {
+                const auto value = inputs[row][column]->value();
+                shift[keys[column]] = value;
+                adjusted = adjusted || value != 0;
+            }
+            if (adjusted) values[ranges[row]] = shift;
+        }
+        const QJsonObject effect{{"on", enabled->isChecked()}, {"shifts", values}};
+        const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-hue-saturation", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -2078,6 +2150,8 @@ private:
         transitionAction_->setEnabled(deleteButton_->isEnabled() && visual
                                       && (visual->canTransition || !visual->transition.isEmpty()));
         gradeAction_->setEnabled(deleteButton_->isEnabled() && visual);
+        hueSaturationAction_->setEnabled(gradeAction_->isEnabled()
+                                         && (visual->kind == "video" || visual->kind == "image"));
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -2182,6 +2256,7 @@ private:
     QAction *yMoveAction_;
     QAction *transitionAction_;
     QAction *gradeAction_;
+    QAction *hueSaturationAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;
