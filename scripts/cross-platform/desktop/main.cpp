@@ -174,6 +174,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("hueSaturation").toObject(),
                                    clip.value("levels").toObject(),
                                    clip.value("greenScreen").toObject(),
+                                   clip.value("mask").toObject(),
                                    clip.value("canTransition").toBool(),
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
@@ -421,6 +422,8 @@ private:
         levelsAction_->setObjectName("setClipLevels");
         greenScreenAction_ = edit->addAction(tr("Green screen..."), this, [this] { setClipGreenScreen(); });
         greenScreenAction_->setObjectName("setClipGreenScreen");
+        maskAction_ = edit->addAction(tr("Mask..."), this, [this] { setClipMask(); });
+        maskAction_->setObjectName("setClipMask");
         closeGapsAction_ = edit->addAction(tr("Close all gaps"), this, [this] {
             QStringList edit{"--close-all-gaps"};
             const auto selected = timeline_->selectedClip();
@@ -1305,6 +1308,68 @@ private:
                                  {"threshold", threshold->value()}, {"feather", feather->value()}};
         const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
         applyTimelineEdit({"--clip-green-screen", json, "--selected-clip", id});
+    }
+
+    void setClipMask() {
+        const auto *clip = timeline_->selectedClipOfKind(true);
+        if (!maskAction_->isEnabled() || !clip) return;
+        const auto id = clip->id;
+        auto effect = clip->mask;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Mask"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Enable mask"));
+        enabled->setObjectName("maskEnabled");
+        enabled->setChecked(effect.value("on").toBool(true));
+        layout->addRow(enabled);
+        auto *region = new QComboBox;
+        region->setObjectName("maskRegion");
+        region->addItems({tr("Inside the mask"), tr("Outside the mask")});
+        region->setCurrentIndex(effect.value("keepOutside").toBool() ? 1 : 0);
+        layout->addRow(tr("Keep"), region);
+
+        struct MaskField {
+            const char *key;
+            QString label;
+            double value, minimum, maximum, displayScale;
+            QString suffix;
+        };
+        const std::vector<MaskField> fields{
+            {"x", tr("Center X"), 0.5, -1000, 1000, 100, tr("%")},
+            {"y", tr("Center Y"), 0.5, -1000, 1000, 100, tr("%")},
+            {"width", tr("Width"), 0.6, 0.01, 2000, 100, tr("%")},
+            {"height", tr("Height"), 0.6, 0.01, 2000, 100, tr("%")},
+            {"rotation", tr("Rotation"), 0, -360, 360, 1, tr("°")},
+            {"corners", tr("Corners"), 0, 0, 100, 1, tr("%")},
+            {"feather", tr("Feather"), 0, 0, 200, 1, {}}};
+        std::vector<QDoubleSpinBox *> inputs;
+        for (const auto &field : fields) {
+            auto *input = new QDoubleSpinBox;
+            input->setObjectName(QStringLiteral("mask-") + field.key);
+            input->setRange(field.minimum, field.maximum);
+            input->setSuffix(field.suffix);
+            input->setValue(effect.value(field.key).toDouble(field.value) * field.displayScale);
+            inputs.push_back(input);
+            layout->addRow(field.label, input);
+        }
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            region->setCurrentIndex(0);
+            for (size_t index = 0; index < fields.size(); ++index)
+                inputs[index]->setValue(fields[index].value * fields[index].displayScale);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        effect["on"] = enabled->isChecked();
+        effect["keepOutside"] = region->currentIndex() == 1;
+        for (size_t index = 0; index < fields.size(); ++index)
+            effect[fields[index].key] = inputs[index]->value() / fields[index].displayScale;
+        const auto json = QString::fromUtf8(QJsonDocument(effect).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--clip-mask", json, "--selected-clip", id});
     }
 
     void setClipGain() {
@@ -2265,6 +2330,7 @@ private:
                                          && (visual->kind == "video" || visual->kind == "image"));
         levelsAction_->setEnabled(hueSaturationAction_->isEnabled());
         greenScreenAction_->setEnabled(framingAction_->isEnabled());
+        maskAction_->setEnabled(framingAction_->isEnabled());
         const auto *audio = timeline_->selectedClipOfKind(false);
         detachAudioAction_->setEnabled(deleteButton_->isEnabled()
                                        && ((audio && audio->linked) || (visual && visual->linked)));
@@ -2372,6 +2438,7 @@ private:
     QAction *hueSaturationAction_;
     QAction *levelsAction_;
     QAction *greenScreenAction_;
+    QAction *maskAction_;
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;

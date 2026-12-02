@@ -28,6 +28,7 @@ struct TimelineClip {
     QJsonObject hueSaturation;
     QJsonObject levels;
     QJsonObject greenScreen;
+    QJsonObject mask;
     bool canTransition;
     bool linked;
     bool canMatchSequence;

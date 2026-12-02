@@ -103,6 +103,8 @@ Use **Edit → Levels** to set the black and white input points and the midtone 
 
 Use **Edit → Green screen** to remove a green or blue background from a video, still image or solid. Threshold controls how strongly a color must match the screen. Feather softens the edge. The effect also reduces color spill and keeps the clip’s existing transparency. Screen keying needs an MLT build with the avformat and Qt modules.
 
+Use **Edit → Mask** to keep the inside or outside of a rectangle on a video, still image or solid. Center, width and height are percentages of the sequence frame. The mask supports rotation, rounded corners and feathering. It moves and scales along with the clip framing.
+
 Use **Sequence → Sequence settings** to set the output dimensions and frame rate. Choose a frame-size preset or enter an even width and height. Changing the frame rate keeps clip and marker times. The playhead and in/out points move to the nearest frames at the new rate. **Sequence → Match selected video** sets both the frame size and the closest standard frame rate from the selected clip’s source. When the first imported video differs from an unlocked sequence, the import offers to match it or keep the current settings. Explicit sequence settings take priority.
 
 Press **M** to add a time marker at the playhead or edit one on that frame. Click a marker flag to jump to it, drag it to change its time, or double-click it to set its name and color. The **Markers** menu lists the project's markers and can clear them all. Marker edits support undo and are stored in the project.

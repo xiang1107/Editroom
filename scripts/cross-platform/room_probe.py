@@ -475,11 +475,57 @@ def green_screen_filter(chain, blue, threshold, feather):
     alpha = f"st(0,clip(({amount}-{low:.9g})/{width:.9g},0,1));alpha(X,Y)*(1-ld(0)*ld(0)*(3-2*ld(0)))"
     cleaned = (f"st(0,max(0,{amount}));st(1,min(1,ld(0)/{low + width:.9g}));"
                f"{screen}(X,Y)-ld(0)*ld(1)*ld(1)*(3-2*ld(1))")
-    channels = {"av." + c: f"{c}(X,Y)" for c in "rgb"}
-    channels["av." + screen] = cleaned
+    channels = {c: f"{c}(X,Y)" for c in "rgb"}
+    channels[screen] = cleaned
+    rgba_equations_filter(chain, channels, alpha)
+
+
+def mask_settings(effect):
+    if effect is None:
+        return None
+    if not isinstance(effect, dict) or not all(isinstance(effect.get(key, False), bool)
+                                               for key in ("on", "keepOutside")):
+        raise ValueError("Mask needs valid enable and keep-outside settings")
+    x, y, width, height, rotation, feather, corners = tuple(
+        float(effect.get(key, default)) for key, default in
+        (("x", 0.5), ("y", 0.5), ("width", 0.6), ("height", 0.6), ("rotation", 0),
+         ("feather", 0), ("corners", 0)))
+    if not (all(math.isfinite(value) for value in (x, y, rotation))
+            and width > 0 and height > 0 and math.isfinite(width) and math.isfinite(height)
+            and 0 <= feather <= 200 and 0 <= corners <= 100):
+        raise ValueError("Mask needs finite placement, positive dimensions and valid corner and feather values")
+    return (x, y, width, height, rotation, feather, corners, effect.get("keepOutside", False)) if effect.get("on", True) else None
+
+
+def mask_filter(chain, canvas_width, canvas_height, x, y, width, height, rotation, feather, corners, outside):
+    # Use canvas-height units so the angle and radius stay the same on non-square frames.
+    aspect = canvas_width / canvas_height
+    half_width, half_height = width * aspect / 2, height / 2
+    radius = min(half_width, half_height) * corners / 100
+    angle = math.radians(rotation % 360)
+    cosine, sine = math.cos(angle), math.sin(angle)
+    placed_x = f"((X+0.5)/W-0.5)*min({aspect:.9g},W/H)+{(0.5 - x) * aspect:.9g}"
+    placed_y = f"((Y+0.5)/H-0.5)*min(1,{aspect:.9g}*H/W)+{0.5 - y:.9g}"
+    local_x = f"abs(ld(0)*{cosine:.9g}+ld(1)*{sine:.9g})-{half_width - radius:.9g}"
+    local_y = f"abs(ld(1)*{cosine:.9g}-ld(0)*{sine:.9g})-{half_height - radius:.9g}"
+    edge = f"hypot(max(ld(2),0),max(ld(3),0))+min(max(ld(2),ld(3)),0)-{radius:.9g}"
+    inside = edge if outside else f"-({edge})"
+    if feather > 0:
+        coverage = f"st(4,clip(({inside})/{feather / 1080:.9g},0,1));ld(4)*ld(4)*(3-2*ld(4))"
+    else:
+        coverage = f"clip(0.5+({inside})*{canvas_height},0,1)"
+    alpha = f"st(0,{placed_x});st(1,{placed_y});st(2,{local_x});st(3,{local_y});alpha(X,Y)*({coverage})"
+    rgba_equations_filter(chain, {c: f"{c}(X,Y)" for c in "rgb"}, alpha)
+
+
+def rgba_equations_filter(chain, channels, alpha):
     effect = ET.SubElement(chain, "filter")
-    properties(effect, mlt_service="avfilter.geq", **channels, **{"av.a": alpha, "av.i": "nearest"})
-    # Request RGBA from geq before the final composite, which ordinarily asks for YUV.
+    properties(effect, mlt_service="avfilter.geq", **{"av." + c: expression for c, expression in channels.items()},
+               **{"av.a": alpha, "av.i": "nearest"})
+
+
+def require_rgba(chain):
+    # The final composite normally asks for YUV. Request RGBA from the equation filters first.
     rgba = ET.SubElement(chain, "filter")
     properties(rgba, mlt_service="qtblend", compositing=3, background_color=0)
 
@@ -541,7 +587,7 @@ def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
     defaults = dict.fromkeys(("ramp",
-                              "mask", "dropShadow",
+                              "dropShadow",
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
     if transition is not None:
@@ -762,6 +808,7 @@ def load_timeline(room, saved=None):
             shown["hueSaturation"] = clip.get("hueSaturation")
             shown["levels"] = clip.get("levels")
             shown["greenScreen"] = clip.get("greenScreen")
+            shown["mask"] = clip.get("mask")
             shown["transition"] = clip.get("transitionIn")
             shown["canTransition"] = clip["id"] in neighbors
         display_tracks[track_id]["clips"].append(shown)
@@ -777,8 +824,9 @@ def load_timeline(room, saved=None):
                 adjustment = (hue_saturation, levels)
         if grade and kind != "video":
             raise ValueError(f"Clip {clip['id']} cannot use a color grade")
-        green_screen = (green_screen_settings(clip.get("greenScreen"))
-                        if clip["kind"] in ("video", "image", "solid") else None)
+        supports_alpha_effects = clip["kind"] in ("video", "image", "solid")
+        green_screen = green_screen_settings(clip.get("greenScreen")) if supports_alpha_effects else None
+        mask = mask_settings(clip.get("mask")) if supports_alpha_effects else None
         transform = clip.get("transform") or {}
         framing = framing_settings(transform)
         motions = {key: framing_motion(transform[key], key)
@@ -837,6 +885,8 @@ def load_timeline(room, saved=None):
                 entry["colorAdjustment"] = adjustment
             if green_screen:
                 entry["greenScreen"] = green_screen
+            if mask:
+                entry["mask"] = mask
             if framing:
                 entry["framing"] = framing
             entry.update(motions)
@@ -895,7 +945,7 @@ def load_timeline(room, saved=None):
     for track in display_tracks.values():
         track["clips"].sort(key=lambda clip: clip["start"])
     composite = any("videoFades" in clip or "generatorLength" in clip or "framing" in clip or "wipe" in clip
-                    or "greenScreen" in clip
+                    or "greenScreen" in clip or "mask" in clip
                     for track in active_tracks for clip in track["clips"])
     markers = [dict(id=marker["id"], frame=frame(marker["time"], fps), name=marker["name"],
                     tint=marker.get("tint", "yellow"))
@@ -2539,6 +2589,10 @@ def write_mlt(timeline, destination):
                 properties(chain, mlt_service="avformat", resource=clip["path"])
             if "greenScreen" in clip:
                 green_screen_filter(chain, *clip["greenScreen"])
+            if "mask" in clip:
+                mask_filter(chain, width, height, *clip["mask"])
+            if "greenScreen" in clip or "mask" in clip:
+                require_rgba(chain)
             if "grade" in clip:
                 settings = clip["grade"]
                 if settings not in grades:
@@ -2637,12 +2691,12 @@ def playback_profile(timeline):
                 height=max(2, 2 * int(height * scale / 2)))
 
 
-def require_key_filters(melt, environment):
+def require_alpha_filters(melt, environment):
     filters = subprocess.run([melt, "-query", "filters"], env=environment, check=True,
                              capture_output=True, text=True, encoding="utf-8", errors="replace")
     available = (filters.stdout + filters.stderr).splitlines()
     if not all(any(line.strip() == "- " + name for line in available) for name in ("avfilter.geq", "qtblend")):
-        raise ValueError("Green screen requires an MLT build with the avfilter and Qt modules")
+        raise ValueError("Green screen and masks require an MLT build with the avfilter and Qt modules")
 
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False):
@@ -2678,12 +2732,12 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
         environment = None
-        if any("greenScreen" in clip for track in timeline["tracks"] for clip in track["clips"]):
+        if any("greenScreen" in clip or "mask" in clip for track in timeline["tracks"] for clip in track["clips"]):
             environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
             if sys.platform.startswith("linux"):
                 # Older MLT validates the presence of DISPLAY even with Qt offscreen.
                 environment.setdefault("DISPLAY", "")
-            require_key_filters(melt, environment)
+            require_alpha_filters(melt, environment)
         subprocess.run(command, cwd=working, env=environment, check=True)
         if not result.is_file() or result.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
@@ -2720,6 +2774,7 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
     edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
     edits.add_argument("--clip-levels", metavar="JSON", help="Set black, white and gamma levels on video or images")
     edits.add_argument("--clip-hue-saturation", metavar="JSON", help="Set Hue/Saturation on video or images")
@@ -2821,6 +2876,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.clip_mask is not None:
+        operation = "clip-mask"
     if args.clip_green_screen is not None:
         operation = "clip-green-screen"
     if args.clip_levels is not None:
@@ -2862,7 +2919,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -2916,6 +2973,9 @@ def main():
             timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
                                         args.clip_green_screen, "greenScreen", green_screen_settings,
                                         ("video", "image", "solid"), "Green screen")
+        elif operation == "clip-mask":
+            timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                        args.clip_mask, "mask", mask_settings, ("video", "image", "solid"), "Mask")
         elif operation == "clip-transition":
             timeline = clip_transition_copy(room, args.save_copy.resolve(), args.selected_clip, *args.clip_transition)
         elif operation == "clip-axis":

@@ -1271,6 +1271,78 @@ def verify_green_screen(room, invocation, tool, melt=None):
             f"Keying changed transparency outside the selected color: {tuple(yellow_side)}")
 
 
+def verify_mask(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    before = room.read_bytes()
+    lower, video, audio, locked = json.loads(before)["project"]["clips"]
+    effect = dict(on=True, x=0.5, y=0.5, width=0.5, height=0.5, rotation=0,
+                  corners=0, feather=0, keepOutside=False)
+
+    def update(source, label, target, settings):
+        output = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--clip-mask", json.dumps(settings), "--selected-clip", target["id"],
+             "--save-copy", str(output)], encoding="utf-8"))
+        require(plan["focusClip"] == target["id"], "The mask edit changed the selected clip")
+        return output
+
+    rectangle = update(room, "mask-rectangle", video, effect)
+    require(json.loads(rectangle.read_text(encoding="utf-8"))["project"]["clips"]
+            == [lower, dict(video, mask=effect), audio, locked], "Mask changed timing or neighboring clips")
+    outside = update(room, "mask-outside", video, dict(effect, keepOutside=True))
+    rotated = update(room, "mask-rotated", video, dict(effect, width=0.6, height=0.3, rotation=90))
+    rounded = update(room, "mask-rounded", video, dict(effect, width=0.4, height=64 / 90, corners=100))
+    feathered = update(room, "mask-feathered", video, dict(effect, feather=200))
+    disabled = update(rectangle, "mask-disabled", video, dict(effect, on=False))
+    removed = update(rectangle, "mask-removed", video, None)
+    require("mask" not in json.loads(removed.read_text(encoding="utf-8"))["project"]["clips"][1],
+            "Removing the mask kept its settings")
+
+    moved = room.with_name("mask-moved.room")
+    subprocess.run([*command, str(rectangle), "--clip-framing", "0.7", "0.22", "0.1", "--selected-clip",
+                    video["id"], "--save-copy", str(moved)], check=True, capture_output=True)
+    alpha_source = room.with_name("framing-alpha-source.room")
+    still = json.loads(alpha_source.read_text(encoding="utf-8"))["project"]["clips"][-1]
+    still_mask = update(alpha_source, "mask-on-alpha", still, dict(effect, x=0.35, width=0.25))
+    rejected = room.with_name("mask-rejected.room")
+    for target, settings in ((audio, effect), (video, dict(effect, width=0)), (video, dict(effect, corners=101))):
+        result = subprocess.run([*invocation, "--clip-mask", json.dumps(settings), "--selected-clip", target["id"],
+                                 "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "An invalid mask was saved")
+    require(room.read_bytes() == before, "Mask editing changed the original project")
+
+    if melt is None:
+        return
+
+    def samples(source, label, positions, at="40"):
+        output = room.with_name(label + ".png")
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, "--frame", at], check=True)
+        return [ffmpeg(tool, "-i", str(output), "-vf", f"crop=2:2:{x}:{y},scale=1:1", "-pix_fmt", "rgb24",
+                       "-f", "rawvideo", "-threads", "1", "-") for x, y in positions]
+
+    center = (80, 44)
+    for source, label, inside, outside_point in (
+            (rectangle, "rectangle", center, (22, 44)),
+            (outside, "inverted", (22, 44), center),
+            (rotated, "rotated", (80, 76), (112, 44)),
+            (rounded, "rounded", center, (104, 68)),
+            (moved, "transformed", (116, 54), (76, 44))):
+        kept, hidden = samples(source, "mask-frame-" + label, (inside, outside_point))
+        verify_pixel(45, kept)
+        verify_pixel(15, hidden)
+
+    inner, edge = samples(feathered, "mask-frame-feather", (center, (112, 44)))
+    verify_pixel(45, inner)
+    require(40 < edge[0] < 220 and 30 < edge[2] < 225, f"Feather did not mix both clips: {tuple(edge)}")
+    for source, name in ((disabled, "bypass"), (removed, "clear")):
+        verify_pixel(45, samples(source, "mask-frame-" + name, ((22, 44),))[0])
+
+    translucent, hidden = samples(still_mask, "mask-frame-alpha", ((50, 44), (92, 44)), at="22")
+    verify_pixel(15, hidden)
+    require(70 < translucent[0] < 190 and 40 < translucent[1] < 110 and translucent[2] < 40,
+            f"Mask changed image transparency or the fitted placement: {tuple(translucent)}")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2752,6 +2824,8 @@ def main():
         print("PASS: clip Levels black and white points, gamma, bypass and effect order", flush=True)
         verify_green_screen(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: green and blue screen, retained image transparency, bypass and project format", flush=True)
+        verify_mask(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: rotated, rounded and feathered masks, keep outside, framing and image alpha", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)
