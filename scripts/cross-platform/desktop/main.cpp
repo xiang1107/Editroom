@@ -43,6 +43,7 @@
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
+#include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
@@ -773,6 +774,8 @@ private:
         attachTranscriptAction_ = captions->addAction(tr("Import timed transcript..."), this,
                                                       [this] { attachTranscript(); });
         attachTranscriptAction_->setObjectName("attachTranscript");
+        transcribeAction_ = captions->addAction(tr("Transcribe selected clip..."), this, [this] { transcribeClip(); });
+        transcribeAction_->setObjectName("transcribeClip");
         showCaptionsAction_ = captions->addAction(tr("Show captions"), this, [this](bool visible) {
             applyTimelineEdit({"--captions-visible", visible ? "true" : "false"});
         });
@@ -1146,6 +1149,60 @@ private:
                                                             tr("Timed transcript (*.json)"));
         if (!filename.isEmpty())
             applyTimelineEdit({"--attach-transcript", filename, "--selected-clip", id});
+    }
+
+    void transcribeClip() {
+        if (!transcribeAction_->isEnabled()) return;
+        const auto id = timeline_->selectedClip();
+        QSettings preferences;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Transcribe selected clip"));
+        auto *form = new QFormLayout(&dialog);
+        auto *executable = new QLineEdit(preferences.value("transcription/executable",
+                                                           QStringLiteral("whisper-cli")).toString());
+        executable->setObjectName("transcriptionExecutable");
+        auto *model = new QLineEdit(preferences.value("transcription/model").toString());
+        model->setObjectName("transcriptionModel");
+        auto *language = new QLineEdit(preferences.value("transcription/language", QStringLiteral("auto")).toString());
+        language->setObjectName("transcriptionLanguage");
+        language->setValidator(new QRegularExpressionValidator(QRegularExpression("auto|[a-z]{2,3}"), language));
+        auto fileRow = [&](const QString &label, QLineEdit *field, const QString &filter) {
+            auto *row = new QHBoxLayout;
+            row->addWidget(field, 1);
+            auto *button = new QPushButton(tr("Browse..."));
+            connect(button, &QPushButton::clicked, &dialog, [&, field, filter, label] {
+                const auto chosen = QFileDialog::getOpenFileName(&dialog, label, field->text(), filter);
+                if (!chosen.isEmpty()) field->setText(chosen);
+            });
+            row->addWidget(button);
+            form->addRow(label, row);
+        };
+        fileRow(tr("Whisper command"), executable, tr("All files (*)"));
+        fileRow(tr("Whisper model"), model, tr("Whisper models (*.bin);;All files (*)"));
+        form->addRow(tr("Language (auto, en, zh)"), language);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        const auto refresh = [&] {
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!executable->text().trimmed().isEmpty()
+                && !model->text().trimmed().isEmpty() && language->hasAcceptableInput());
+        };
+        for (auto *field : {executable, model, language})
+            connect(field, &QLineEdit::textChanged, &dialog, refresh);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        refresh();
+        dialog.resize(570, dialog.sizeHint().height());
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        const auto command = executable->text().trimmed();
+        const auto modelPath = model->text().trimmed();
+        preferences.setValue("transcription/executable", command);
+        preferences.setValue("transcription/model", modelPath);
+        preferences.setValue("transcription/language", language->text());
+        statusBar()->showMessage(tr("Transcribing the source audio..."));
+        applyTimelineEdit({"--transcribe-clip", modelPath, "--whisper-cli", command,
+                           "--transcript-language", language->text(), "--ffmpeg", ffmpeg_,
+                           "--selected-clip", id});
     }
 
     const CaptionCue *captionAtPlayhead() const {
@@ -3149,6 +3206,7 @@ private:
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);
         speedRampAction_->setEnabled(speedAction_->isEnabled());
         attachTranscriptAction_->setEnabled(speedAction_->isEnabled() && (source->kind == "audio" || source->linked));
+        transcribeAction_->setEnabled(attachTranscriptAction_->isEnabled() && !source->offline);
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
@@ -3299,6 +3357,7 @@ private:
     QAction *speedAction_;
     QAction *speedRampAction_;
     QAction *attachTranscriptAction_;
+    QAction *transcribeAction_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
     QAction *editCaptionAction_;

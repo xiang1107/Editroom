@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
 
-from room_probe import find_tool
+from room_probe import find_tool, whisper_transcript
 
 
 WIDTH, HEIGHT, FPS = 160, 90, 30
@@ -203,6 +203,27 @@ def verify_music_beats(room, tool, melt):
                                "--add-beat-markers", "--save-copy", str(result)], capture_output=True, encoding="utf-8")
     require(rejected.returncode != 0 and "No steady beat" in rejected.stderr and not result.exists(),
             "Music analysis generated a beat grid for silence")
+
+
+def verify_whisper_input(room):
+    recognized = whisper_transcript(dict(result=dict(language="en"), transcription=[
+        dict(text=" ", offsets={"from": 0, "to": 100}),
+        dict(text=" A quiet", offsets={"from": 200, "to": 1000}),
+        dict(text=" voice", offsets={"from": 1200, "to": 1500}),
+        dict(text=".", offsets={"from": 1500, "to": 1500}),
+    ]))
+    texts = [entry["text"] for entry in recognized["words"]]
+    spans = [(round(entry["start"], 3), round(entry["end"], 3)) for entry in recognized["words"]]
+    require(recognized["language"] == "en" and texts == ["A", "quiet", "voice."]
+            and spans == [(0.2, 0.6), (0.6, 1.0), (1.2, 1.5)],
+            f"Whisper offsets, split text or punctuation were lost: {recognized}")
+
+    output = room.with_name("missing-whisper-model.room")
+    result = subprocess.run([sys.executable, str(PROBE), str(room), "--selected-clip", uid("first tone"),
+                             "--transcribe-clip", str(room.with_name("unavailable model.bin")), "--save-copy",
+                             str(output)], capture_output=True, encoding="utf-8")
+    require(result.returncode != 0 and not output.exists() and "model not found" in result.stderr,
+            "A failed Whisper run left a partial copy or hid the missing model error")
 
 
 def verify_new_project(directory):
@@ -3770,6 +3791,8 @@ def main():
         print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
         verify_speed_ramp(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
+        verify_whisper_input(room)
+        print("PASS: Whisper timed-word conversion and unavailable model handling", flush=True)
         verify_captions(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: timed transcript captions, highlights, linked trims, corrections and marked export", flush=True)
         verify_caption_style(room, invocation, tool, None if args.prepare_only else melt)

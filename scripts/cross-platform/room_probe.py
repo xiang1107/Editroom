@@ -2942,7 +2942,67 @@ def title_producer(root, identifier, style, length, width, height):
     return title
 
 
+def whisper_transcript(recognition):
+    segments = recognition.get("transcription") if isinstance(recognition, dict) else None
+    if not isinstance(segments, list):
+        raise ValueError("Whisper did not return a timed transcript")
+    words = []
+    for segment in segments:
+        text = segment["text"].strip()
+        if not text:
+            continue
+        if words and re.fullmatch(r"[^\w\s]+", text):
+            words[-1]["text"] += text
+            continue
+        offsets = segment["offsets"]
+        start, end = (float(offsets[edge]) / 1000 for edge in ("from", "to"))
+        if not (0 <= start < end and math.isfinite(end)):
+            continue
+        parts = text.split()
+        width = (end - start) / len(parts)
+        for index, part in enumerate(parts):
+            words.append(dict(text=part, start=start + width * index, end=start + width * (index + 1)))
+    return dict(language=recognition.get("result", {}).get("language", "und"), words=words)
+
+
+def recognize_transcript(room, asset, model, whisper, language, ffmpeg):
+    media = media_location(asset, room.parent)
+    if media is None:
+        raise ValueError("Locate the original media before transcribing")
+    if not model.is_file():
+        raise ValueError(f"Whisper model not found: {model}")
+    whisper = find_tool(whisper)
+
+    with TemporaryDirectory(prefix="editroom-speech-") as directory:
+        wav = Path(directory) / "speech.wav"
+        output = Path(directory) / "transcript"
+        decode = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media),
+                                 "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
+                                capture_output=True)
+        if decode.returncode:
+            raise ValueError("Could not decode the selected media's speech: " + process_details(decode))
+        inference = subprocess.run([whisper, "--model", str(model), "--file", str(wav), "--language", language,
+                                    "--max-len", "1", "--split-on-word", "--output-json", "--output-file", str(output)],
+                                   capture_output=True)
+        result = output.with_suffix(".json")
+        if inference.returncode or not result.is_file():
+            raise ValueError("Whisper could not transcribe the selected media: " + process_details(inference))
+        return whisper_transcript(json.loads(result.read_text(encoding="utf-8")))
+
+
+def process_details(result):
+    details = result.stderr.decode("utf-8", errors="replace").strip()
+    if not details:
+        details = result.stdout.decode("utf-8", errors="replace").strip()
+    return "\n".join(details.splitlines()[-4:]) if details else f"exit code {result.returncode}"
+
+
 def attach_transcript_copy(room, destination, selected_clip, path):
+    return caption_transcript_copy(room, destination, selected_clip,
+                                   lambda _asset: json.loads(path.read_text(encoding="utf-8-sig")))
+
+
+def caption_transcript_copy(room, destination, selected_clip, read_transcript):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -2953,8 +3013,7 @@ def attach_transcript_copy(room, destination, selected_clip, path):
         raise ValueError("Select a moving audio clip or a video with one linked audio clip")
     target = targets[0]
     asset = next(item for item in project["assets"] if item["id"].lower() == target["assetID"].lower())
-    with path.open(encoding="utf-8-sig") as transcript:
-        data = transcript_data(json.load(transcript))
+    data = transcript_data(read_transcript(asset))
     if not data["words"]:
         raise ValueError("The transcript has no timed words")
     asset["transcript"] = data
@@ -4328,6 +4387,9 @@ def main():
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
+    edits.add_argument("--transcribe-clip", type=Path, metavar="MODEL", help="Transcribe selected audio with Whisper")
+    parser.add_argument("--whisper-cli", metavar="EXECUTABLE", help="Path to the whisper.cpp command")
+    parser.add_argument("--transcript-language", metavar="LANGUAGE", help="Whisper language code or auto")
     edits.add_argument("--attach-transcript", type=Path, help="Attach timed transcript JSON to selected audio")
     edits.add_argument("--caption-text", metavar="JSON", help="Correct text for one caption")
     edits.add_argument("--caption-style", metavar="JSON", help="Change the caption track style")
@@ -4396,6 +4458,10 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if args.transcribe_clip is None and (args.whisper_cli is not None or args.transcript_language is not None):
+        parser.error("Whisper options require --transcribe-clip")
+    if args.transcript_language is not None and not re.fullmatch(r"auto|[a-z]{2,3}", args.transcript_language):
+        parser.error("Specify auto or a Whisper language code, such as en or zh")
     if args.project_title is not None and args.export_fcpxml is None:
         parser.error("--project-title requires --export-fcpxml")
     if args.playback_levels and not args.playback_preview:
@@ -4461,6 +4527,8 @@ def main():
         operation = "update-title"
     if args.attach_transcript is not None:
         operation = "attach-transcript"
+    if args.transcribe_clip is not None:
+        operation = "transcribe-clip"
     if args.caption_text is not None:
         operation = "caption-text"
     if args.caption_style is not None:
@@ -4522,7 +4590,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -4642,6 +4710,12 @@ def main():
         elif operation == "attach-transcript":
             timeline = attach_transcript_copy(room, args.save_copy.resolve(), args.selected_clip,
                                               args.attach_transcript.resolve())
+        elif operation == "transcribe-clip":
+            def recognize(asset):
+                return recognize_transcript(room, asset, args.transcribe_clip.resolve(), args.whisper_cli or "whisper-cli",
+                                            args.transcript_language or "auto", args.ffmpeg)
+
+            timeline = caption_transcript_copy(room, args.save_copy.resolve(), args.selected_clip, recognize)
         elif operation == "captions-visible":
             timeline = caption_visibility_copy(room, args.save_copy.resolve(), args.captions_visible == "true")
         elif operation == "caption-style":
