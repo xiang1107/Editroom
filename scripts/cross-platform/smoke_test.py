@@ -205,6 +205,48 @@ def verify_music_beats(room, tool, melt):
             "Music analysis generated a beat grid for silence")
 
 
+def verify_transcript_search(room):
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    first, second = project["clips"][2:]
+    audio, alternate = project["assets"][2:]
+    audio["transcript"] = dict(language="fr", words=[
+        dict(text="Café", start=0.55, end=0.65),
+        dict(text="time!", start=0.66, end=0.82),
+        dict(text="café", start=1.75, end=1.85),
+        dict(text="time?", start=1.86, end=1.99),
+    ])
+    first.update(sourceStart=0.25, duration=1)
+    alternate["transcript"] = dict(language="zh", words=[dict(text="开始动作", start=0.75, end=0.85)])
+    second.update(start=1, sourceStart=0.75, duration=1, speed=0.5, reversed=True)
+    project["assets"].append(dict(audio, id=uid("unused transcript"), name="Unplaced audio"))
+
+    source = room.with_name("transcripts for phrase search.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    prior = source.read_bytes()
+    invocation = [sys.executable, str(PROBE), str(source)]
+
+    def find(phrase):
+        return json.loads(subprocess.check_output([*invocation, "--find-transcript=" + phrase], encoding="utf-8"))
+
+    french = find("CAFE, TI")
+    found = french["matches"]
+    require(french["indexed"] == 3 and len(found) == 4 and not french["truncated"]
+            and [item["start"] for item in found] == [0.55, 1.75, 0.55, 1.75]
+            and "Café time!" in found[0]["excerpt"] and found[0]["frame"] == 24
+            and found[0]["clip"] == first["id"] and all("frame" not in item for item in found[1:])
+            and all(Path(item["path"]).is_file() for item in found),
+            f"Phrase search missed source results or mapped trimmed-away words to the timeline: {found}")
+    chinese = find("动作")["matches"]
+    require(len(chinese) == 1 and chinese[0]["clip"] == second["id"] and chinese[0]["frame"] == 54,
+            f"Phrase search missed the reversed half-speed placement: {chinese}")
+    require(not find("time cafe nonexistent")["matches"] and source.read_bytes() == prior,
+            "Phrase search matched an absent word or edited the project")
+    incompatible = subprocess.run([*invocation, "--find-transcript", "time", "--waveforms"],
+                                  capture_output=True)
+    require(incompatible.returncode != 0, "Phrase search silently combined two read operations")
+
+
 def verify_whisper_input(room):
     recognized = whisper_transcript(dict(result=dict(language="en"), transcription=[
         dict(text=" ", offsets={"from": 0, "to": 100}),
@@ -3791,6 +3833,8 @@ def main():
         print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
         verify_speed_ramp(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
+        verify_transcript_search(room)
+        print("PASS: transcript phrase search, repeated matches, source previews and timeline locations", flush=True)
         verify_whisper_input(room)
         print("PASS: Whisper timed-word conversion and unavailable model handling", flush=True)
         verify_captions(room, invocation, tool, None if args.prepare_only else melt)

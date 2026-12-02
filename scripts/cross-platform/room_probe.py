@@ -16,6 +16,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
+import unicodedata
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
@@ -2997,6 +2998,85 @@ def process_details(result):
     return "\n".join(details.splitlines()[-4:]) if details else f"exit code {result.returncode}"
 
 
+def transcript_tokens(value):
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    plain = "".join(char for char in normalized if not unicodedata.combining(char))
+    spaced = re.sub(r"([\u3040-\u30ff\u3400-\u9fff\U00020000-\U0003134f])", r" \1 ", plain)
+    return re.findall(r"[^\W_]+", spaced)
+
+
+def source_transcript_matches(words, query):
+    tokens = [(token, index) for index, word in enumerate(words) for token in transcript_tokens(word["text"])]
+    width = len(query)
+    for start in range(len(tokens) - width + 1):
+        last = start + width - 1
+        if not tokens[last][0].startswith(query[-1]):
+            continue
+        if all(tokens[start + offset][0] == token for offset, token in enumerate(query[:-1])):
+            yield tokens[start][1], tokens[last][1]
+
+
+def transcript_timeline_location(clips, asset_length, start, end, fps):
+    locations = []
+    for clip in clips:
+        source_start = float(clip["sourceStart"])
+        duration = Fraction(str(clip["duration"]))
+        speed = playback_rate(clip.get("speed"))
+        ramp = clip_ramp(clip, speed)
+        source_end = float(clip_source_after(clip, duration, speed))
+        first, last = (asset_length - end, asset_length - start) if clip.get("reversed") else (start, end)
+        source = max(first, source_start)
+        if source >= min(last, source_end):
+            continue
+        offset = ramp.span(source_start, source) if ramp else (source - source_start) / float(speed)
+        index = frame(float(clip["start"]) + offset, fps)
+        clip_start, clip_end = clip_frames(clip, fps)
+        if clip_end > clip_start:
+            locations.append((min(max(index, clip_start), clip_end - 1), clip["id"]))
+    if not locations:
+        return {}
+    position, clip_id = min(locations)
+    return dict(frame=position, clip=clip_id)
+
+
+def search_project_transcripts(room, text):
+    project = read_room(room)["project"]
+    query = transcript_tokens(text)
+    assets = [asset for asset in project["assets"] if asset.get("transcript") is not None]
+    if not query:
+        return dict(indexed=len(assets), matches=[], truncated=False)
+    fps = Fraction(str(project["fps"])).limit_denominator(1001)
+    by_asset = {}
+    for clip in project["clips"]:
+        if plays_source(clip) and clip.get("assetID"):
+            by_asset.setdefault(clip["assetID"].lower(), []).append(clip)
+
+    matches = []
+    for asset in assets:
+        identifier = asset["id"]
+        words = transcript_data(asset["transcript"])["words"]
+        clips = by_asset.get(identifier.lower(), ())
+        source = media_location(asset, room.parent)
+        seen = set()
+        for first, last in source_transcript_matches(words, query):
+            if (first, last) in seen:
+                continue
+            seen.add((first, last))
+            if len(matches) == 200:
+                return dict(indexed=len(assets), matches=matches, truncated=True)
+            start, end = words[first]["start"], words[last]["end"]
+            before, after = max(0, first - 3), min(len(words), last + 5)
+            excerpt = " ".join(word["text"] for word in words[before:after])
+            if before:
+                excerpt = "…" + excerpt
+            if after < len(words):
+                excerpt += "…"
+            location = transcript_timeline_location(clips, float(asset["duration"]), start, end, fps)
+            matches.append(dict(asset=identifier, name=asset["name"], path=source.as_posix() if source else None,
+                                video=asset["kind"] == "video", start=start, excerpt=excerpt, **location))
+    return dict(indexed=len(assets), matches=matches, truncated=False)
+
+
 def attach_transcript_copy(room, destination, selected_clip, path):
     return caption_transcript_copy(room, destination, selected_clip,
                                    lambda _asset: json.loads(path.read_text(encoding="utf-8-sig")))
@@ -4357,6 +4437,7 @@ def main():
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--find-transcript", metavar="PHRASE", help="Find spoken words in the project's transcripts")
     parser.add_argument("--waveforms", action="store_true", help="Read source audio peaks for the timeline")
     parser.add_argument("--waveform-clip", action="append", default=[], metavar="CLIP")
     parser.add_argument("--measure-loudness", action="store_true", help="Measure integrated loudness and mix peaks")
@@ -4566,14 +4647,15 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
+    read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
-                                         or operation is not None or args.measure_loudness or args.waveforms):
+                                         or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
-    if (args.measure_loudness or args.waveforms) and (args.render is not None or saving or args.new
-                                                      or args.workspace_copy is not None or operation is not None):
-        parser.error("Audio analysis requires a project without rendering, saving or editing")
-    if args.measure_loudness and args.waveforms:
-        parser.error("Choose one audio analysis operation")
+    if read_only and (args.render is not None or saving or args.new or args.workspace_copy is not None
+                      or operation is not None):
+        parser.error("Analysis and search require a project without rendering, saving or editing")
+    if read_only > 1:
+        parser.error("Choose one analysis or search operation")
     if saving and (args.render is not None or args.workspace_copy is not None):
         parser.error("Project saving cannot be combined with rendering or opening a working copy")
     if (args.replace_project is None) != (args.expected_hash is None):
@@ -4597,6 +4679,9 @@ def main():
         if args.export_fcpxml is not None:
             export_fcpxml(room, args.export_fcpxml, args.project_title)
             print(args.export_fcpxml)
+            return 0
+        if args.find_transcript is not None:
+            print(json.dumps(search_project_transcripts(room, args.find_transcript)))
             return 0
         if args.waveforms:
             print(json.dumps(read_waveforms(room, args.waveform_clip, args.ffmpeg)))

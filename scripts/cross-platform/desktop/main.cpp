@@ -55,6 +55,7 @@
 #include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUrl>
 #include <QVideoWidget>
 #include <QVBoxLayout>
 
@@ -545,6 +546,7 @@ private:
         command("out", tr("Set out point"), {QKeySequence(Qt::Key_O)}, [this] { markOut(); });
         registerShortcut("clear-range", tr("Clear in and out points"), clearRange_);
         registerShortcut("loop", tr("Loop playback"), loopAction_);
+        registerShortcut("find-transcripts", tr("Find in transcripts"), findTranscriptAction_);
     }
 
     void editShortcuts() {
@@ -776,6 +778,10 @@ private:
         attachTranscriptAction_->setObjectName("attachTranscript");
         transcribeAction_ = captions->addAction(tr("Transcribe selected clip..."), this, [this] { transcribeClip(); });
         transcribeAction_->setObjectName("transcribeClip");
+        findTranscriptAction_ = captions->addAction(tr("Find in transcripts..."), this,
+                                                   [this] { findInTranscripts(); });
+        findTranscriptAction_->setObjectName("findInTranscripts");
+        findTranscriptAction_->setShortcuts(QKeySequence::Find);
         showCaptionsAction_ = captions->addAction(tr("Show captions"), this, [this](bool visible) {
             applyTimelineEdit({"--captions-visible", visible ? "true" : "false"});
         });
@@ -1203,6 +1209,171 @@ private:
         applyTimelineEdit({"--transcribe-clip", modelPath, "--whisper-cli", command,
                            "--transcript-language", language->text(), "--ffmpeg", ffmpeg_,
                            "--selected-clip", id});
+    }
+
+    void findInTranscripts() {
+        if (!findTranscriptAction_->isEnabled()) return;
+        pausePlayback(false);
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Find in transcripts"));
+        dialog.resize(660, 430);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *searchRow = new QHBoxLayout;
+        auto *query = new QLineEdit;
+        query->setObjectName("transcriptQuery");
+        query->setPlaceholderText(tr("Spoken word or phrase"));
+        query->setAccessibleName(tr("Spoken word or phrase"));
+        auto *submit = new QPushButton(tr("Search"));
+        submit->setObjectName("runTranscriptSearch");
+        searchRow->addWidget(query, 1);
+        searchRow->addWidget(submit);
+        layout->addLayout(searchRow);
+        auto *hits = new QListWidget;
+        hits->setObjectName("transcriptMatches");
+        hits->setAccessibleName(tr("Transcript matches"));
+        layout->addWidget(hits, 1);
+        auto *status = new QLabel;
+        status->setObjectName("transcriptSearchStatus");
+        status->setWordWrap(true);
+        layout->addWidget(status);
+
+        auto *video = new QVideoWidget;
+        video->setMinimumHeight(155);
+        layout->addWidget(video);
+        video->hide();
+        auto *player = new QMediaPlayer(&dialog);
+        player->setObjectName("transcriptSourcePlayer");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        auto *output = new QAudioOutput(player);
+        player->setAudioOutput(output);
+#endif
+        player->setVideoOutput(video);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        auto *play = buttons->addButton(tr("Play source"), QDialogButtonBox::ActionRole);
+        play->setObjectName("playTranscriptSource");
+        auto *stop = buttons->addButton(tr("Stop"), QDialogButtonBox::ActionRole);
+        stop->setEnabled(false);
+        auto *jump = buttons->addButton(tr("Go to timeline"), QDialogButtonBox::ActionRole);
+        jump->setObjectName("jumpToTranscript");
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+        QProcess search;
+        QUrl source;
+        qint64 pending = -1;
+        const auto selected = [&] {
+            return hits->currentItem() ? hits->currentItem()->data(Qt::UserRole).toJsonObject() : QJsonObject{};
+        };
+        const auto refresh = [&] {
+            const auto match = selected();
+            submit->setEnabled(!query->text().trimmed().isEmpty() && search.state() == QProcess::NotRunning);
+            play->setEnabled(!match.value("path").toString().isEmpty());
+            jump->setEnabled(match.contains("frame"));
+        };
+        const auto cue = [&] {
+            if (pending < 0) return;
+            player->setPosition(std::exchange(pending, -1));
+            player->play();
+            stop->setEnabled(true);
+        };
+        connect(player, &QMediaPlayer::mediaStatusChanged, &dialog, [&](QMediaPlayer::MediaStatus state) {
+            if (state == QMediaPlayer::LoadedMedia || state == QMediaPlayer::BufferedMedia) cue();
+            if (state == QMediaPlayer::EndOfMedia) stop->setEnabled(false);
+            if (state == QMediaPlayer::InvalidMedia) {
+                status->setText(tr("Could not play the source media."));
+                pending = -1;
+                stop->setEnabled(false);
+            }
+        });
+        connect(play, &QPushButton::clicked, &dialog, [&] {
+            const auto match = selected();
+            const auto candidate = QUrl::fromLocalFile(match.value("path").toString());
+            pending = qRound64(match.value("start").toDouble() * 1000);
+            video->setVisible(match.value("video").toBool());
+            if (source == candidate && player->isSeekable()) {
+                cue();
+            } else {
+                source = candidate;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+                player->setSource(source);
+#else
+                player->setMedia(source);
+#endif
+            }
+        });
+        const auto stopSource = [&] {
+            pending = -1;
+            player->stop();
+            stop->setEnabled(false);
+        };
+        connect(stop, &QPushButton::clicked, &dialog, stopSource);
+        connect(jump, &QPushButton::clicked, &dialog, &QDialog::accept);
+        connect(hits, &QListWidget::itemActivated, &dialog, [&](QListWidgetItem *) {
+            if (jump->isEnabled()) jump->click();
+            else if (play->isEnabled()) play->click();
+        });
+        connect(hits, &QListWidget::currentItemChanged, &dialog, [&] {
+            stopSource();
+            video->hide();
+            refresh();
+        });
+
+        const auto startSearch = [&] {
+            if (!submit->isEnabled()) return;
+            hits->clear();
+            status->setText(tr("Searching transcripts..."));
+            run(search, {room_, "--find-transcript=" + query->text().trimmed()});
+            refresh();
+        };
+        submit->setDefault(true);
+        connect(query, &QLineEdit::textChanged, &dialog, refresh);
+        connect(submit, &QPushButton::clicked, &dialog, startSearch);
+        connectJob(search, [&](bool ok) {
+            const auto results = QJsonDocument::fromJson(search.readAllStandardOutput()).object();
+            if (!ok || !results.contains("matches")) {
+                status->setText(backendError(search));
+            } else {
+                const auto entries = results.value("matches").toArray();
+                for (const auto &entry : entries) {
+                    const auto match = entry.toObject();
+                    auto *row = new QListWidgetItem(tr("%1 · %2 s\n%3")
+                        .arg(match.value("name").toString())
+                        .arg(match.value("start").toDouble(), 0, 'f', 3)
+                        .arg(match.value("excerpt").toString()), hits);
+                    row->setData(Qt::UserRole, match);
+                }
+                if (entries.isEmpty()) {
+                    status->setText(results.value("indexed").toInt() > 0 ? tr("No matching words.")
+                                                                 : tr("No media in this project has a transcript."));
+                } else {
+                    status->setText(results.value("truncated").toBool() ? tr("Showing the first %1 matches.").arg(entries.size())
+                                                                       : tr("%n match(es)", nullptr, entries.size()));
+                    hits->setCurrentRow(0);
+                }
+            }
+            refresh();
+        });
+        refresh();
+        query->setFocus();
+        const auto result = dialog.exec();
+        if (search.state() != QProcess::NotRunning) {
+            search.kill();
+            search.waitForFinished(1000);
+        }
+        player->stop();
+        if (result != QDialog::Accepted) return;
+        const auto match = selected();
+        if (!match.contains("frame")) return;
+        for (int row = 0; row < mediaList_->count(); ++row) {
+            auto *item = mediaList_->item(row);
+            if (item->data(AssetIdRole).toString() == match.value("asset").toString()) {
+                mediaList_->setCurrentItem(item);
+                break;
+            }
+        }
+        timeline_->selectClip(match.value("clip").toString());
+        seek(match.value("frame").toInt());
     }
 
     const CaptionCue *captionAtPlayhead() const {
@@ -3207,6 +3378,7 @@ private:
         speedRampAction_->setEnabled(speedAction_->isEnabled());
         attachTranscriptAction_->setEnabled(speedAction_->isEnabled() && (source->kind == "audio" || source->linked));
         transcribeAction_->setEnabled(attachTranscriptAction_->isEnabled() && !source->offline);
+        findTranscriptAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
@@ -3358,6 +3530,7 @@ private:
     QAction *speedRampAction_;
     QAction *attachTranscriptAction_;
     QAction *transcribeAction_;
+    QAction *findTranscriptAction_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
     QAction *editCaptionAction_;
