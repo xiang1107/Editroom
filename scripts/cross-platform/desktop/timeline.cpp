@@ -2,6 +2,8 @@
 
 #include <QApplication>
 #include <QContextMenuEvent>
+#include <QJsonArray>
+#include <QSet>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -40,11 +42,45 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     fps_ = frameRate;
     position_ = 0;
     tracks_ = std::move(tracks);
+    QSet<QString> used;
+    for (const auto &track : tracks_)
+        for (const auto &clip : track.clips)
+            if (!clip.waveformKey.isEmpty()) used.insert(clip.waveformKey);
+    for (auto it = waveforms_.begin(); it != waveforms_.end(); ) {
+        if (!used.contains(it.key())) it = waveforms_.erase(it);
+        else ++it;
+    }
     markers_ = std::move(markers);
     drag_.reset();
     markerDrag_.reset();
     selected_.clear();
     setMinimumHeight(std::max(130, RulerHeight + int(tracks_.size()) * TrackHeight + 12));
+    update();
+}
+
+QList<QPair<QString, QString>> TimelineView::missingWaveforms() const {
+    QList<QPair<QString, QString>> missing;
+    QSet<QString> queued;
+    for (const auto &track : tracks_) {
+        if (track.video) continue;
+        for (const auto &clip : track.clips) {
+            if (clip.waveformKey.isEmpty() || waveforms_.contains(clip.waveformKey) || queued.contains(clip.waveformKey))
+                continue;
+            queued.insert(clip.waveformKey);
+            missing.append({clip.id, clip.waveformKey});
+            if (missing.size() == 4) return missing;
+        }
+    }
+    return missing;
+}
+
+void TimelineView::receiveWaveforms(const QList<QPair<QString, QString>> &batch, const QJsonObject &peaks) {
+    for (const auto &request : batch) {
+        QVector<int> values;
+        for (const auto &point : peaks.value(request.second).toArray())
+            values.append(std::clamp(point.toInt(), 0, 255));
+        waveforms_.insert(request.second, std::move(values));
+    }
     update();
 }
 
@@ -163,6 +199,24 @@ void TimelineView::paintEvent(QPaintEvent *) {
             if (clip.offline) color = QColor("#593f33");
             painter.setBrush(color);
             painter.drawRoundedRect(block, 4, 4);
+            const auto samples = waveforms_.constFind(clip.waveformKey);
+            const bool hasWaveform = !track.video && samples != waveforms_.cend() && !samples->isEmpty()
+                && block.width() >= 6;
+            if (hasWaveform) {
+                const int columns = std::min(int(samples->size()), std::max(1, int(block.width()) - 4));
+                const double pitch = (block.width() - 4) / columns;
+                const double bottom = block.bottom() - 3;
+                painter.setPen(QColor(track.enabled ? "#7cc5ae" : "#748396"));
+                for (int column = 0; column < columns; ++column) {
+                    const auto begin = samples->cbegin() + column * samples->size() / columns;
+                    const auto end = samples->cbegin() + (column + 1) * samples->size() / columns;
+                    const int peak = *std::max_element(begin, end);
+                    if (peak == 0) continue;
+                    const double position = block.left() + 2 + (column + 0.5) * pitch;
+                    const double height = 1 + 10 * std::sqrt(peak / 255.0);
+                    painter.drawLine(QPointF(position, bottom), QPointF(position, bottom - height));
+                }
+            }
             if (block.width() > 17) {
                 painter.setPen(QColor("#e6edf8"));
                 auto name = clip.name;
@@ -170,7 +224,7 @@ void TimelineView::paintEvent(QPaintEvent *) {
                 if (clip.reversed) name = tr("%1 (reversed)").arg(name);
                 if (clip.speed != 1) name = tr("%1 (%2%)").arg(name).arg(clip.speed * 100, 0, 'g', 6);
                 const auto label = metrics.elidedText(name, Qt::ElideRight, int(block.width()) - 14);
-                painter.drawText(block.adjusted(7, 0, -7, 0), Qt::AlignVCenter, label);
+                painter.drawText(block.adjusted(7, 0, -7, hasWaveform ? -11 : 0), Qt::AlignVCenter, label);
             }
         }
         painter.setPen(QColor("#293446"));

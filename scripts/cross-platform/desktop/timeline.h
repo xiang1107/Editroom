@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
+#include <QVector>
 #include <QString>
 #include <QWidget>
 
@@ -39,6 +41,7 @@ struct TimelineClip {
     QJsonObject ramp;
     double sourceStart;
     double sourceEnd;
+    QString waveformKey;
 };
 
 struct TimelineTrack {
@@ -70,6 +73,8 @@ public:
 
     void setProject(int frameCount, double frameRate, std::vector<TimelineTrack> tracks,
                     std::vector<TimelineMarker> markers);
+    QList<QPair<QString, QString>> missingWaveforms() const;
+    void receiveWaveforms(const QList<QPair<QString, QString>> &batch, const QJsonObject &peaks);
     void setPosition(int frame);
     void setRange(int start, int end);
     QString selectedClip() const { return selected_; }
@@ -124,6 +129,7 @@ private:
     void updateDrag(const QPoint &point);
 
     std::vector<TimelineTrack> tracks_;
+    QHash<QString, QVector<int>> waveforms_;
     std::vector<TimelineMarker> markers_;
     int frameCount_ = 0;
     int position_ = 0;

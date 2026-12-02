@@ -1894,6 +1894,52 @@ def verify_loudness_export(room, invocation, tool, probe=None, melt=None):
     require(rejected.returncode and not invalid.exists(), "An image export accepted an audio loudness target")
 
 
+def verify_waveforms(room, invocation, tool):
+    command = invocation[:-1]
+    source = room.with_name("ducking-original.room")
+    document = json.loads(source.read_text(encoding="utf-8"))
+    voice = document["project"]["clips"][3]
+
+    def peaks(project, clip):
+        args = [*command, str(project)]
+        plan = json.loads(subprocess.check_output(args, encoding="utf-8"))
+        shown = next(item for track in plan["displayTracks"] for item in track["clips"] if item["id"] == clip["id"])
+        key = shown["waveformKey"]
+        data = json.loads(subprocess.check_output([*args, "--waveforms", "--waveform-clip", clip["id"],
+                                                   "--ffmpeg", tool], encoding="utf-8"))
+        require(list(data) == [key], "Waveform analysis read clips outside the request")
+        return data[key], key
+
+    def edit(label, *options):
+        outcome = room.with_name(label + ".room")
+        subprocess.run([*command, str(source), *options, "--selected-clip", voice["id"],
+                        "--save-copy", str(outcome)], check=True, capture_output=True)
+        return outcome
+
+    base, key = peaks(source, voice)
+    require(len(base) == 180 and max(base[:25]) == 0 and min(base[37:43]) > 10
+            and max(base[51:52]) == 0 and min(base[58:62]) > 10 and max(base[80:]) == 0,
+            "Waveform did not match the two audible regions and intervening silence")
+    move = edit("waveform-move", "--move-to", "6")
+    require(peaks(move, voice) == (base, key), "Moving a clip invalidated its unchanged waveform")
+    trim, trim_key = peaks(edit("waveform-trim", "--trim-head", "24"), voice)
+    require(trim_key != key and len(trim) == 144 and min(trim[:8]) > 10 and max(trim[-50:]) == 0,
+            "Waveform did not follow the trimmed source range")
+    backwards, reverse_key = peaks(edit("waveform-reverse", "--reverse-clip"), voice)
+    require(reverse_key != key and backwards == base[::-1], "Reverse did not mirror the waveform")
+    fast, _ = peaks(edit("waveform-fast", "--clip-speed", "2"), voice)
+    require(len(fast) == 90 and min(fast[19:22]) > 10 and max(fast[45:]) == 0,
+            "Waveform did not retime with the constant-speed edit")
+    values = dict(inFrom=0.5, inTo=1, outFrom=2, outTo=3, startSpeed=0.5, endSpeed=2)
+    ramp, ramp_key = peaks(edit("waveform-ramp", "--speed-ramp", json.dumps(values)), voice)
+    ramp_onset = next(index for index, peak in enumerate(ramp) if peak > 10)
+    require(ramp_key not in (key, reverse_key) and ramp_onset > 47 and max(ramp[-25:]) == 0,
+            "Waveform did not stretch the slow section of the speed ramp")
+
+    muted = room.with_name("ducking-voice-muted.room")
+    require(peaks(muted, voice) == (base, key), "Muting a track discarded its source waveform")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3394,6 +3440,8 @@ def main():
         verify_loudness_export(room, invocation, tool, None if args.prepare_only else probe,
                                None if args.prepare_only else melt)
         print("PASS: target LUFS, true peak limiting, WAV and marked MP4 timing", flush=True)
+        verify_waveforms(room, invocation, tool)
+        print("PASS: source waveform peaks, move cache, trim, reverse and speed ramps", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

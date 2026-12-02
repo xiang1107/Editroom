@@ -1025,6 +1025,78 @@ def caption_segments(blocks, track, fps):
     return segments
 
 
+def waveform_key(clip, path, asset_duration):
+    media = path.stat()
+    recipe = [path.as_posix(), media.st_size, media.st_mtime_ns, asset_duration]
+    recipe.extend(clip.get(key) for key in ("sourceStart", "duration", "speed", "ramp", "reversed"))
+    return sha256(json.dumps(recipe, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def clip_waveform(clip, media, asset_duration, ffmpeg):
+    duration = float(clip["duration"])
+    speed = playback_rate(clip.get("speed"))
+    ramp = clip_ramp(clip, speed)
+    start = float(clip["sourceStart"])
+    buckets = min(384, max(1, math.ceil(duration * 45)))
+    positions = (duration * index / buckets for index in range(buckets + 1))
+    bounds = [ramp.source(start, offset) if ramp else start + offset * float(speed) for offset in positions]
+    backwards = bool(clip.get("reversed"))
+    if backwards:
+        bounds = [asset_duration - bound for bound in reversed(bounds)]
+    rate = 48000
+    first = max(0, round(bounds[0] * rate))
+    stops = [max(first, round(time * rate)) for time in bounds[1:]]
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(first / rate),
+               "-i", str(media), "-map", "0:a:0", "-ac", "2", "-ar", str(rate),
+               "-t", str(max(1, stops[-1] - first) / rate), "-f", "s16le", "pipe:1"]
+    peaks = []
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as decoding:
+        cursor = first
+        for stop in stops:
+            pending = stop - cursor
+            peak = 0
+            while pending > 0:
+                chunk = decoding.stdout.read(min(pending, 8192) * 4)
+                if not chunk:
+                    break
+                samples = array("h", chunk)
+                if sys.byteorder == "big":
+                    samples.byteswap()
+                peak = max(peak, max(abs(value) for value in samples))
+                pending -= len(samples) // 2
+            peaks.append(round(peak * 255 / 32768))
+            cursor = stop
+        while decoding.stdout.read(8192):
+            pass
+    if decoding.returncode:
+        return []
+    return peaks[::-1] if backwards else peaks
+
+
+def read_waveforms(room, selected, ffmpeg):
+    project = read_room(room)["project"]
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    wanted = {identifier.lower() for identifier in selected}
+    ffmpeg = find_tool(ffmpeg)
+    waveforms = {}
+    for clip in project["clips"]:
+        if clip["kind"] != "audio" or (wanted and clip["id"].lower() not in wanted):
+            continue
+        asset = assets.get((clip.get("assetID") or "").lower())
+        if asset is None:
+            continue
+        media = media_location(asset, room.parent)
+        if media is None:
+            continue
+        try:
+            key = waveform_key(clip, media, asset["duration"])
+        except OSError:
+            continue
+        if key not in waveforms:
+            waveforms[key] = clip_waveform(clip, media, float(asset["duration"]), ffmpeg)
+    return waveforms
+
+
 def load_timeline(room, saved=None):
     if saved is None:
         saved = read_room(room)
@@ -1108,6 +1180,11 @@ def load_timeline(room, saved=None):
             matched = sequence_for_asset(asset)
             if matched is not None:
                 shown["canMatchSequence"] = (matched[:2] != (width, height) or abs(float(matched[2] - fps)) >= 0.001)
+        if kind == "audio" and media is not None and not media["offline"]:
+            try:
+                shown["waveformKey"] = waveform_key(clip, Path(media["path"]), asset["duration"])
+            except OSError:
+                pass
         if kind == "video":
             shown["grade"] = clip.get("grade")
             shown["hueSaturation"] = clip.get("hueSaturation")
@@ -3576,6 +3653,8 @@ def main():
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--waveforms", action="store_true", help="Read source audio peaks for the timeline")
+    parser.add_argument("--waveform-clip", action="append", default=[], metavar="CLIP")
     parser.add_argument("--measure-loudness", action="store_true", help="Measure integrated loudness and mix peaks")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable used for loudness analysis")
     parser.add_argument("--playback-preview", action="store_true",
@@ -3667,6 +3746,8 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if args.waveform_clip and not args.waveforms:
+        parser.error("--waveform-clip requires --waveforms")
     if args.loudness_target is not None and (args.render is None or args.frame is not None or args.playback_preview):
         parser.error("--loudness-target requires a video or audio export")
     if args.frame is not None and (args.export_range is not None or args.playback_preview):
@@ -3756,9 +3837,11 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
-    if args.measure_loudness and (args.render is not None or saving or args.new or args.workspace_copy is not None
-                                 or operation is not None):
-        parser.error("Measure loudness without rendering, saving or editing")
+    if (args.measure_loudness or args.waveforms) and (args.render is not None or saving or args.new
+                                                      or args.workspace_copy is not None or operation is not None):
+        parser.error("Audio analysis requires a project without rendering, saving or editing")
+    if args.measure_loudness and args.waveforms:
+        parser.error("Choose one audio analysis operation")
     if saving and (args.render is not None or args.workspace_copy is not None):
         parser.error("Project saving cannot be combined with rendering or opening a working copy")
     if (args.replace_project is None) != (args.expected_hash is None):
@@ -3779,6 +3862,9 @@ def main():
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
+        if args.waveforms:
+            print(json.dumps(read_waveforms(room, args.waveform_clip, args.ffmpeg)))
+            return 0
         if args.new:
             timeline = new_project(room)
             if args.workspace_copy is not None:

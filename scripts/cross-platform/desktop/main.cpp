@@ -202,7 +202,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("linked").toBool(), clip.value("canMatchSequence").toBool(),
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
                                    clip.value("reversed").toBool(), clip.value("ramp").toObject(),
-                                   clip.value("sourceStart").toDouble(), clip.value("sourceEnd").toDouble()});
+                                   clip.value("sourceStart").toDouble(), clip.value("sourceEnd").toDouble(),
+                                   clip.value("waveformKey").toString()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -274,6 +275,7 @@ public:
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
         connectJob(playbackJob_, [this](bool ok) { finishPlaybackPreview(ok); });
+        connectJob(waveformJob_, [this](bool ok) { finishWaveforms(ok); });
         connectPlayback();
         connect(new QShortcut(QKeySequence(Qt::Key_Space), this), &QShortcut::activated, this,
                 [this] { togglePlayback(); });
@@ -357,12 +359,13 @@ protected:
             });
             return;
         }
+        closing_ = true;
+        if (waveformJob_.state() != QProcess::NotRunning) waveformJob_.kill();
         if (!busy()) {
             pausePlayback(false);
             QMainWindow::closeEvent(event);
             return;
         }
-        closing_ = true;
         pausePlayback(false);
         seekTimer_.stop();
         updateActions();
@@ -2332,6 +2335,7 @@ private:
         }
         showMarkers(project.markers);
         timeline_->setProject(frames_, fps_, project.tracks, project.markers);
+        requestWaveforms();
         if (!project.focusClip.isEmpty()) timeline_->selectClip(project.focusClip);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
         out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
@@ -2420,6 +2424,25 @@ private:
         statusBar()->showMessage(rangeOnly ? tr("Measuring marked range...") : tr("Measuring mix loudness..."));
         run(exportJob_, arguments);
         updateActions();
+    }
+
+
+    void requestWaveforms() {
+        if (closing_ || room_.isEmpty() || waveformJob_.state() != QProcess::NotRunning) return;
+        waveformBatch_ = timeline_->missingWaveforms();
+        if (waveformBatch_.isEmpty()) return;
+        QStringList arguments{room_, "--waveforms", "--ffmpeg", ffmpeg_};
+        for (const auto &request : waveformBatch_) arguments << "--waveform-clip" << request.first;
+        run(waveformJob_, arguments);
+    }
+
+    void finishWaveforms(bool ok) {
+        const auto data = waveformJob_.readAllStandardOutput();
+        waveformJob_.readAllStandardError();
+        if (closing_) return;
+        const auto peaks = ok ? QJsonDocument::fromJson(data).object() : QJsonObject{};
+        timeline_->receiveWaveforms(std::exchange(waveformBatch_, {}), peaks);
+        if (ok) QTimer::singleShot(0, this, [this] { requestWaveforms(); });
     }
 
     void finishMeasurement(bool ok) {
@@ -2792,6 +2815,8 @@ private:
     QProcess previewJob_;
     QProcess exportJob_;
     QProcess playbackJob_;
+    QProcess waveformJob_;
+    QList<QPair<QString, QString>> waveformBatch_;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QAudioOutput audioOutput_;
 #endif

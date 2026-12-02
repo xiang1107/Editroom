@@ -101,6 +101,8 @@ Move the playhead over a caption and use **Captions → Edit caption at playhead
 
 Open an audio track’s menu and choose **Audio ducking** to lower it under another audio track. Select the track carrying the voice and set the gain while that track has sound. A short pause keeps the background lowered, and a longer pause lets it recover. Muted and excluded solo tracks do not trigger ducking.
 
+Audio clips show source waveforms on the timeline once their media has been read. The waveforms follow trims, constant speed changes, speed ramps and reverse playback. Muted tracks retain their waveforms.
+
 Use **Export → Measure mix loudness** or **Measure marked range loudness** to inspect the current audio mix. The report shows integrated LUFS, sample peak in dBFS and true peak in dBTP. An interval shorter than 400 ms can show peaks even when integrated loudness is unavailable.
 
 Choose **Export → Loudness target** before exporting MP4 or WAV. The presets are **As mixed**, **−14 LUFS** for web and YouTube, **−16 LUFS** for podcasts, and **−23 LUFS** for broadcast. The selected target applies to both full and marked-range exports. A look-ahead limiter protects true peaks when the requested gain would push them above the ceiling.
