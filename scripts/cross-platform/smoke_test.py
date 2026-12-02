@@ -1605,6 +1605,55 @@ def verify_captions(room, invocation, tool, melt=None):
             and sum(first) / len(first) < sum(last) / len(last), "Marked video export lost word highlighting")
 
 
+def verify_caption_style(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+    source = room.with_name("captions-imported.room")
+    settings = dict(size=130, y=0.4, highlight=False, outline=False,
+                    textColor=dict(r=1, g=0, b=1, a=1),
+                    highlightColor=dict(r=1, g=0.8, b=0, a=0.8),
+                    outlineColor=dict(r=0, g=0.2, b=0, a=0.5))
+
+    def apply_style(project, name, style):
+        output = room.with_name(name + ".room")
+        plan = json.loads(subprocess.check_output([*command, str(project), "--caption-style", json.dumps(style),
+                                                   "--save-copy", str(output)], encoding="utf-8"))
+        return output, plan
+
+    styled, plan = apply_style(source, "caption-restyled", settings)
+    visible = plan["captionSegments"]
+    require(len(visible) == 1 and visible[0]["caption"]["lit"] is None
+            and visible[0]["caption"]["style"] == settings,
+            "Caption style did not reach the complete caption block")
+    _, patched = apply_style(styled, "caption-patch", dict(outline=True))
+    require(patched["captions"]["style"] == dict(settings, outline=True),
+            "Changing the outline discarded other caption style choices")
+    _, hidden = apply_style(room.with_name("captions-hidden.room"), "caption-hidden-style", settings)
+    require(hidden["captions"] == dict(style=settings, hidden=True) and not hidden["captionSegments"],
+            "Editing a hidden caption track showed it or lost its style")
+    rejected = room.with_name("caption-style-rejected.room")
+    for project, values in ((room, settings), (source, dict(y=2)), (source, dict(size=27)),
+                            (source, dict(textColor=dict(settings["textColor"], a=-1)))):
+        result = subprocess.run([*command, str(project), "--caption-style", json.dumps(values),
+                                 "--save-copy", str(rejected)], capture_output=True)
+        require(result.returncode and not rejected.exists(), "An invalid caption style was saved")
+
+    if melt is None:
+        return
+    original = room.with_name("caption-first-word.png")
+    edited = room.with_name("caption-style-frame.png")
+    subprocess.run([*command, str(styled), "--render", str(edited), "--melt", melt, "--frame", "25"], check=True)
+
+    def positions(frame, selects):
+        data = ffmpeg(tool, "-i", str(frame), "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "-")
+        return [index // 320 for index, (r, g, b) in enumerate(struct.iter_unpack("BBB", data)) if selects(r, g, b)]
+
+    old_y = positions(original, lambda r, g, b: min(r, g, b) > 150)
+    new_y = positions(edited, lambda r, g, b: r > 170 and g < 100 and b > 150)
+    require(len(new_y) > 100 and old_y and 60 < sum(new_y) / len(new_y) < 85
+            and sum(old_y) / len(old_y) > 125,
+            "Caption color, size or position failed to reach the rendered frame")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3094,6 +3143,8 @@ def main():
         print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
         verify_captions(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: timed transcript captions, highlights, linked trims, corrections and marked export", flush=True)
+        verify_caption_style(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: caption style colors, text size, placement, highlighting and visibility", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

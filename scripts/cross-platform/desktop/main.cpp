@@ -116,6 +116,7 @@ struct ProjectView {
     QString focusClip;
     QJsonObject sequenceSuggestion;
     std::optional<bool> captionsVisible;
+    QJsonObject captionStyle;
     std::vector<TimelineTrack> tracks;
     std::vector<TimelineMarker> markers;
     std::vector<MediaEntry> media;
@@ -145,8 +146,11 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.focusFrame = root.value("focusFrame").toInt(-1);
     project.focusClip = root.value("focusClip").toString();
     project.sequenceSuggestion = root.value("sequenceSuggestion").toObject();
-    if (root.value("captions").isObject())
-        project.captionsVisible = !root.value("captions").toObject().value("hidden").toBool();
+    if (root.value("captions").isObject()) {
+        const auto captions = root.value("captions").toObject();
+        project.captionsVisible = !captions.value("hidden").toBool();
+        project.captionStyle = captions.value("style").toObject();
+    }
     for (const auto &value : root.value("mediaAssets").toArray()) {
         const auto asset = value.toObject();
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
@@ -485,6 +489,8 @@ private:
         });
         showCaptionsAction_->setObjectName("showCaptions");
         showCaptionsAction_->setCheckable(true);
+        captionStyleAction_ = captions->addAction(tr("Caption style..."), this, [this] { setCaptionStyle(); });
+        captionStyleAction_->setObjectName("setCaptionStyle");
 
         auto *tracks = menuBar()->addMenu(tr("&Tracks"));
         addVideoTrack_ = tracks->addAction(tr("Add video track"), this, [this] { addTrack("video"); });
@@ -820,6 +826,89 @@ private:
                                                             tr("Timed transcript (*.json)"));
         if (!filename.isEmpty())
             applyTimelineEdit({"--attach-transcript", filename, "--selected-clip", id});
+    }
+
+    void setCaptionStyle() {
+        if (!captionStyleAction_->isEnabled()) return;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Caption style"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *size = new QDoubleSpinBox;
+        size->setObjectName("captionStyleSize");
+        size->setRange(28, 140);
+        size->setValue(captionStyle_.value("size").toDouble(64));
+        layout->addRow(tr("Text size"), size);
+        auto *y = new QDoubleSpinBox;
+        y->setObjectName("captionStyleY");
+        y->setRange(0, 100);
+        y->setSuffix("%");
+        y->setValue(captionStyle_.value("y").toDouble(0.78) * 100);
+        layout->addRow(tr("Vertical position"), y);
+        auto *highlight = new QCheckBox(tr("Highlight the current word"));
+        highlight->setObjectName("captionStyleHighlight");
+        highlight->setChecked(captionStyle_.value("highlight").toBool(true));
+        layout->addRow(highlight);
+
+        QColor text = Qt::white;
+        QColor highlighted = QColor::fromRgbF(1, 0.84, 0.25);
+        QColor edge = Qt::black;
+        const auto addColor = [&](const QString &key, const QString &label, QColor &color) {
+            const auto saved = captionStyle_.value(key).toObject();
+            if (!saved.isEmpty())
+                color = QColor::fromRgbF(saved.value("r").toDouble(), saved.value("g").toDouble(),
+                                         saved.value("b").toDouble(), saved.value("a").toDouble(1));
+            auto *button = new QPushButton(color.name());
+            button->setObjectName(QStringLiteral("captionStyle-") + key);
+            connect(button, &QPushButton::clicked, &dialog, [&dialog, button, &color, label] {
+                const auto selected = QColorDialog::getColor(color, &dialog, label, QColorDialog::ShowAlphaChannel);
+                if (!selected.isValid()) return;
+                color = selected;
+                button->setText(color.name());
+            });
+            layout->addRow(label, button);
+            return button;
+        };
+        auto *textButton = addColor("textColor", tr("Text color"), text);
+        auto *highlightButton = addColor("highlightColor", tr("Highlight color"), highlighted);
+        connect(highlight, &QCheckBox::toggled, highlightButton, &QPushButton::setEnabled);
+        highlightButton->setEnabled(highlight->isChecked());
+
+        auto *outline = new QCheckBox(tr("Draw text outline"));
+        outline->setObjectName("captionStyleOutline");
+        outline->setChecked(captionStyle_.value("outline").toBool(true));
+        layout->addRow(outline);
+        auto *outlineButton = addColor("outlineColor", tr("Outline color"), edge);
+        connect(outline, &QCheckBox::toggled, outlineButton, &QPushButton::setEnabled);
+        outlineButton->setEnabled(outline->isChecked());
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::Reset);
+        layout->addRow(buttons);
+        connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &dialog, [&] {
+            size->setValue(64);
+            y->setValue(78);
+            highlight->setChecked(true);
+            outline->setChecked(true);
+            text = Qt::white;
+            highlighted = QColor::fromRgbF(1, 0.84, 0.25);
+            edge = Qt::black;
+            textButton->setText(text.name());
+            highlightButton->setText(highlighted.name());
+            outlineButton->setText(edge.name());
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        const auto components = [](const QColor &color) {
+            return QJsonObject{{"r", color.redF()}, {"g", color.greenF()}, {"b", color.blueF()}, {"a", color.alphaF()}};
+        };
+        const QJsonObject style{{"size", size->value()}, {"y", y->value() / 100},
+                                {"highlight", highlight->isChecked()}, {"outline", outline->isChecked()},
+                                {"textColor", components(text)}, {"highlightColor", components(highlighted)},
+                                {"outlineColor", components(edge)}};
+        const auto json = QString::fromUtf8(QJsonDocument(style).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--caption-style", json});
     }
 
     void setClipSpeedRamp() {
@@ -2122,6 +2211,7 @@ private:
         room_ = revision.filename;
         frames_ = project.frames;
         captionsVisible_ = project.captionsVisible;
+        captionStyle_ = project.captionStyle;
         fps_ = project.fps;
         frameSize_ = QSize(project.width, project.height);
         frameRate_ = project.frameRate;
@@ -2475,6 +2565,7 @@ private:
         attachTranscriptAction_->setEnabled(speedAction_->isEnabled() && (source->kind == "audio" || source->linked));
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
+        captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
         reverseAction_->setEnabled(speedAction_->isEnabled());
         reverseAction_->setText(source && source->reversed ? tr("Play clip forward") : tr("Reverse clip"));
         updatePlayheadActions();
@@ -2536,6 +2627,7 @@ private:
     QString document_;
     QString documentHash_;
     std::optional<bool> captionsVisible_;
+    QJsonObject captionStyle_;
     QString pendingDocument_;
     QStringList pendingImport_;
     QString opening_;
@@ -2601,6 +2693,7 @@ private:
     QAction *speedRampAction_;
     QAction *attachTranscriptAction_;
     QAction *showCaptionsAction_;
+    QAction *captionStyleAction_;
     QAction *reverseAction_;
     QAction *framingAction_;
     QAction *zoomAction_;

@@ -2574,6 +2574,21 @@ def caption_visibility_copy(room, destination, visible):
     return write_project_copy(saved, room, destination)
 
 
+def caption_style_copy(room, destination, value):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    track = saved["project"].get("captions")
+    if not isinstance(track, dict):
+        raise ValueError("This project has no caption track")
+    changes = json.loads(value)
+    if not isinstance(changes, dict):
+        raise ValueError("Caption style must be an object")
+    style = dict(track.get("style") or {}, **changes)
+    caption_style(style)
+    track["style"] = style
+    return write_project_copy(saved, room, destination)
+
+
 def ass_color(color):
     red, green, blue, alpha = (round(255 * float(color[key])) for key in "rgba")
     return f"{255 - alpha:02X}", f"{blue:02X}{green:02X}{red:02X}"
@@ -3315,6 +3330,7 @@ def main():
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--attach-transcript", type=Path, help="Attach timed transcript JSON to selected audio")
+    edits.add_argument("--caption-style", metavar="JSON", help="Change the caption track style")
     edits.add_argument("--captions-visible", choices=("true", "false"), help="Set caption track visibility")
     edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
     edits.add_argument("--clip-drop-shadow", metavar="JSON", help="Set a visual clip shadow")
@@ -3422,6 +3438,8 @@ def main():
         operation = "update-title"
     if args.attach_transcript is not None:
         operation = "attach-transcript"
+    if args.caption_style is not None:
+        operation = "caption-style"
     if args.captions_visible is not None:
         operation = "captions-visible"
     if args.speed_ramp is not None:
@@ -3465,7 +3483,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap", "captions-visible"):
+    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "close-gap", "captions-visible", "caption-style"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
@@ -3577,6 +3595,8 @@ def main():
                                               args.attach_transcript.resolve())
         elif operation == "captions-visible":
             timeline = caption_visibility_copy(room, args.save_copy.resolve(), args.captions_visible == "true")
+        elif operation == "caption-style":
+            timeline = caption_style_copy(room, args.save_copy.resolve(), args.caption_style)
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
