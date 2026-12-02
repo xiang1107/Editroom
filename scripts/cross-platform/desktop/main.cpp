@@ -957,6 +957,7 @@ private:
         kind->setObjectName("clipTransitionKind");
         kind->addItem(tr("None"), "none");
         kind->addItem(tr("Dip to black"), "dipToBlack");
+        kind->addItem(tr("Dissolve"), "dissolve");
         kind->setCurrentIndex(std::max(0, kind->findData(transition.value("kind").toString())));
         layout->addRow(tr("Transition"), kind);
         auto *duration = new QDoubleSpinBox;

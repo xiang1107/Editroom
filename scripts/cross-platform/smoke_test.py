@@ -728,6 +728,92 @@ def verify_dip_to_black(room, invocation, tool, melt=None):
             "Aligned linked sound did not fade down and back up")
 
 
+def verify_dissolve(room, invocation, tool, melt=None):
+    command = invocation[:-1]
+
+    def save(document, label):
+        source = room.with_name(label + ".room")
+        source.write_text(json.dumps(document), encoding="utf-8")
+        return source
+
+    def dissolve(source, clip, label):
+        destination = room.with_name(label + ".room")
+        plan = json.loads(subprocess.check_output(
+            [*command, str(source), "--selected-clip", clip["id"], "--clip-transition", "dissolve", "0.4",
+             "--save-copy", str(destination)], encoding="utf-8"))
+        return destination, plan
+
+    document = touching_fixture(room)
+    original = document["project"]["clips"]
+    source = save(document, "dissolve-source")
+    head, plan = dissolve(source, original[1], "dissolve-head")
+    updated = json.loads(head.read_text(encoding="utf-8"))["project"]["clips"]
+    transition = dict(kind="dissolve", duration=0.4)
+    require(updated == [original[0], dict(original[1], transitionIn=transition), *original[2:]],
+            "Dissolve changed clips that already had usable media handles")
+    video = next(track["clips"] for track in plan["tracks"] if track["kind"] == "video")
+    require(video[1]["start"] == 33 and video[1]["source"] == 3 and video[0]["end"] == 45,
+            "Dissolve did not use the footage before the incoming clip")
+
+    trailing = touching_fixture(room)
+    tail_clips = trailing["project"]["clips"]
+    for clip in (tail_clips[1], tail_clips[3]):
+        clip["sourceStart"] = 0
+    tail, plan = dissolve(save(trailing, "dissolve-tail-source"), tail_clips[1], "dissolve-tail")
+    video = next(track["clips"] for track in plan["tracks"] if track["kind"] == "video")
+    require(video[0]["end"] == 57 and video[1]["start"] == 45,
+            "Dissolve did not fall back to the outgoing handle")
+
+    no_room = touching_fixture(room)
+    clips = no_room["project"]["clips"]
+    clips[0]["duration"] = clips[2]["duration"] = 2
+    for clip in (clips[1], clips[3]):
+        clip.update(start=2, sourceStart=0)
+    link = uid("next after dissolve")
+    following = dict(clips[1], id=uid("following picture"), start=3, duration=0.4, linkID=link)
+    following_sound = dict(clips[3], id=uid("following sound"), start=3, duration=0.4, linkID=link)
+    clips.extend((following, following_sound))
+    shortened, _ = dissolve(save(no_room, "dissolve-full-source"), clips[1], "dissolve-shortened")
+    updated = json.loads(shortened.read_text(encoding="utf-8"))["project"]["clips"]
+    require(all(updated[index]["sourceStart"] == 0.4 and updated[index]["duration"] == 0.6 for index in (1, 3))
+            and updated[4]["start"] == updated[5]["start"] == 2.6,
+            "Dissolve did not make room through linked edits and following clips")
+
+    if melt is None:
+        return
+
+    def render(source, filename, *options):
+        output = room.with_name(filename)
+        subprocess.run([*command, str(source), "--render", str(output), "--melt", melt, *options], check=True)
+        return output
+
+    def colors(output):
+        data = ffmpeg(tool, "-i", str(output), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                      "-f", "rawvideo", "-threads", "1", "-")
+        return [data[i:i + 3] for i in range(0, len(data), 3)]
+
+    def mixed(color):
+        return 65 < color[0] < 185 and 25 < color[1] < 100 and color[2] < 50
+
+    head_colors = colors(render(head, "dissolve-head.mp4"))
+    tail_colors = colors(render(tail, "dissolve-tail.mp4"))
+    require(len(head_colors) == len(tail_colors) == 75
+            and mixed(head_colors[39]) and mixed(tail_colors[51]),
+            f"Dissolves did not overlap both pictures: {head_colors[39]}, {tail_colors[51]}")
+    verify_pixel(15, head_colors[30])
+    verify_pixel(45, head_colors[47])
+    verify_pixel(15, tail_colors[45])
+    cut = colors(render(head, "dissolve-range.mp4", "--export-range", "37", "49"))
+    require(len(cut) == 12 and mixed(cut[2]), "Marked export omitted the transition handle")
+
+    audio = mono_samples(tool, render(head, "dissolve-audio.wav"))
+    before, after = tone_amplitude(audio, 0.85, 440), tone_amplitude(audio, 2.0, 880)
+    cross_left, cross_right = tone_amplitude(audio, 1.25, 440), tone_amplitude(audio, 1.25, 880)
+    require(before > 500 and after > 500 and before * 0.55 < cross_left < before * 0.88
+            and after * 0.55 < cross_right < after * 0.88,
+            f"Linked sound did not use an equal-power crossfade: {before:.0f}, {after:.0f}, {cross_left:.0f}, {cross_right:.0f}")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -2193,6 +2279,8 @@ def main():
         print("PASS: independent horizontal and vertical animation with zoom and marked exports", flush=True)
         verify_dip_to_black(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: dip-to-black picture and aligned audio through the cut and marked export", flush=True)
+        verify_dissolve(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: dissolve using incoming or outgoing handles, linked audio and marked exports", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

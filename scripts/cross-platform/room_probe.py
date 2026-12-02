@@ -84,10 +84,11 @@ def fade_value(progress, curve):
     return x
 
 
-def opacity_keyframes(length, fps, fade_in, in_curve, fade_out, out_curve, dips=()):
+def opacity_keyframes(length, fps, fade_in, in_curve, fade_out, out_curve, transitions=(), fade_bounds=None):
     in_frames, out_frames = fade_in * fps, fade_out * fps
-    first_end = min(length - 1, math.ceil(in_frames))
-    last_start = max(0, math.floor(length - out_frames))
+    fade_start, fade_end = fade_bounds or (0, length)
+    first_end = min(length - 1, math.ceil(fade_start + in_frames))
+    last_start = max(0, math.floor(fade_end - out_frames))
     positions = {0, length - 1, first_end}
     if last_start < length:
         positions.add(last_start)
@@ -95,17 +96,17 @@ def opacity_keyframes(length, fps, fade_in, in_curve, fade_out, out_curve, dips=
         step = max(1, math.ceil((end - start) / 256))
         positions.update(range(start, end, step))
 
-    for _, start, end in dips:
+    for _, start, end in transitions:
         first, last = max(0, math.floor(start)), min(length - 1, math.ceil(end))
         if first <= last:
             positions.update(range(first, last + 1, max(1, math.ceil((last - first) / 256))))
             positions.add(last)
 
     def opacity(frame_number):
-        head = fade_value(frame_number / in_frames, in_curve) if in_frames else 1
-        tail = fade_value((length - frame_number) / out_frames, out_curve) if out_frames else 1
+        head = fade_value((frame_number - fade_start) / in_frames, in_curve) if in_frames else 1
+        tail = fade_value((fade_end - frame_number) / out_frames, out_curve) if out_frames else 1
         value = min(head, tail)
-        for rising, start, end in dips:
+        for rising, start, end in transitions:
             progress = min(1, max(0, (frame_number - start) / (end - start)))
             value *= progress if rising else 1 - progress
         return value
@@ -116,8 +117,8 @@ def opacity_keyframes(length, fps, fade_in, in_curve, fade_out, out_curve, dips=
 def audio_volume_options(clip):
     gain = clip.get("gainDB", 0)
     fades = clip.get("audioFades")
-    dips = clip.get("audioDips", [])
-    if not fades and not dips:
+    transitions = clip.get("audioTransitionFades", [])
+    if not fades and not transitions:
         return {"av.volume": f"{gain}dB"} if gain else {}
     factors = []
     if fades:
@@ -127,9 +128,14 @@ def audio_volume_options(clip):
         if fade_out:
             factors.append(fade_factor(f"({end}-t)/{fade_out}", out_curve))
     envelope = [f"min({factors[0]},{factors[1]})"] if len(factors) == 2 else factors
-    for rising, start, end in dips:
-        progress = fade_factor(f"(t-{start})/{end - start}", "linear")
-        envelope.append(progress if rising else f"(1-{progress})")
+    transition_factors = []
+    for rising, start, end, power in transitions:
+        delta = f"(t-{start})" if rising else f"({end}-t)"
+        progress = fade_factor(f"{delta}/{end - start}", "linear")
+        transition_factors.append(f"sin(PI/2*{progress})" if power else progress)
+    if transition_factors:
+        envelope.append(f"min({transition_factors[0]},{transition_factors[1]})"
+                        if len(transition_factors) == 2 else transition_factors[0])
     envelope = "*".join(envelope)
     return {"position": "source", "av.eval": "frame",
             "av.volume": f"pow(10,{gain}/20)*({envelope})"}
@@ -210,7 +216,7 @@ def validate_clip(clip, kind):
                               "voiceIsolation"))
     transition = clip.get("transitionIn")
     if transition is not None:
-        valid = (kind == "video" and isinstance(transition, dict) and transition.get("kind") == "dipToBlack")
+        valid = (kind == "video" and isinstance(transition, dict) and transition.get("kind") in ("dipToBlack", "dissolve"))
         if not valid:
             raise ValueError(f"Clip {clip['id']} uses an unsupported transition")
         duration = float(transition["duration"])
@@ -251,42 +257,97 @@ def transition_neighbors(project, fps):
     return neighbors
 
 
-def dip_edges(project, neighbors, fps):
+def clip_frames(clip, fps):
+    start = Fraction(str(clip["start"]))
+    return frame(start, fps), frame(start + Fraction(str(clip["duration"])), fps)
+
+
+def media_handles(clip, length, assets, fps):
+    if not plays_source(clip):
+        return math.inf, math.inf
+    asset = assets.get((clip.get("assetID") or "").lower())
+    if asset is None:
+        return 0, 0
+    speed = playback_rate(clip.get("speed"))
+    head = frame(Fraction(str(clip["sourceStart"])) / speed, fps)
+    available = frame(Fraction(str(asset["duration"])) / speed, fps)
+    return head, max(0, available - head - length)
+
+
+def transition_layout(project, neighbors, assets, fps):
+    layout = {}
+    if not any(isinstance(clip.get("transitionIn"), dict) for clip in project["clips"]):
+        return layout
     audio = {}
     for clip in project["clips"]:
-        if clip["kind"] == "audio" and clip.get("linkID") and not clip.get("reversed"):
+        if clip["kind"] == "audio" and clip.get("linkID") and not clip.get("reversed") and not clip.get("ramp"):
             audio.setdefault(clip["linkID"].lower(), {})[clip["trackID"].lower()] = clip
 
-    def length(clip):
-        start = Fraction(str(clip["start"]))
-        return frame(start + Fraction(str(clip["duration"])), fps) - frame(start, fps)
+    def plan(clip):
+        return layout.setdefault(clip["id"], dict(lead=0, tail=0, fades=[]))
 
-    edges = {}
     for incoming in project["clips"]:
         transition = incoming.get("transitionIn")
         outgoing = neighbors.get(incoming["id"])
-        if not outgoing or not isinstance(transition, dict) or transition.get("kind") != "dipToBlack":
+        if not outgoing or not isinstance(transition, dict):
             continue
-        out_length, in_length = length(outgoing), length(incoming)
-        half = min(float(transition["duration"]) * float(fps) / 2, out_length, in_length)
-        if not math.isfinite(half) or half < 0.5:
+        kind, seconds = transition.get("kind"), float(transition["duration"])
+        if not math.isfinite(seconds) or seconds <= 0:
             continue
-        edges.setdefault(outgoing["id"], []).append((False, out_length - half, out_length))
-        edges.setdefault(incoming["id"], []).append((True, 0, half))
+        out_start, cut = clip_frames(outgoing, fps)
+        _, in_end = clip_frames(incoming, fps)
+        out_length, in_length = cut - out_start, in_end - cut
+        lead = tail = 0
+        if kind == "dipToBlack":
+            half = min(seconds * float(fps) / 2, out_length, in_length)
+            if half < 0.5:
+                continue
+            first, last = cut - half, cut + half
+            plan(outgoing)["fades"].append((False, first, cut, False))
+            plan(incoming)["fades"].append((True, cut, last, False))
+        elif kind == "dissolve":
+            want = frame(min(seconds, float(min(out_length, in_length) / fps)), fps)
+            head, _ = media_handles(incoming, in_length, assets, fps)
+            _, end_room = media_handles(outgoing, out_length, assets, fps)
+            if want <= 0 or max(head, end_room) < 1:
+                continue
+            if head >= want or (end_room < want and head >= end_room):
+                lead = min(want, head)
+                plan(incoming)["lead"] = lead
+            else:
+                tail = min(want, end_room)
+                plan(outgoing)["tail"] = tail
+            first, last = cut - lead, cut + tail
+            plan(incoming)["fades"].append((True, first, last, False))
+        else:
+            continue
 
         if outgoing["kind"] != "video" or incoming["kind"] != "video":
             continue
         outgoing_audio = audio.get((outgoing.get("linkID") or "").lower(), {})
         incoming_audio = audio.get((incoming.get("linkID") or "").lower(), {})
-        cut = frame(incoming["start"], fps)
         for track in outgoing_audio.keys() & incoming_audio.keys():
             before, after = outgoing_audio[track], incoming_audio[track]
-            before_length = length(before)
-            if frame(before["start"], fps) + before_length != cut or frame(after["start"], fps) != cut:
+            before_start, before_end = clip_frames(before, fps)
+            after_start, after_end = clip_frames(after, fps)
+            if before_end != cut or after_start != cut:
                 continue
-            edges.setdefault(before["id"], []).append((False, max(0, before_length - half), before_length))
-            edges.setdefault(after["id"], []).append((True, 0, min(length(after), half)))
-    return edges
+            outgoing_plan, incoming_plan = plan(before), plan(after)
+            if kind == "dissolve":
+                head, _ = media_handles(after, after_end - cut, assets, fps)
+                _, end_room = media_handles(before, cut - before_start, assets, fps)
+                outgoing_plan["tail"] = min(tail, end_room)
+                incoming_plan["lead"] = min(lead, head)
+                out_end, in_start = cut + outgoing_plan["tail"], cut - incoming_plan["lead"]
+            else:
+                out_end, in_start = cut, cut
+            out_begin, in_end = max(first, before_start), min(last, after_end)
+            power = kind == "dissolve"
+            if out_begin < out_end:
+                outgoing_plan["fades"].append((False, out_begin, out_end, power))
+            if in_start < in_end:
+                incoming_plan["fades"].append((True, in_start, in_end, power))
+    return layout
 
 
 def load_timeline(room, saved=None):
@@ -327,7 +388,7 @@ def load_timeline(room, saved=None):
                                             gainDB=track.get("gainDB", 0), clips=[])
 
     neighbors = transition_neighbors(project, fps)
-    dips = dip_edges(project, neighbors, fps)
+    transitions = transition_layout(project, neighbors, assets, fps)
     length = 0
     for clip in project["clips"]:
         track_id = clip["trackID"].lower()
@@ -404,17 +465,26 @@ def load_timeline(room, saved=None):
                 if source + end - start != available + 1 or not within_source:
                     raise ValueError(f"Clip {clip['id']} extends past its source")
                 source_limit = available
+        transition_plan = transitions.get(clip["id"], {})
+        lead, tail = transition_plan.get("lead", 0), transition_plan.get("tail", 0)
+        render_start, render_end = start - lead, end + tail
         if shown["offline"]:
-            offline_clips.append(dict(name=shown["name"], start=start, end=end))
+            offline_clips.append(dict(name=shown["name"], start=render_start, end=render_end))
         else:
-            entry = dict(id=clip["id"], start=start, end=end, source=source, path=shown["path"])
+            render_source = source - lead if plays_source(clip) else source
+            render_length = render_end - render_start
+            entry = dict(id=clip["id"], start=render_start, end=render_end, source=render_source, path=shown["path"])
+            if lead or tail:
+                entry.update(cutStart=start, cutEnd=end)
+            if lead and motions:
+                entry["framingOffset"] = -lead
             if framing:
                 entry["framing"] = framing
             entry.update(motions)
             if source_limit is not None:
                 entry["sourceLimit"] = source_limit
             if frozen_frame is not None:
-                entry.update(frozenFrame=frozen_frame, generatorLength=end - start)
+                entry.update(frozenFrame=frozen_frame, generatorLength=render_length)
             if speed != 1 or clip.get("reversed"):
                 entry["speed"] = -float(speed) if clip.get("reversed") else float(speed)
             fade_in, fade_out = float(shown["fadeIn"]), float(shown["fadeOut"])
@@ -424,12 +494,12 @@ def load_timeline(room, saved=None):
             if any(curve not in FADE_CURVES for curve in (in_curve, out_curve)):
                 raise ValueError(f"Clip {clip['id']} uses an invalid fade curve")
             if solid:
-                entry.update(color=solid_color(clip["color"]), generatorLength=end - start)
+                entry.update(color=solid_color(clip["color"]), generatorLength=render_length)
             if still:
-                entry.update(still=True, generatorLength=end - start)
+                entry.update(still=True, generatorLength=render_length)
             if title:
-                entry.update(title=title_style(clip["text"]), generatorLength=end - start)
-            clip_dips = dips.get(clip["id"], ())
+                entry.update(title=title_style(clip["text"]), generatorLength=render_length)
+            transition_fades = transition_plan.get("fades", ())
             if kind == "audio":
                 gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
@@ -439,19 +509,24 @@ def load_timeline(room, saved=None):
                 if fade_in or fade_out:
                     entry["audioFades"] = (float(source / fps), float((source + end - start) / fps),
                                            fade_in, in_curve, fade_out, out_curve)
-                if clip_dips:
-                    entry["audioDips"] = [(rising, float((source + first) / fps), float((source + last) / fps))
-                                          for rising, first, last in clip_dips if first < last]
-            elif fade_in or fade_out or clip_dips:
-                entry["videoFades"] = (source, end - start, fade_in, in_curve, fade_out, out_curve, clip_dips)
+                if transition_fades:
+                    origin = render_source - render_start
+                    entry["audioTransitionFades"] = [
+                        (rising, float((origin + first) / fps), float((origin + last) / fps), power)
+                        for rising, first, last, power in transition_fades]
+            elif fade_in or fade_out or transition_fades:
+                fades = [(rising, first - render_start, last - render_start)
+                         for rising, first, last, _ in transition_fades]
+                entry["videoFades"] = (render_source, render_length, fade_in, in_curve, fade_out, out_curve,
+                                       fades, (lead, lead + end - start))
             entries.append(entry)
 
     active_tracks = []
     for kind, number, _, track, entries in tracks.values():
         if not entries:
             continue
-        entries.sort(key=lambda entry: entry["start"])
-        if any(a["end"] > b["start"] for a, b in zip(entries, entries[1:])):
+        entries.sort(key=lambda entry: entry.get("cutStart", entry["start"]))
+        if any(a.get("cutEnd", a["end"]) > b.get("cutStart", b["start"]) for a, b in zip(entries, entries[1:])):
             raise ValueError(f"Overlapping clips on track {track['id']}")
         active_tracks.append(dict(kind=kind, number=number, locked=bool(track.get("locked")), clips=entries))
     points = {key: min(length, frame(project[key], fps)) for key in ("inPoint", "outPoint")
@@ -718,6 +793,36 @@ def clip_gain_copy(room, destination, clip_id, gain):
     return write_project_copy(saved, room, destination)
 
 
+def make_transition_room(project, incoming, outgoing, seconds, fps):
+    if not plays_source(incoming):
+        return
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    before, cut = clip_frames(outgoing, fps)
+    _, end = clip_frames(incoming, fps)
+    out_length, in_length = cut - before, end - cut
+    if out_length < 1 or in_length <= 1:
+        return
+    want = frame(min(seconds, float(min(out_length, in_length - 1) / fps)), fps)
+    head, _ = media_handles(incoming, in_length, assets, fps)
+    _, tail = media_handles(outgoing, out_length, assets, fps)
+    if want <= max(head, tail):
+        return
+    linked = [clip for clip in selected_group(project, incoming["id"]) if plays_source(clip)]
+    shortest = min(frame(clip["duration"], fps) for clip in linked)
+    space = min(want - head, shortest - 1)
+    if space < 1:
+        return
+    removed = Fraction(space, 1) / fps
+    previous_end = Fraction(str(incoming["start"])) + Fraction(str(incoming["duration"]))
+    for clip in linked:
+        speed = playback_rate(clip.get("speed"))
+        clip["sourceStart"] = float(Fraction(str(clip["sourceStart"])) + removed * speed)
+        clip["duration"] = float(Fraction(str(clip["duration"])) - removed)
+        fit_framing(clip)
+        limit_fades(clip)
+    pull_track_left(project, incoming["trackID"].lower(), previous_end, removed)
+
+
 def clip_transition_copy(room, destination, clip_id, kind, seconds):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -725,14 +830,17 @@ def clip_transition_copy(room, destination, clip_id, kind, seconds):
     clip = editable_clip(project, clip_id, "video")
     if kind == "none":
         clip.pop("transitionIn", None)
-    elif kind == "dipToBlack":
+    elif kind in ("dipToBlack", "dissolve"):
         duration = float(seconds)
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("Transition duration must be finite and positive")
         fps = Fraction(str(project["fps"])).limit_denominator(1001)
-        if clip["id"] not in transition_neighbors(project, fps):
+        previous = transition_neighbors(project, fps).get(clip["id"])
+        if previous is None:
             raise ValueError("The selected clip needs a touching clip before it on the same track")
         clip["transitionIn"] = dict(clip.get("transitionIn") or {}, kind=kind, duration=duration)
+        if kind == "dissolve":
+            make_transition_room(project, clip, previous, duration, fps)
     else:
         raise ValueError("Choose a supported transition")
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
@@ -1914,10 +2022,47 @@ def track_geometry(clips, width, height, fps):
     return ";".join(f"{position}={geometry}" for position, geometry in values.items())
 
 
+def slice_clip(clip, start, end, timeline_start=0):
+    offset = start - clip["start"]
+    sliced = dict(clip, start=start - timeline_start, end=end - timeline_start, source=clip["source"] + offset)
+    if any(key in clip for key in FRAMING_MOTIONS):
+        sliced["framingOffset"] = clip.get("framingOffset", 0) + offset
+    return sliced
+
+
+def playback_lanes(tracks):
+    for track in tracks:
+        clips = track["clips"]
+        if all(first["end"] <= second["start"] for first, second in zip(clips, clips[1:])):
+            yield track
+            continue
+        begins, finishes = {}, {}
+        for index, clip in enumerate(clips):
+            begins.setdefault(clip["start"], []).append(index)
+            finishes.setdefault(clip["end"], []).append(index)
+        boundary = sorted(begins.keys() | finishes.keys())
+        active, lanes = set(), []
+        # Partition only the overlapping spans so chronology is preserved without making a track per cut.
+        for start, end in zip(boundary, boundary[1:]):
+            active.difference_update(finishes.get(start, ()))
+            active.update(begins.get(start, ()))
+            for index, clip_index in enumerate(sorted(active)):
+                if index == len(lanes):
+                    lanes.append([])
+                lane, clip = lanes[index], clips[clip_index]
+                if lane and lane[-1]["id"] == clip["id"] and lane[-1]["end"] == start:
+                    lane[-1]["end"] = end
+                else:
+                    lane.append(slice_clip(clip, start, end))
+        for lane in lanes:
+            yield dict(track, clips=lane)
+
+
 def write_mlt(timeline, destination):
     width, height = timeline["width"], timeline["height"]
     fps, length = Fraction(timeline["fps"]), timeline["frames"]
     aspect = Fraction(width, height)
+    tracks = list(playback_lanes(timeline["tracks"]))
     root = ET.Element("mlt", producer="timeline")
     ET.SubElement(root, "profile", width=str(width), height=str(height), progressive="1",
                   frame_rate_num=str(fps.numerator), frame_rate_den=str(fps.denominator),
@@ -1929,7 +2074,7 @@ def write_mlt(timeline, destination):
     playlist = ET.SubElement(root, "playlist", id="background")
     ET.SubElement(playlist, "entry", producer="black", **duration)
 
-    for number, track in enumerate(timeline["tracks"], 1):
+    for number, track in enumerate(tracks, 1):
         for index, clip in enumerate(track["clips"]):
             identifier = f"source{number}_{index}"
             if "color" in clip:
@@ -1991,10 +2136,10 @@ def write_mlt(timeline, destination):
 
     tractor = ET.SubElement(root, "tractor", id="timeline", **duration)
     ET.SubElement(tractor, "track", producer="background")
-    for number, track in enumerate(timeline["tracks"], 1):
+    for number, track in enumerate(tracks, 1):
         hide = "video" if track["kind"] == "audio" else "audio"
         ET.SubElement(tractor, "track", producer=f"track{number}", hide=hide)
-    for number, track in enumerate(timeline["tracks"], 1):
+    for number, track in enumerate(tracks, 1):
         if track["kind"] == "audio":
             transition = ET.SubElement(tractor, "transition", **duration)
             properties(transition, mlt_service="mix", a_track=0, b_track=number, always_active=1, sum=1)
@@ -2022,11 +2167,7 @@ def timeline_range(timeline, start, end):
         for clip in track["clips"]:
             head, tail = max(clip["start"], start), min(clip["end"], end)
             if head < tail:
-                offset = head - clip["start"]
-                cropped = dict(clip, start=head - start, end=tail - start, source=clip["source"] + offset)
-                if any(key in clip for key in FRAMING_MOTIONS):
-                    cropped["framingOffset"] = clip.get("framingOffset", 0) + offset
-                clips.append(cropped)
+                clips.append(slice_clip(clip, head, tail, timeline_start=start))
         if clips:
             tracks.append(dict(track, clips=clips))
     missing = [clip for clip in timeline["offlineClips"] if clip["start"] < end and clip["end"] > start]
@@ -2109,7 +2250,7 @@ def main():
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--clip-transition", nargs=2, metavar=("KIND", "SECONDS"),
-                       help="Set a transition into the selected clip (dipToBlack or none)")
+                       help="Set a transition into the selected clip (dipToBlack, dissolve, or none)")
     edits.add_argument("--clip-axis", nargs=2, metavar=("AXIS", "JSON"),
                        help="Animate a visual clip's x or y position, or set null to remove the move")
     edits.add_argument("--clip-zoom", metavar="JSON", help="Set a visual clip's zoom animation, or null to remove it")
