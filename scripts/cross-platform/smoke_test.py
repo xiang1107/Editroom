@@ -88,6 +88,123 @@ def make_fixture(directory, tool):
     return room
 
 
+def verify_music_beats(room, tool, melt):
+    directory = room.parent
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    music = directory / "accented rhythm.wav"
+    rate = 11025
+    samples = bytearray(rate * 9 * 2)
+    for beat in range(18):
+        first = round((0.2 + beat * 0.5) * rate)
+        level, frequency = (0.85, 65) if beat % 4 == 0 else (0.45, 95)
+        for index in range(round(0.07 * rate)):
+            elapsed = index / rate
+            pulse = (math.sin(math.tau * frequency * elapsed) + 0.22 * math.sin(math.tau * 1120 * elapsed))
+            value = round(26000 * level * pulse * math.exp(-65 * elapsed))
+            struct.pack_into("<h", samples, (first + index) * 2, value)
+    with wave.open(str(music), "wb") as recording:
+        recording.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        recording.writeframes(samples)
+
+    music_id = uid("music-beat-reference")
+    project["assets"].append(dict(id=music_id, name=music.name, kind="audio", path=str(music),
+                                  relativePath=music.name, duration=9, hasAudio=True))
+    red, blue, audio_left, audio_right = project["clips"]
+    project["audioTracks"][1]["locked"] = False
+    cut, end = 53 / FPS, 77 / FPS
+    red.update(start=0, duration=cut, linkID=uid("beat-left"))
+    blue.update(start=cut, duration=end - cut, trackID=red["trackID"], sourceStart=0.3, linkID=uid("beat-right"))
+    audio_left.update(start=0, duration=cut, trackID=audio_right["trackID"], linkID=red["linkID"])
+    audio_right.update(start=cut, duration=end - cut, sourceStart=0.3, linkID=blue["linkID"])
+    score = dict(audio_left, id=uid("score"), trackID=project["audioTracks"][0]["id"], assetID=music_id,
+                 start=0.5, sourceStart=0.5, duration=8)
+    score.pop("linkID")
+    project["clips"].append(score)
+    project["markers"] = [dict(id=uid("prior marker"), time=0.25, name="Existing", tint="yellow")]
+
+    source = directory / "music beats.room"
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    original = source.read_bytes()
+    invocation = [sys.executable, str(PROBE), str(source), "--selected-clip", score["id"], "--ffmpeg", tool]
+    marked = directory / "music beat markers.room"
+    markers_plan = json.loads(subprocess.check_output([*invocation, "--add-beat-markers", "--save-copy",
+                                                      str(marked)], encoding="utf-8"))
+    misses = [index for index in range(21, 256, 15)
+              if all(abs(marker["frame"] - index) > 1 for marker in markers_plan["markers"])]
+    bars = [marker["frame"] for marker in markers_plan["markers"] if marker["name"] == "Bar start"]
+    require(not misses and len(bars) == 4 and all(abs(a - b) <= 1 for a, b in zip(bars, range(66, 247, 60))),
+            f"Detected music grid or downbeats differ from known timing: {misses}, {bars}")
+    require(any(marker["name"] == "Existing" for marker in markers_plan["markers"]),
+            "Music analysis removed an existing marker")
+    repeated = directory / "duplicate beat markers.room"
+    duplicate = subprocess.run([sys.executable, str(PROBE), str(marked), *invocation[3:],
+                                "--add-beat-markers", "--save-copy", str(repeated)], capture_output=True)
+    require(duplicate.returncode != 0 and not repeated.exists(), "Music analysis duplicated existing beat markers")
+
+    aligned = directory / "music cuts aligned.room"
+    edit = ["--align-cuts-to-beat", red["trackID"]]
+    plan = json.loads(subprocess.check_output([*invocation, *edit, "--save-copy", str(aligned)], encoding="utf-8"))
+    edited = json.loads(aligned.read_text(encoding="utf-8"))["project"]
+    new_red, new_blue, new_left, new_right, new_score = edited["clips"]
+    boundary = plan["focusFrame"]
+    shift = (boundary - 53) / FPS
+    require(abs(boundary - 51) <= 1 and new_red["duration"] == new_left["duration"]
+            and round(new_blue["start"] * FPS) == boundary and new_right["start"] == new_blue["start"]
+            and abs(new_blue["sourceStart"] - (0.3 + shift)) < 1e-8
+            and new_right["sourceStart"] == new_blue["sourceStart"]
+            and abs(new_blue["start"] + new_blue["duration"] - end) < 1e-8 and new_score == score,
+            "Aligning to the beat did not roll the picture and its linked sound around fixed outer edges")
+    require(source.read_bytes() == original, "Beat editing altered the source project")
+    if melt is not None:
+        pixel = []
+        for project_file in (source, aligned):
+            still = project_file.with_suffix(".png")
+            subprocess.run([sys.executable, str(PROBE), str(project_file), "--melt", melt, "--frame", "52",
+                            "--render", str(still)], check=True, stdout=subprocess.DEVNULL)
+            pixel.append(tuple(ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                                      "-f", "rawvideo", "-threads", "1", "-")))
+        require(pixel[0][0] > 200 and pixel[1][1] > 100 and pixel[1][0] < 64,
+                f"Rendered picture did not change at the moved edit: {pixel}")
+
+    invalid = directory / "music cuts blocked.room"
+    result = directory / "unexpected.music.room"
+    project["audioTracks"][1]["locked"] = True
+    invalid.write_text(json.dumps(saved), encoding="utf-8")
+    blocked = subprocess.run([sys.executable, str(PROBE), str(invalid), *invocation[3:], *edit,
+                              "--save-copy", str(result)], capture_output=True, encoding="utf-8")
+    require(blocked.returncode != 0 and not result.exists(), "Align to music moved a locked linked clip")
+
+    project["audioTracks"][1]["locked"] = False
+    blue["sourceStart"] = 0
+    invalid.write_text(json.dumps(saved), encoding="utf-8")
+    no_handle = subprocess.run([sys.executable, str(PROBE), str(invalid), *invocation[3:], *edit,
+                                "--save-copy", str(result)], capture_output=True)
+    require(no_handle.returncode != 0 and not result.exists(), "Align to music extended past available source")
+
+    retimed = directory / "music reference reversed at half speed.room"
+    score.update(start=1, duration=16, speed=0.5, reversed=True)
+    retimed.write_text(json.dumps(saved), encoding="utf-8")
+    retimed_marked = directory / "retimed beat markers.room"
+    retimed_plan = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(retimed),
+        *invocation[3:], "--add-beat-markers", "--save-copy", str(retimed_marked)], encoding="utf-8"))
+    retimed_frames = [marker["frame"] for marker in retimed_plan["markers"] if marker["name"] != "Existing"]
+    expected = [round((1 + (8.5 - (0.7 + beat * 0.5)) / 0.5) * FPS) for beat in reversed(range(16))]
+    require(len(retimed_frames) == len(expected) and all(abs(a - b) <= 2 for a, b in zip(retimed_frames, expected)),
+            f"Beat mapping through reverse and half-speed was incorrect: {retimed_frames}, {expected}")
+
+    silent = directory / "silence for beat analysis.wav"
+    with wave.open(str(silent), "wb") as recording:
+        recording.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        recording.writeframes(bytes(len(samples)))
+    project["assets"][-1].update(path=str(silent), relativePath=silent.name)
+    invalid.write_text(json.dumps(saved), encoding="utf-8")
+    rejected = subprocess.run([sys.executable, str(PROBE), str(invalid), *invocation[3:],
+                               "--add-beat-markers", "--save-copy", str(result)], capture_output=True, encoding="utf-8")
+    require(rejected.returncode != 0 and "No steady beat" in rejected.stderr and not result.exists(),
+            "Music analysis generated a beat grid for silence")
+
+
 def verify_new_project(directory):
     output = directory / "new project.room"
     args = [sys.executable, str(PROBE), str(output)]
@@ -3689,6 +3806,8 @@ def main():
         print("PASS: linked speed changes, source trims, pitch, split playback and marked export", flush=True)
         verify_freeze(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: freeze frame ripple, trimmed source, linked audio, fades and marked export", flush=True)
+        verify_music_beats(room, tool, None if args.prepare_only else melt)
+        print("PASS: music beats, bar markers, linked rolling edits and isolated music", flush=True)
         verify_markers(room, invocation)
         print("PASS: marker import, add, rename, move, recolor, delete and clear", flush=True)
         verify_paste(room, invocation, tool, None if args.prepare_only else melt)

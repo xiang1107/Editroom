@@ -1097,6 +1097,163 @@ def read_waveforms(room, selected, ffmpeg):
     return waveforms
 
 
+def beat_onset_envelopes(media, start, duration, ffmpeg):
+    rate, size = 11025, 512
+    hop = size // 2
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(start),
+               "-i", str(media), "-map", "0:a:0", "-ac", "1", "-ar", str(rate),
+               "-t", str(duration), "-f", "f32le", "pipe:1"]
+    window = [0.5 - 0.5 * math.cos(math.tau * i / size) for i in range(size)]
+    bits = size.bit_length() - 1
+    indices = [int(f"{i:0{bits}b}"[::-1], 2) for i in range(size)]
+    stages = []
+    for power in range(1, bits + 1):
+        width = 1 << power
+        phases = [-math.tau * i / width for i in range(width // 2)]
+        stages.append((width, [complex(math.cos(angle), math.sin(angle)) for angle in phases]))
+
+    previous = [0.0] * (size // 2)
+    flux, bass = [], []
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as decoding:
+        first = decoding.stdout.read(hop * 4)
+        while len(first) == hop * 4:
+            second = decoding.stdout.read(hop * 4)
+            if len(second) != hop * 4:
+                break
+            samples = array("f", first + second)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            spectrum = [samples[i] * window[i] for i in indices]
+            for width, roots in stages:
+                half = width // 2
+                for base in range(0, size, width):
+                    for index, root in enumerate(roots, base):
+                        even = spectrum[index]
+                        odd = spectrum[index + half] * root
+                        spectrum[index], spectrum[index + half] = even + odd, even - odd
+            total, low = 0.0, 0.0
+            for index in range(1, len(previous)):
+                magnitude = math.log1p(abs(spectrum[index]) * 20 / size)
+                change = max(0.0, magnitude - previous[index])
+                total += change
+                if index * rate < 150 * size:
+                    low += change
+                previous[index] = magnitude
+            flux.append(total)
+            bass.append(low)
+            first = second
+        if decoding.wait():
+            raise ValueError("Could not decode the selected music clip")
+    return flux, bass, rate / hop
+
+
+def local_onsets(envelope, radius):
+    prefix = [0.0]
+    for value in envelope:
+        prefix.append(prefix[-1] + value)
+    result = []
+    for index, value in enumerate(envelope):
+        left, right = max(0, index - radius), min(len(envelope), index + radius + 1)
+        result.append(max(0.0, value - (prefix[right] - prefix[left]) / (right - left)))
+    return result
+
+
+def detect_music_beats(media, start, duration, ffmpeg):
+    if duration < 6:
+        raise ValueError("Select a music clip with at least six seconds of source audio")
+    flux, bass, analysis_rate = beat_onset_envelopes(media, start, duration, ffmpeg)
+    if len(flux) < 5.8 * analysis_rate or max(flux, default=0) < 0.015:
+        raise ValueError("No steady beat was found in the selected music")
+    radius = max(1, int(analysis_rate / 4))
+    onsets, low = local_onsets(flux, radius), local_onsets(bass, radius)
+    power = sum(value * value for value in onsets)
+    if power <= 1e-8:
+        raise ValueError("No steady beat was found in the selected music")
+
+    # Search the same range and tempo preference as the macOS music analyzer.
+    first_lag, last_lag = int(60 * analysis_rate / 180), math.ceil(60 * analysis_rate / 70)
+    scores = {}
+    for lag in range(first_lag - 1, last_lag + 2):
+        correlation = sum(a * b for a, b in zip(onsets, onsets[lag:])) / power
+        scores[lag] = correlation * math.exp(-0.5 * (math.log2(analysis_rate / (2 * lag)) / 0.9) ** 2)
+    lag = max(range(first_lag, last_lag + 1), key=scores.__getitem__)
+    if scores[lag] < 0.16:
+        raise ValueError("No steady beat was found in the selected music")
+    lower, middle, upper = (scores[lag + shift] for shift in (-1, 0, 1))
+    curvature = lower - 2 * middle + upper
+    period = lag + max(-0.5, min(0.5, (lower - upper) / (2 * curvature))) if curvature < 0 else float(lag)
+
+    flux_peak, bass_peak = max(onsets), max(low)
+    bass_scale = max(bass_peak, flux_peak * 0.04)
+    pulse = [value / flux_peak + bottom / bass_scale for value, bottom in zip(onsets, low)]
+    phase_bins = [0.0] * math.ceil(period * 2)
+    for i, value in enumerate(pulse):
+        phase_bins[min(len(phase_bins) - 1, int((i % period) * 2))] += value
+    phase = max(range(len(phase_bins)), key=lambda i: (phase_bins[i] + 0.5 * (
+        phase_bins[i - 1] + phase_bins[(i + 1) % len(phase_bins)]))) / 2
+
+    # Track nearby attacks individually so edits also follow recordings with small tempo changes.
+    tracked = []
+    predicted = phase
+    search = max(1, math.ceil(period * 0.10))
+    threshold = max(pulse) * 0.08
+    while predicted < len(pulse):
+        expected = round(predicted)
+        candidates = range(max(0, expected - search), min(len(pulse), expected + search + 1))
+        strongest = max(candidates, key=pulse.__getitem__)
+        hit = pulse[strongest] >= threshold
+        tracked.append((float(strongest) if hit else predicted, hit))
+        predicted += period + ((strongest - predicted) * 0.45 if hit else 0)
+    hits = [index for index, (_, hit) in enumerate(tracked) if hit]
+    if len(hits) < 5 or len(hits) * 2 < hits[-1] - hits[0] + 1:
+        raise ValueError("No steady beat was found in the selected music")
+    grid = [point for point, _ in tracked[hits[0]:hits[-1] + 1]]
+
+    def bar_strength(phase):
+        accents = [low[round(point)] / bass_scale + 0.25 * onsets[round(point)] / flux_peak
+                   for point in grid[phase::4]]
+        return sum(accents) / len(accents)
+
+    bar = max(range(4), key=bar_strength)
+    tempo = 60 * analysis_rate * (len(grid) - 1) / (grid[-1] - grid[0])
+    # An onset lies near the center of the window, one hop after its first sample.
+    return tempo, [(start + (point + 1) / analysis_rate, i % 4 == bar) for i, point in enumerate(grid)]
+
+
+def timeline_beats(room, project, selected_clip, fps, ffmpeg):
+    reference = next((clip for clip in project["clips"] if clip["id"].lower() == selected_clip.lower()), None)
+    if reference is None or reference["kind"] != "audio":
+        raise ValueError("Select the music clip on an audio track")
+    asset = next((item for item in project["assets"]
+                  if item["id"].lower() == (reference.get("assetID") or "").lower()), None)
+    media = media_location(asset, room.parent) if asset is not None else None
+    if media is None:
+        raise ValueError("Locate the music file before detecting beats")
+
+    speed = playback_rate(reference.get("speed"))
+    ramp = clip_ramp(reference, speed)
+    source_start = float(reference["sourceStart"])
+    duration = Fraction(str(reference["duration"]))
+    source_end = float(clip_source_after(reference, duration, speed))
+    backwards = bool(reference.get("reversed"))
+    asset_duration = float(asset["duration"])
+    first, last = (asset_duration - source_end, asset_duration - source_start) if backwards else (
+        source_start, source_end)
+    tempo, beats = detect_music_beats(media, max(0.0, first), min(asset_duration, last) - max(0.0, first), ffmpeg)
+    start_frame, end_frame = clip_frames(reference, fps)
+    timeline_start = float(reference["start"])
+    points = {}
+    for source, bar in beats:
+        position = asset_duration - source if backwards else source
+        offset = ramp.span(source_start, position) if ramp else (position - source_start) / float(speed)
+        beat_frame = frame(timeline_start + offset, fps)
+        if start_frame <= beat_frame < end_frame:
+            points[beat_frame] = points.get(beat_frame, False) or bar
+    if not points:
+        raise ValueError("No detected beats fall within the selected clip")
+    return reference, tempo, dict(sorted(points.items()))
+
+
 def load_timeline(room, saved=None):
     if saved is None:
         saved = read_room(room)
@@ -1573,6 +1730,113 @@ def marker_copy(room, destination, *, add=None, edit=None, remove=None):
         project["markers"] = markers
     else:
         project.pop("markers", None)
+    return write_project_copy(saved, room, destination)
+
+
+def align_music_cuts(project, track_id, reference, beats, fps):
+    track = next((entry for entry in project["videoTracks"] if entry["id"].lower() == track_id.lower()), None)
+    if track is None or track.get("locked") or track.get("hidden"):
+        raise ValueError("Choose a visible, unlocked video track")
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    locked = locked_tracks(project)
+    lanes, groups = {}, {}
+    for clip in project["clips"]:
+        lanes.setdefault(clip["trackID"].lower(), []).append(clip)
+        if clip.get("linkID"):
+            groups.setdefault(clip["linkID"].lower(), []).append(clip)
+    neighbors = {}
+    for lane in lanes.values():
+        lane.sort(key=lambda clip: clip["start"])
+        for index, clip in enumerate(lane):
+            neighbors[clip["id"]] = (lane[index - 1] if index else None,
+                                     lane[index + 1] if index + 1 < len(lane) else None)
+    shots = lanes.get(track_id.lower(), [])
+    beat_frames = list(beats)
+    tolerance = int(Fraction(4, 25) * fps)
+    aligned = []
+
+    def roll_targets(shot):
+        return groups.get((shot.get("linkID") or "").lower(), [shot])
+
+    def can_roll(clip, other_group, cut, beat, outgoing):
+        first, last = clip_frames(clip, fps)
+        if clip is reference or clip["trackID"].lower() in locked or clip.get("transitionIn"):
+            return False
+        before, after = neighbors[clip["id"]]
+        if outgoing:
+            if last != cut or beat <= first or (after is not None and after.get("transitionIn")):
+                return False
+            if after is not None and after not in other_group and clip_frames(after, fps)[0] < beat:
+                return False
+            if beat <= cut or not plays_source(clip):
+                return True
+            asset = assets.get((clip.get("assetID") or "").lower())
+            if asset is None:
+                return False
+            source_end = clip_source_after(clip, Fraction(beat - first, 1) / fps)
+            return float(source_end) <= float(asset["duration"]) + 1e-7
+        if first != cut or beat >= last:
+            return False
+        if before is not None and before not in other_group and clip_frames(before, fps)[1] > beat:
+            return False
+        return (beat >= cut or not plays_source(clip)
+                or clip_source_after(clip, Fraction(beat - cut, 1) / fps) >= -1e-7)
+
+    for earlier, later in zip(shots, shots[1:]):
+        cut = clip_frames(earlier, fps)[1]
+        if cut != clip_frames(later, fps)[0]:
+            continue
+        left, right = roll_targets(earlier), roll_targets(later)
+        if any(clip in right for clip in left):
+            continue
+        near = beat_frames[bisect_left(beat_frames, cut - tolerance):bisect_right(beat_frames, cut + tolerance)]
+        if cut in near:
+            continue
+        for beat in sorted(near, key=lambda point: (abs(point - cut), point)):
+            if not all(can_roll(clip, right, cut, beat, True) for clip in left):
+                continue
+            if not all(can_roll(clip, left, cut, beat, False) for clip in right):
+                continue
+            at = Fraction(beat, 1) / fps
+            for clip in left:
+                clip["duration"] = float(at - Fraction(str(clip["start"])))
+                fit_framing(clip)
+                limit_fades(clip)
+            for clip in right:
+                first = Fraction(str(clip["start"]))
+                end = first + Fraction(str(clip["duration"]))
+                if plays_source(clip):
+                    source = clip_source_after(clip, Fraction(beat - cut, 1) / fps)
+                    clip["sourceStart"] = max(0.0, float(source))
+                clip.update(start=float(at), duration=float(end - at))
+                fit_framing(clip, float(at - first))
+                limit_fades(clip)
+            aligned.append(beat)
+            break
+    return aligned
+
+
+def music_edit_copy(room, destination, selected_clip, ffmpeg, track=None):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    timeline = load_timeline(room, saved)
+    fps = Fraction(timeline["fps"])
+    project = saved["project"]
+    reference, _, beats = timeline_beats(room, project, selected_clip, fps, ffmpeg)
+    if track is not None:
+        aligned = align_music_cuts(project, track, reference, beats, fps)
+        if not aligned:
+            raise ValueError("No movable video cuts are close to a detected beat")
+        return dict(write_project_copy(saved, room, destination), focusFrame=aligned[0])
+
+    used = {marker["frame"] for marker in timeline["markers"]}
+    markers = project.get("markers") or []
+    additions = [dict(id=new_id(), time=float(position / fps), name="Bar start" if bar else "Beat",
+                      tint="purple" if bar else "blue")
+                 for position, bar in beats.items() if position not in used]
+    if not additions:
+        raise ValueError("The detected beats already have timeline markers")
+    project["markers"] = markers + additions
     return write_project_copy(saved, room, destination)
 
 
@@ -4099,6 +4363,8 @@ def main():
                        help="Set the sequence dimensions and frame rate")
     edits.add_argument("--match-sequence", action="store_true",
                        help="Match sequence dimensions and frame rate to the selected video")
+    edits.add_argument("--add-beat-markers", action="store_true", help="Mark beats from the selected music clip")
+    edits.add_argument("--align-cuts-to-beat", metavar="VIDEO_TRACK", help="Align nearby cuts to the selected music")
     edits.add_argument("--add-marker", type=int, metavar="FRAME", help="Add a marker")
     edits.add_argument("--edit-marker", nargs=2, metavar=("MARKER", "SETTINGS_JSON"),
                        help="Change a marker's frame, name or color")
@@ -4179,6 +4445,8 @@ def main():
         operation = "match-sequence"
     if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
         operation = "marker"
+    if args.add_beat_markers or args.align_cuts_to_beat is not None:
+        operation = "music-beats"
     if args.append_media:
         operation = "append"
     if args.track_setting or args.track_duck or args.add_track or args.remove_track:
@@ -4254,7 +4522,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -4356,6 +4624,9 @@ def main():
         elif operation == "marker":
             timeline = marker_copy(room, args.save_copy.resolve(), add=args.add_marker,
                                    edit=args.edit_marker, remove=args.remove_marker)
+        elif operation == "music-beats":
+            timeline = music_edit_copy(room, args.save_copy.resolve(), args.selected_clip, args.ffmpeg,
+                                       args.align_cuts_to_beat)
         elif args.paste_clips:
             position, source, clip, scope = args.paste_clips
             if scope not in ("same", "other"):

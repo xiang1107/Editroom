@@ -751,11 +751,17 @@ private:
             applyTimelineEdit({"--match-sequence", "--selected-clip", timeline_->selectedClip()});
         });
         matchSequenceAction_->setObjectName("matchSequence");
+        alignMusicAction_ = sequence->addAction(tr("Align cuts to music beats..."), this,
+                                                [this] { editMusicBeats(true); });
+        alignMusicAction_->setObjectName("alignMusicCuts");
 
         auto *markers = menuBar()->addMenu(tr("&Markers"));
         addMarkerAction_ = markers->addAction(tr("Add or edit marker at playhead"), this, [this] { addMarker(); });
         addMarkerAction_->setShortcut(QKeySequence(Qt::Key_M));
         addMarkerAction_->setObjectName("addTimelineMarker");
+        beatMarkersAction_ = markers->addAction(tr("Add music beat markers"), this,
+                                               [this] { editMusicBeats(false); });
+        beatMarkersAction_->setObjectName("addMusicBeatMarkers");
         markerList_ = markers->addMenu(tr("Go to and edit"));
         markerList_->setObjectName("timelineMarkers");
         clearMarkerAction_ = markers->addAction(tr("Clear all markers"), this, [this] {
@@ -2243,6 +2249,34 @@ private:
         return found == markers_.end() ? nullptr : &*found;
     }
 
+    static bool canAlignMusicOnTrack(const TimelineTrack &track) {
+        return track.video && !track.locked && !track.hidden && track.clips.size() > 1;
+    }
+
+    void editMusicBeats(bool align) {
+        const auto *music = timeline_->selectedClipOfKind(false, true);
+        if (!music || music->offline) return;
+        QStringList arguments{"--selected-clip", music->id, "--ffmpeg", ffmpeg_};
+        if (align) {
+            QStringList labels, tracks;
+            for (const auto &track : timeline_->tracks()) {
+                if (!canAlignMusicOnTrack(track)) continue;
+                labels << tr("Video %1").arg(track.number);
+                tracks << track.id;
+            }
+            if (tracks.isEmpty()) return;
+            bool ok = false;
+            const auto target = QInputDialog::getItem(this, tr("Align cuts to music beats"),
+                tr("Video track"), labels, 0, false, &ok);
+            if (!ok) return;
+            arguments << "--align-cuts-to-beat" << tracks.at(labels.indexOf(target));
+        } else {
+            arguments << "--add-beat-markers";
+        }
+        statusBar()->showMessage(tr("Detecting music beats..."));
+        applyTimelineEdit(arguments);
+    }
+
     void addMarker() {
         const int frame = std::max(0, position_);
         const auto found = std::find_if(markers_.begin(), markers_.end(),
@@ -3154,6 +3188,11 @@ private:
         const auto *matched = timeline_->selectedClipOfKind(true, true);
         matchSequenceAction_->setEnabled(sequenceAction_->isEnabled() && matched && matched->canMatchSequence);
         addMarkerAction_->setEnabled(saveAsAction_->isEnabled());
+        const auto *music = timeline_->selectedClipOfKind(false, true);
+        beatMarkersAction_->setEnabled(addMarkerAction_->isEnabled() && music && !music->offline);
+        const auto &tracks = timeline_->tracks();
+        alignMusicAction_->setEnabled(beatMarkersAction_->isEnabled()
+                                      && std::any_of(tracks.begin(), tracks.end(), canAlignMusicOnTrack));
         clearMarkerAction_->setEnabled(addMarkerAction_->isEnabled() && !markers_.empty());
         markerList_->setEnabled(clearMarkerAction_->isEnabled());
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
@@ -3288,6 +3327,8 @@ private:
     QAction *sequenceAction_;
     QAction *matchSequenceAction_;
     QAction *addMarkerAction_;
+    QAction *beatMarkersAction_;
+    QAction *alignMusicAction_;
     QAction *clearMarkerAction_;
     QMenu *markerList_;
     std::vector<TimelineMarker> markers_;
