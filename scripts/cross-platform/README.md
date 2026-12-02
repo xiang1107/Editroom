@@ -172,13 +172,23 @@ Use **Magic → Open edit plan** to review and apply a JSON plan against the cur
 
 Plans can use `split_clip`, `trim_clip`, `move_clip`, `set_speed`, `delete_clips`, `set_transition`, `add_marker`, `add_title` and `set_sequence`. Run `room_probe.py PROJECT --preview-magic-plan PLAN` to check a plan from the command line.
 
+Use **Magic → Enable local MCP** to let a local MCP client inspect and edit the open project. Use **Copy MCP endpoint path** in the same menu to get its connection file. Set up a local stdio server in your client with this configuration, substituting the actual script and endpoint paths.
+
+```json
+{"command":"python3","args":["-B","/absolute/path/to/editroom_mcp.py","--endpoint","/absolute/path/to/endpoint.json"]}
+```
+
+For a source build, the bridge script is next to the executable. A DEB installation puts it in `/usr/libexec/editroom/`. For the Windows ZIP, use the full path to `bin\python.exe` as the command and `bin\editroom_mcp.py` as the script.
+
+The client can read the open project and media, preview an edit plan, apply a plan to the current revision, undo or redo, and control playback. Plan edits stay in the open project until you use **File → Save** and can be undone as a single edit. Disable **Enable local MCP** to disconnect the client. The connection listens on loopback and is off at startup.
+
 Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.
 
 Use **File → Keyboard shortcuts** to reassign or clear timeline and project commands. Editroom flags conflicts before saving. **Restore Defaults** restores the original keys. Changes apply to all projects on this computer.
 
 Press **Space** or click **Play** for continuous audio/video playback. The first play after opening or editing a project renders a temporary H.264 preview up to 960×540. Play and pause reuse the current preview cache. Turn on **Range → Loop playback** to repeat the marked interval, or the whole timeline when no range is marked. The loop setting is remembered. Timeline clicks and frame stepping pause playback and display the exact selected frame. Set in and out points with **I** and **O**, then choose the marked range in the Export menu for MP4 or WAV. Exports use the project settings and include unsaved edits.
 
-CMake prefers Qt 6 and can also build with Qt 5. Both require Qt Multimedia and an H.264/AAC playback backend. On Ubuntu with Qt 5, install `qtmultimedia5-dev libqt5multimedia5-plugins gstreamer1.0-libav`. The build copies `room_probe.py` next to the executable. Keep both files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`. Media import also needs FFprobe, which you can override with `--ffprobe`.
+CMake prefers Qt 6 and can also build with Qt 5. Both require Qt Multimedia and an H.264/AAC playback backend. On Ubuntu with Qt 5, install `qtmultimedia5-dev libqt5multimedia5-plugins gstreamer1.0-libav`. The build copies `room_probe.py` and `editroom_mcp.py` next to the executable. Keep these files together. At runtime, the desktop app uses Python and MLT from `PATH`, or accepts explicit paths with `--python` and `--melt`. Media import also needs FFprobe, which you can override with `--ffprobe`.
 
 The [cross-platform workflow](../../.github/workflows/cross-platform.yml) compiles and starts the Qt application and runs the same media suite on Ubuntu and a native Windows runner when the branch is pushed or reviewed.
 

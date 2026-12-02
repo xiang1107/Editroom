@@ -1,0 +1,191 @@
+"""Expose the open Editroom project to local MCP clients over stdio."""
+
+import argparse
+import json
+import socket
+import sys
+from pathlib import Path
+
+
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MAX_MESSAGE = 1 << 20
+MAX_REPLY = 16 << 20
+
+
+def tool(name, description, properties=None, required=(), *, read_only=False):
+    return dict(name=name, description=description,
+                inputSchema=dict(type="object", properties=properties or {}, required=list(required),
+                                 additionalProperties=False),
+                outputSchema={"type": "object"}, annotations=dict(readOnlyHint=read_only))
+
+
+def plan_step(name, fields, optional=()):
+    return {"type": "object", "properties": {"tool": {"const": name}, **fields},
+            "required": ["tool", *(key for key in fields if key not in optional)],
+            "additionalProperties": False}
+
+
+CLIP = {"type": "string", "description": "Clip ID from get_project."}
+SECONDS = {"type": "number", "minimum": 0, "description": "Timeline time or duration in seconds."}
+TEXT = {"type": "string", "minLength": 1}
+FLAG = {"type": "boolean"}
+PLAN = {
+    "type": "array", "minItems": 1, "maxItems": 100,
+    "items": {"oneOf": [
+        plan_step("split_clip", {"clip_id": CLIP, "at": SECONDS}),
+        plan_step("trim_clip", {"clip_id": CLIP, "start": SECONDS, "end": SECONDS}, ("start", "end")),
+        plan_step("move_clip", {"clip_id": CLIP, "start": SECONDS, "track": TEXT}, ("track",)),
+        plan_step("set_speed", {"clip_id": CLIP, "speed": {"type": "number", "exclusiveMinimum": 0}}),
+        plan_step("delete_clips", {"clip_ids": {"type": "array", "items": CLIP, "minItems": 1},
+                                   "ripple": FLAG}, ("ripple",)),
+        plan_step("set_transition", {"clip_id": CLIP, "kind": {"enum": ["none", "dipToBlack", "dissolve", "wipe"]},
+                                     "duration": SECONDS}, ("duration",)),
+        plan_step("add_marker", {"at": SECONDS}),
+        plan_step("add_title", {"text": TEXT, "start": SECONDS, "duration": SECONDS}, ("start", "duration")),
+        plan_step("set_sequence", {"width": {"type": "integer"}, "height": {"type": "integer"},
+                                   "fps": {"type": "number"}, "hdr": FLAG}, ("width", "height", "fps", "hdr")),
+    ]},
+}
+REVISION = {"type": "string", "description": "Revision received from get_project or preview_edit_plan."}
+TOOLS = (
+    tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
+    tool("list_media", "List source media in the open project.", read_only=True),
+    tool("preview_edit_plan", "Validate and describe a list of editing steps without applying them.",
+         {"steps": PLAN}, ("steps",), read_only=True),
+    tool("apply_edit_plan", "Apply the edits as one undoable change to the specified open revision.",
+         {"steps": PLAN, "revision": REVISION}, ("steps", "revision")),
+    tool("history", "Undo or redo one change in the open project.",
+         {"action": {"type": "string", "enum": ["undo", "redo"]}}, ("action",)),
+    tool("playback", "Play, pause, or seek the desktop viewer.",
+         {"action": {"type": "string", "enum": ["play", "pause", "seek"]}, "time": {"type": "number", "minimum": 0}},
+         ("action",)),
+)
+TOOLS_BY_NAME = {entry["name"]: entry for entry in TOOLS}
+
+
+def read_line(stream, limit):
+    payload = stream.readline(limit + 1)
+    if len(payload) > limit:
+        raise ValueError("The message exceeds the local Editroom limit")
+    if payload and not payload.endswith(b"\n"):
+        raise ValueError("The message is missing its terminator")
+    return payload
+
+
+def encode_message(value):
+    return (json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def desktop_request(endpoint_file, action, arguments):
+    try:
+        if endpoint_file.stat().st_size > 4096:
+            raise ValueError("Invalid endpoint file")
+        endpoint = json.loads(endpoint_file.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ValueError("Open Editroom and enable its local MCP connection first") from error
+    if not isinstance(endpoint, dict) or type(endpoint.get("port")) is not int or not 1 <= endpoint["port"] <= 65535:
+        raise ValueError("Invalid Editroom endpoint")
+    token = endpoint.get("token")
+    if not isinstance(token, str) or not 32 <= len(token) <= 128:
+        raise ValueError("Invalid Editroom endpoint token")
+    request = encode_message(dict(tool=action, arguments=arguments, token=token))
+    if len(request) > MAX_MESSAGE:
+        raise ValueError("The tool request is too large")
+    with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
+        server.sendall(request)
+        with server.makefile("rb") as replies:
+            payload = read_line(replies, MAX_REPLY)
+    if not payload:
+        raise ValueError("Editroom closed the connection")
+    reply = json.loads(payload)
+    if not isinstance(reply, dict) or ("error" in reply) == ("result" in reply):
+        raise ValueError("Invalid response from Editroom")
+    if "error" in reply:
+        raise ValueError(str(reply["error"]))
+    result = reply["result"]
+    if not isinstance(result, dict):
+        raise ValueError("Editroom returned an invalid tool result")
+    return result
+
+
+def rpc_error(identifier, code, message):
+    return dict(jsonrpc="2.0", id=identifier, error=dict(code=code, message=message))
+
+
+def handle_request(request, ask_desktop):
+    if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
+            or not isinstance(request.get("method"), str)):
+        return rpc_error(None, -32600, "Invalid Request")
+    if "id" not in request:
+        return None
+    identifier = request["id"]
+    if type(identifier) not in (str, int, float):
+        return rpc_error(None, -32600, "Invalid Request")
+    method = request["method"]
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        return rpc_error(identifier, -32602, "Invalid params")
+
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        version = requested if requested in VERSIONS else VERSIONS[0]
+        result = dict(protocolVersion=version, capabilities=dict(tools=dict(listChanged=False)),
+                      serverInfo=dict(name="editroom", version="1.0"),
+                      instructions="Inspect the project, preview edits, and pass its revision when applying a plan.")
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = dict(tools=TOOLS)
+    elif method in ("resources/list", "resources/templates/list", "prompts/list"):
+        result = {{"resources/list": "resources", "resources/templates/list": "resourceTemplates",
+                   "prompts/list": "prompts"}[method]: []}
+    elif method == "tools/call":
+        action = params.get("name")
+        arguments = params.get("arguments", {})
+        if not isinstance(action, str) or action not in TOOLS_BY_NAME or not isinstance(arguments, dict):
+            return rpc_error(identifier, -32602, "Unknown tool or invalid arguments")
+        try:
+            schema = TOOLS_BY_NAME[action]["inputSchema"]
+            if arguments.keys() - schema["properties"].keys() or set(schema["required"]) - arguments.keys():
+                raise ValueError("The tool arguments do not match its schema")
+            desktop = ask_desktop(action, arguments)
+            result = dict(content=[dict(type="text", text=json.dumps(desktop, ensure_ascii=False))],
+                          structuredContent=desktop)
+        except (OSError, ValueError) as error:
+            result = dict(content=[dict(type="text", text=str(error))], isError=True)
+    else:
+        return rpc_error(identifier, -32601, "Method not found")
+    return dict(jsonrpc="2.0", id=identifier, result=result)
+
+
+def serve(source, sink, ask_desktop):
+    while True:
+        try:
+            data = read_line(source, MAX_MESSAGE)
+        except ValueError as error:
+            sink.write(encode_message(rpc_error(None, -32600, str(error))))
+            sink.flush()
+            return
+        if not data:
+            return
+        try:
+            request = json.loads(data.decode("utf-8"))
+            response = handle_request(request, ask_desktop)
+            if response is None:
+                continue
+            output = encode_message(response)
+        except (UnicodeError, ValueError) as error:
+            output = encode_message(rpc_error(None, -32700, str(error)))
+        sink.write(output)
+        sink.flush()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endpoint", type=Path, required=True, help="Endpoint file displayed by Editroom")
+    options = parser.parse_args()
+    serve(sys.stdin.buffer, sys.stdout.buffer, lambda action, args: desktop_request(options.endpoint, action, args))
+
+
+if __name__ == "__main__":
+    main()

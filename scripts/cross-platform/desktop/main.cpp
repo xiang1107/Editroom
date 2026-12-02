@@ -1,3 +1,4 @@
+#include "local_mcp.h"
 #include "timeline.h"
 
 #include <QActionGroup>
@@ -9,6 +10,7 @@
 #endif
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
@@ -377,6 +379,9 @@ public:
         resize(1080, 710);
         setMinimumSize(620, 470);
         buildUi();
+        mcp_.dispatch = [this](const QString &tool, const QJsonObject &args, const auto &reply) {
+            runMcpTool(tool, args, reply);
+        };
 
         seekTimer_.setSingleShot(true);
         seekTimer_.setInterval(70);
@@ -394,6 +399,7 @@ public:
             showTrackMenu(track, position, gap);
         };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
+        connectJob(mcpPreviewJob_, [this](bool ok) { finishMcpPreview(ok); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
         connectJob(playbackJob_, [this](bool ok) { finishPlaybackPreview(ok); });
@@ -480,6 +486,8 @@ protected:
             return;
         }
         closing_ = true;
+        mcp_.stop();
+        if (mcpPreviewJob_.state() != QProcess::NotRunning) mcpPreviewJob_.kill();
         if (waveformJob_.state() != QProcess::NotRunning) waveformJob_.kill();
         if (!busy()) {
             pausePlayback(false);
@@ -787,6 +795,16 @@ private:
         auto *magic = menuBar()->addMenu(tr("&Magic"));
         magicPlanAction_ = magic->addAction(tr("Open edit plan..."), this, [this] { reviewMagicPlan(); });
         magicPlanAction_->setObjectName("openMagicPlan");
+        magic->addSeparator();
+        enableMcpAction_ = magic->addAction(tr("Enable local MCP"));
+        enableMcpAction_->setObjectName("enableLocalMcp");
+        enableMcpAction_->setCheckable(true);
+        connect(enableMcpAction_, &QAction::toggled, this, [this](bool enabled) { enableMcp(enabled); });
+        copyMcpEndpointAction_ = magic->addAction(tr("Copy MCP endpoint path"), this, [this] {
+            QApplication::clipboard()->setText(QDir::toNativeSeparators(mcp_.endpointFile()));
+        });
+        copyMcpEndpointAction_->setObjectName("copyMcpEndpointPath");
+        copyMcpEndpointAction_->setEnabled(false);
 
         auto *mediaMenu = menuBar()->addMenu(tr("&Media"));
         findSceneAction_ = mediaMenu->addAction(tr("Find by picture content..."), this,
@@ -1231,6 +1249,138 @@ private:
                            "--transcript-language", language->text(), "--ffmpeg", ffmpeg_,
                            "--selected-clip", id});
     }
+
+    void enableMcp(bool enabled) {
+        if (!enabled) {
+            mcp_.stop();
+        } else {
+            const auto folder = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+            const auto problem = mcp_.open(folder.isEmpty() ? QString{} : QDir(folder).filePath("mcp"));
+            if (!problem.isEmpty()) {
+                const QSignalBlocker blocked(enableMcpAction_);
+                enableMcpAction_->setChecked(false);
+                QMessageBox::warning(this, tr("Local MCP"), problem);
+            }
+        }
+        copyMcpEndpointAction_->setEnabled(!mcp_.endpointFile().isEmpty());
+    }
+
+    QString mcpRevision() const {
+        return mcpSession_ + "/" + QString::number(mcpRevisionNumber_);
+    }
+
+    QJsonObject mcpPosition() const {
+        return {{"revision", mcpRevision()}, {"frames", frames_},
+                {"playhead", fps_ > 0 ? std::max(0, position_) / fps_ : 0}};
+    }
+
+    void mcpPlan(const QJsonObject &arguments, bool apply, const LocalMcpEndpoint::Reply &reply) {
+        if (apply && arguments.value("revision").toString() != mcpRevision()) {
+            reply({{"error", tr("The project changed. Inspect the current revision and preview the plan again.")}});
+            return;
+        }
+        const auto steps = arguments.value("steps").toArray();
+        const auto data = QJsonDocument(QJsonObject{{"steps", steps}}).toJson(QJsonDocument::Compact);
+        if (steps.isEmpty() || steps.size() > 100 || data.size() > 256 * 1024) {
+            reply({{"error", tr("An edit plan needs 1 to 100 steps and must fit within 256 KiB.")}});
+            return;
+        }
+        if (!apply && mcpPreviewJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already checking an edit plan.")}});
+            return;
+        }
+        QTemporaryFile plan(workspace_.filePath("mcp-plan-XXXXXX.json"));
+        if (!plan.open() || plan.write(data) != data.size() || !plan.flush()) {
+            reply({{"error", tr("Could not prepare the MCP edit plan.")}});
+            return;
+        }
+        const auto filename = plan.fileName();
+        plan.setAutoRemove(false);
+        plan.close();
+        if (apply) {
+            mcpLoadReply_ = reply;
+            mcpPlanFile_ = filename;
+            statusBar()->showMessage(tr("Applying MCP edit plan..."));
+            if (!applyTimelineEdit({"--apply-magic-plan", filename})) {
+                mcpLoadReply_ = {};
+                mcpPlanFile_.clear();
+                QFile::remove(filename);
+                reply({{"error", tr("Could not start the edit plan.")}});
+            }
+            return;
+        }
+
+        mcpPreviewRevision_ = mcpRevision();
+        mcpPreviewFile_ = filename;
+        mcpPreviewReply_ = reply;
+        run(mcpPreviewJob_, {room_, "--preview-magic-plan", filename});
+    }
+
+    void finishMcpPreview(bool ok) {
+        QFile::remove(std::exchange(mcpPreviewFile_, {}));
+        const auto reply = std::exchange(mcpPreviewReply_, {});
+        auto result = QJsonDocument::fromJson(mcpPreviewJob_.readAllStandardOutput()).object();
+        if (ok && result.contains("steps")) {
+            result.insert("revision", mcpPreviewRevision_);
+            reply({{"result", result}});
+        } else {
+            reply({{"error", backendError(mcpPreviewJob_)}});
+        }
+        if (closing_) operationFinished();
+    }
+
+    void runMcpTool(const QString &tool, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (closing_ || !openButton_->isEnabled() || QApplication::activeModalWidget()) {
+            reply({{"error", tr("Editroom is busy with another edit or dialog.")}});
+            return;
+        }
+        if (room_.isEmpty()) {
+            reply({{"error", tr("Open an Editroom project first.")}});
+            return;
+        }
+        if (tool == "get_project" || tool == "list_media") {
+            QFile file(room_);
+            if (!file.open(QIODevice::ReadOnly)) {
+                reply({{"error", tr("Could not read the open project.")}});
+                return;
+            }
+            const auto project = QJsonDocument::fromJson(file.readAll()).object().value("project").toObject();
+            if (project.isEmpty()) {
+                reply({{"error", tr("Could not read the open project.")}});
+                return;
+            }
+            auto result = mcpPosition();
+            if (tool == "get_project") result.insert("project", project);
+            else result.insert("media", project.value("assets"));
+            reply({{"result", result}});
+        } else if (tool == "preview_edit_plan" || tool == "apply_edit_plan") {
+            mcpPlan(arguments, tool == "apply_edit_plan", reply);
+        } else if (tool == "history") {
+            const auto direction = arguments.value("action").toString();
+            if ((direction == "undo" && undoAction_->isEnabled()) || (direction == "redo" && redoAction_->isEnabled())) {
+                mcpLoadReply_ = reply;
+                restoreRevision(direction == "undo" ? LoadMode::Undo : LoadMode::Redo);
+            } else {
+                reply({{"error", tr("That history change is unavailable.")}});
+            }
+        } else if (tool == "playback") {
+            const auto action = arguments.value("action").toString();
+            const auto time = arguments.value("time").toDouble(-1);
+            if (action == "pause") pausePlayback();
+            else if (action == "play" && frames_ > 0) {
+                if (!playbackWanted_) togglePlayback();
+            } else if (action == "seek" && frames_ > 0 && time >= 0 && std::isfinite(time)) {
+                seek(qRound(std::min(time * fps_, static_cast<double>(frames_ - 1))));
+            } else {
+                reply({{"error", tr("Choose play, pause, or a valid timeline time.")}});
+                return;
+            }
+            reply({{"result", mcpPosition()}});
+        } else {
+            reply({{"error", tr("Unknown MCP tool.")}});
+        }
+    }
+
 
     void reviewMagicPlan() {
         if (!magicPlanAction_->isEnabled()) return;
@@ -2885,15 +3035,16 @@ private:
         applyTimelineEdit(arguments, playingVideo_);
     }
 
-    void applyTimelineEdit(const QStringList &edit, bool resumePlayback = false) {
-        if (!openButton_->isEnabled() || room_.isEmpty()) return;
+    bool applyTimelineEdit(const QStringList &edit, bool resumePlayback = false) {
+        if (!openButton_->isEnabled() || room_.isEmpty()) return false;
         const auto target = nextWorkingCopy();
-        if (target.isEmpty()) return;
+        if (target.isEmpty()) return false;
         QStringList arguments{room_};
         arguments << edit << "--save-copy" << target;
         if (resumePlayback) pausePlayback(false);
         resumeAfterEdit_ = resumePlayback;
         loadProject(LoadMode::Edit, target, position_, arguments);
+        return true;
     }
 
     void setTrackDucking(const QString &trackId, const QString &voiceId, double decibels) {
@@ -3175,7 +3326,14 @@ private:
 
     void finishOpen(bool ok) {
         const bool resume = std::exchange(resumeAfterEdit_, false);
-        if (closing_) { operationFinished(); return; }
+        const auto agentReply = std::exchange(mcpLoadReply_, {});
+        const auto planFile = std::exchange(mcpPlanFile_, {});
+        if (!planFile.isEmpty()) QFile::remove(planFile);
+        if (closing_) {
+            if (agentReply) agentReply({{"error", tr("Editroom is closing.")}});
+            operationFinished();
+            return;
+        }
         const auto project = ok ? decodeTimeline(load_.readAllStandardOutput()) : ProjectView{};
         const bool saving = loadMode_ == LoadMode::Save || loadMode_ == LoadMode::SaveAs;
         const bool opening = loadMode_ == LoadMode::Open || loadMode_ == LoadMode::New;
@@ -3184,7 +3342,8 @@ private:
             statusBar()->clearMessage();
             afterSave_ = {};
             if (loadMode_ == LoadMode::Import) pendingImport_.clear();
-            QMessageBox::warning(this, projectErrorTitle(), details);
+            if (agentReply) agentReply({{"error", details}});
+            else QMessageBox::warning(this, projectErrorTitle(), details);
             operationFinished();
             if (resume && frames_ && !closing_) beginPlayback();
             return;
@@ -3217,6 +3376,7 @@ private:
         if (opening) ++documentSerial_;
         const auto revision = applyRevision(project);
         room_ = revision.filename;
+        ++mcpRevisionNumber_;
         frames_ = project.frames;
         captionsVisible_ = project.captionsVisible;
         captionStyle_ = project.captionStyle;
@@ -3259,6 +3419,7 @@ private:
         const auto name = QFileInfo(document_).fileName();
         statusBar()->showMessage(projectStatus(name), 4000);
         operationFinished();
+        if (agentReply) agentReply({{"result", mcpPosition()}});
         if (resume && frames_ && !closing_) beginPlayback();
     }
 
@@ -3624,7 +3785,8 @@ private:
 
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
-            || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning;
+            || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning
+            || mcpPreviewJob_.state() != QProcess::NotRunning;
     }
 
     void updatePlayheadActions() {
@@ -3825,6 +3987,17 @@ private:
     QAction *findTranscriptAction_;
     QAction *findSceneAction_;
     QAction *magicPlanAction_;
+    QAction *enableMcpAction_;
+    QAction *copyMcpEndpointAction_;
+    LocalMcpEndpoint mcp_;
+    const QString mcpSession_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    quint64 mcpRevisionNumber_ = 0;
+    QProcess mcpPreviewJob_;
+    LocalMcpEndpoint::Reply mcpPreviewReply_;
+    QString mcpPreviewRevision_;
+    QString mcpPreviewFile_;
+    LocalMcpEndpoint::Reply mcpLoadReply_;
+    QString mcpPlanFile_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
     QAction *editCaptionAction_;

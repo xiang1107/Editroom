@@ -49,6 +49,7 @@ def assemble(prefix, desktop, bundle):
     bin_dir = bundle / "bin"
     copy(desktop, bin_dir / "Editroom.exe")
     copy(HERE / "room_probe.py", bin_dir / "room_probe.py")
+    copy(HERE / "editroom_mcp.py", bin_dir / "editroom_mcp.py")
     copy(HERE.parents[1] / "LICENSE", bundle / "LICENSE.txt")
     for name in PROGRAMS:
         copy(prefix / "bin" / name, bin_dir / name)
@@ -87,6 +88,8 @@ def verify(bundle, directory):
     environment["QT_QPA_PLATFORM"] = "offscreen"
     subprocess.run([str(bin_dir / "Editroom.exe"), "--help"], cwd=directory, env=environment,
                    check=True, timeout=30)
+    subprocess.run([str(bin_dir / "python.exe"), "-I", "-B", str(bin_dir / "editroom_mcp.py"), "--help"],
+                   cwd=directory, env=environment, stdout=subprocess.DEVNULL, check=True, timeout=30)
     test_scripts = directory / "test scripts"
     copy(HERE / "smoke_test.py", test_scripts / "smoke_test.py")
     copy(bin_dir / "room_probe.py", test_scripts / "room_probe.py")

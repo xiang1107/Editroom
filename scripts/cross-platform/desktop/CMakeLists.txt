@@ -3,18 +3,20 @@ project(EditroomDesktop VERSION 0.1.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 
-find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
-find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
+find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
+find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
 
 add_executable(editroom-desktop WIN32 main.cpp timeline.cpp)
 target_compile_features(editroom-desktop PRIVATE cxx_std_17)
 target_link_libraries(editroom-desktop PRIVATE
     Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Multimedia Qt${QT_VERSION_MAJOR}::MultimediaWidgets
+    Qt${QT_VERSION_MAJOR}::Network
 )
 set_target_properties(editroom-desktop PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/$<0:>"
 )
 configure_file(../room_probe.py bin/room_probe.py COPYONLY)
+configure_file(../editroom_mcp.py bin/editroom_mcp.py COPYONLY)
 
 set(EDITROOM_BACKEND_DIR "${CMAKE_INSTALL_LIBEXECDIR}/editroom")
 file(RELATIVE_PATH EDITROOM_BACKEND_RELATIVE
@@ -26,7 +28,7 @@ set(CMAKE_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
     OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
 )
 install(TARGETS editroom-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-install(FILES ../room_probe.py DESTINATION "${EDITROOM_BACKEND_DIR}")
+install(FILES ../room_probe.py ../editroom_mcp.py DESTINATION "${EDITROOM_BACKEND_DIR}")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     install(FILES linux/com.wonderassembly.Editroom.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
@@ -47,7 +49,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
         string(JOIN ", " CPACK_DEBIAN_PACKAGE_DEPENDS
             python3 melt ffmpeg
-            libqt6core6t64 libqt6gui6t64 libqt6widgets6t64 libqt6multimedia6 libqt6multimediawidgets6
+            libqt6core6t64 libqt6gui6t64 libqt6widgets6t64 libqt6network6t64 libqt6multimedia6 libqt6multimediawidgets6
             qt6-qpa-plugins gstreamer1.0-libav gstreamer1.0-plugins-good
         )
         set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "qt6-wayland")

@@ -44,6 +44,7 @@ jobs:
           desktop-file-validate /usr/share/applications/com.wonderassembly.Editroom.desktop
           editroom-desktop --help
           python3 -B /usr/libexec/editroom/room_probe.py build/ci-media/basic.room
+          python3 -I -B /usr/libexec/editroom/editroom_mcp.py --help
 
   ubuntu-hdr:
     name: Ubuntu 24.04 x64 with HDR
