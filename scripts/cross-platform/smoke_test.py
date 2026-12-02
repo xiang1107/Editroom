@@ -1940,6 +1940,39 @@ def verify_waveforms(room, invocation, tool):
     require(peaks(muted, voice) == (base, key), "Muting a track discarded its source waveform")
 
 
+def verify_playback_meter(room, invocation, tool, melt=None):
+    if melt is None:
+        return
+    session = json.loads(room.read_text(encoding="utf-8"))
+    project = session["project"]
+    clip = project["clips"][2]
+    clip.update(start=0, duration=2, sourceStart=0, linkID=None)
+    project["clips"] = [clip]
+    source = next(asset for asset in project["assets"] if asset["id"] == clip["assetID"])
+    audio = room.with_name("media & clips") / "stereo meter.wav"
+    ffmpeg(tool, "-f", "lavfi", "-i", r"aevalsrc=if(lt(t\,0.9)\,0.25*sin(2*PI*440*t)\,0)|"
+           r"if(gt(t\,1.1)\,0.15*sin(2*PI*880*t)\,0):s=48000:d=2:c=stereo", str(audio))
+    source.update(path=str(audio), relativePath=audio.relative_to(room.parent).as_posix(), duration=2)
+    project_file = room.with_name("stereo-meter.room")
+    project_file.write_text(json.dumps(session), encoding="utf-8")
+    command = [*invocation[:-1], str(project_file), "--playback-preview", "--playback-levels",
+               "--melt", melt, "--ffmpeg", tool]
+
+    def playback(name, *extra):
+        target = room.with_name(name)
+        report = json.loads(subprocess.check_output([*command, "--render", str(target), *extra], encoding="utf-8"))
+        require(target.is_file() and report["intervalMs"] == 40, "Playback did not create its cache and peak meter")
+        return report["peaks"]
+
+    whole = playback("stereo-meter-full.mp4")
+    require(50 <= len(whole) <= 52 and -170 < whole[10][0] < -80 and whole[10][1] <= -460
+            and max(whole[25]) <= -400 and whole[40][0] <= -460 and -220 < whole[40][1] < -130,
+            f"Stereo meter lost channel separation or silence: {whole[10]}, {whole[25]}, {whole[40]}")
+    marked = playback("stereo-meter-marked.mp4", "--export-range", "36", "54")
+    require(15 <= len(marked) <= 16 and marked[5][0] <= -460 and abs(marked[5][1] - whole[35][1]) < 20,
+            "Marked playback did not start its meter at the correct offset")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3442,6 +3475,8 @@ def main():
         print("PASS: target LUFS, true peak limiting, WAV and marked MP4 timing", flush=True)
         verify_waveforms(room, invocation, tool)
         print("PASS: source waveform peaks, move cache, trim, reverse and speed ramps", flush=True)
+        verify_playback_meter(room, invocation, tool, None if args.prepare_only else melt)
+        print("PASS: stereo playback peaks, silence and marked meter alignment", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

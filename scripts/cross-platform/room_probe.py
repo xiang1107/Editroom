@@ -3577,8 +3577,31 @@ def normalize_export(ffmpeg, draft, output, target, duration):
                     "-map", "0:a:0", "-c:a", codec, "-ar", "48000", str(output)], check=True)
 
 
+def playback_levels(ffmpeg, media):
+    rate = 48000
+    interval_ms = 40
+    sample_count = rate * interval_ms // 1000
+    command = [find_tool(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media),
+               "-map", "0:a:0", "-ac", "2", "-ar", str(rate), "-f", "f32le", "pipe:1"]
+    pairs = []
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as reading:
+        while chunk := reading.stdout.read(sample_count * 8):
+            samples = array("f", chunk)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            frame = []
+            for channel in (0, 1):
+                peak = max(map(abs, samples[channel::2]), default=0)
+                decibels = 20 * math.log10(max(peak, 0.001))
+                frame.append(round(min(6, decibels) * 10))
+            pairs.append(frame)
+    if reading.returncode:
+        pairs = []
+    return dict(intervalMs=interval_ms, peaks=pairs)
+
+
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
-           loudness_target=None, ffmpeg="ffmpeg"):
+           loudness_target=None, ffmpeg="ffmpeg", show_levels=False):
     source = timeline
     if export_range is not None:
         timeline = timeline_range(timeline, *export_range)
@@ -3644,7 +3667,15 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
             raise ValueError("MLT did not produce an output file")
         if normalize:
             normalize_export(ffmpeg, draft, result, loudness_target, timeline["frames"] / float(Fraction(timeline["fps"])))
+        levels = None
+        if show_levels and any(track["kind"] == "audio" for track in timeline["tracks"]):
+            try:
+                levels = playback_levels(ffmpeg, result)
+            except (OSError, ValueError):
+                # Audio metering is optional when a preview can still be played.
+                pass
         publish_new_file(result, output)
+        return levels
 
 
 def main():
@@ -3657,6 +3688,7 @@ def main():
     parser.add_argument("--waveform-clip", action="append", default=[], metavar="CLIP")
     parser.add_argument("--measure-loudness", action="store_true", help="Measure integrated loudness and mix peaks")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable used for loudness analysis")
+    parser.add_argument("--playback-levels", action="store_true", help="Include the stereo levels of the playback preview")
     parser.add_argument("--playback-preview", action="store_true",
                         help="Render a smaller MP4 for desktop timeline playback")
     parser.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
@@ -3746,6 +3778,8 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if args.playback_levels and not args.playback_preview:
+        parser.error("--playback-levels requires --playback-preview")
     if args.waveform_clip and not args.waveforms:
         parser.error("--waveform-clip requires --waveforms")
     if args.loudness_target is not None and (args.render is None or args.frame is not None or args.playback_preview):
@@ -3995,9 +4029,9 @@ def main():
         else:
             timeline = load_timeline(room)
         if args.render:
-            render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range,
-                   loudness_target=args.loudness_target, ffmpeg=args.ffmpeg)
-            print(args.render)
+            levels = render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range,
+                            loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, show_levels=args.playback_levels)
+            print(json.dumps(levels or {}) if args.playback_levels else args.render)
         elif args.measure_loudness:
             print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))
         else:

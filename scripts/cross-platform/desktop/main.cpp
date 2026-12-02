@@ -96,6 +96,49 @@ private:
     QString message_;
 };
 
+
+class StereoMeter : public QWidget {
+public:
+    explicit StereoMeter(QWidget *parent = nullptr) : QWidget(parent) {
+        setObjectName("stereoMeter");
+        setAccessibleName(tr("Stereo mix peaks"));
+        setToolTip(tr("Left and right peak levels during playback"));
+        setFixedSize(103, 28);
+    }
+
+    void setLevels(int left = -600, int right = -600) {
+        if (leftDb_ == left && rightDb_ == right) return;
+        leftDb_ = left;
+        rightDb_ = right;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        const auto draw = [&](const QString &label, int top, int level) {
+            painter.setPen(QColor("#a6b2c5"));
+            painter.drawText(QRect(0, top - 3, 13, 13), Qt::AlignCenter, label);
+            const int available = width() - 18;
+            const auto at = [=](int db) { return available * (std::clamp(db, -600, 0) + 600) / 600; };
+            const int length = at(level);
+            painter.fillRect(16, top, available, 6, QColor("#233044"));
+            const int yellow = at(-180), red = at(-60);
+            painter.fillRect(16, top, std::min(length, yellow), 6, QColor("#69bea2"));
+            if (length > yellow)
+                painter.fillRect(16 + yellow, top, std::min(length, red) - yellow, 6, QColor("#dfba6c"));
+            if (length > red)
+                painter.fillRect(16 + red, top, length - red, 6, QColor("#ed7567"));
+        };
+        draw(tr("L"), 5, leftDb_);
+        draw(tr("R"), 17, rightDb_);
+    }
+
+private:
+    int leftDb_ = -600;
+    int rightDb_ = -600;
+};
+
 struct MediaEntry {
     QString id;
     QString name;
@@ -277,6 +320,8 @@ public:
         connectJob(playbackJob_, [this](bool ok) { finishPlaybackPreview(ok); });
         connectJob(waveformJob_, [this](bool ok) { finishWaveforms(ok); });
         connectPlayback();
+        levelTimer_.setInterval(40);
+        connect(&levelTimer_, &QTimer::timeout, this, [this] { updateStereoMeter(); });
         connect(new QShortcut(QKeySequence(Qt::Key_Space), this), &QShortcut::activated, this,
                 [this] { togglePlayback(); });
         connect(new QShortcut(QKeySequence(Qt::Key_Left), this), &QShortcut::activated, this,
@@ -664,6 +709,8 @@ private:
         previewState_->setProperty("section", true);
         viewerBar->addWidget(previewState_);
         viewerBar->addWidget(positionLabel_);
+        stereoMeter_ = new StereoMeter;
+        viewerBar->addWidget(stereoMeter_);
         playButton_ = new QPushButton(tr("Play"));
         playButton_->setObjectName("playTimeline");
         playButton_->setToolTip(tr("Play or pause the timeline (Space)"));
@@ -2493,6 +2540,17 @@ private:
         operationFinished();
     }
 
+
+    void updateStereoMeter() {
+        const auto index = player_.position() / meterIntervalMs_;
+        if (!playingVideo_ || index < 0 || index >= stereoPeaks_.size()) {
+            stereoMeter_->setLevels();
+            return;
+        }
+        const auto peak = stereoPeaks_.at(index).toArray();
+        stereoMeter_->setLevels(peak.at(0).toInt(-600), peak.at(1).toInt(-600));
+    }
+
     void connectPlayback() {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
         // Leave the video clock independent of audio when no output device is available.
@@ -2580,6 +2638,7 @@ private:
         }
         if (cachedPlaybackFile_ != file && !cachedPlaybackFile_.isEmpty()) {
             QFile::remove(std::exchange(cachedPlaybackFile_, {}));
+            stereoPeaks_ = {};
         }
         if (QFile::exists(file)) {
             cachedPlaybackFile_ = file;
@@ -2590,7 +2649,8 @@ private:
             startVideoIfReady();
         } else if (playbackJob_.state() == QProcess::NotRunning) {
             renderingPlaybackFile_ = file;
-            QStringList arguments{room_, "--playback-preview", "--render", file, "--melt", melt_};
+            QStringList arguments{room_, "--playback-preview", "--playback-levels", "--render", file,
+                                  "--melt", melt_, "--ffmpeg", ffmpeg_};
             const auto span = playbackSpan();
             if (span.start > 0 || span.end < frames_) {
                 arguments << "--export-range" << QString::number(span.start) << QString::number(span.end);
@@ -2619,7 +2679,11 @@ private:
         // Round up to the first millisecond in the selected frame of the playback file.
         const auto offset = position_ - playbackSpan().start;
         player_.setPosition(qint64(std::ceil(offset * 1000.0 / fps_)));
-        if (playbackWanted_) player_.play();
+        if (playbackWanted_) {
+            player_.play();
+            updateStereoMeter();
+            levelTimer_.start();
+        }
     }
 
     void pausePlayback(bool showStill = true) {
@@ -2627,6 +2691,8 @@ private:
         playbackWanted_ = false;
         playbackTarget_.clear();
         playingVideo_ = false;
+        levelTimer_.stop();
+        stereoMeter_->setLevels();
         player_.pause();
         previewStack_->setCurrentWidget(preview_);
         previewState_->clear();
@@ -2638,6 +2704,7 @@ private:
         pausePlayback(false);
         player_.stop();
         ++projectGeneration_;
+        stereoPeaks_ = {};
         playbackSource_.clear();
         setPlaybackSource(QUrl{});
         if (!cachedPlaybackFile_.isEmpty()) QFile::remove(std::exchange(cachedPlaybackFile_, {}));
@@ -2654,9 +2721,12 @@ private:
 
     void finishPlaybackPreview(bool ok) {
         const auto file = std::exchange(renderingPlaybackFile_, {});
+        const auto report = QJsonDocument::fromJson(playbackJob_.readAllStandardOutput()).object();
         if (!closing_ && file == playbackFile()) {
             if (ok) {
                 cachedPlaybackFile_ = file;
+                meterIntervalMs_ = std::max(1, report.value("intervalMs").toInt(40));
+                stereoPeaks_ = report.value("peaks").toArray();
                 if (playbackWanted_) preparePlayback();
             } else if (playbackWanted_) {
                 playbackFailed(backendError(playbackJob_));
@@ -2830,6 +2900,9 @@ private:
     bool resumeAfterEdit_ = false;
     bool playingVideo_ = false;
     QTimer seekTimer_;
+    QTimer levelTimer_;
+    int meterIntervalMs_ = 40;
+    QJsonArray stereoPeaks_;
     int in_ = -1;
     int out_ = -1;
     int openingFrame_ = 0;
@@ -2923,6 +2996,7 @@ private:
     Preview *preview_;
     QStackedWidget *previewStack_;
     QPushButton *playButton_;
+    StereoMeter *stereoMeter_;
     TimelineView *timeline_;
 };
 
