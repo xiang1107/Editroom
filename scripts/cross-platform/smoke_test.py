@@ -1891,6 +1891,69 @@ def verify_caption_text(room, invocation, tool, melt=None):
             "Changing or clearing the caption did not update the preview")
 
 
+def verify_voice_isolation(room, tool, melt=None):
+    saved = json.loads(room.read_text(encoding="utf-8"))
+    project = saved["project"]
+    video, companion, audio, other = project["clips"]
+    asset = project["assets"][2]
+    mix = room.with_name("voice with a background tone.wav")
+    ffmpeg(tool, "-f", "lavfi", "-i", "aevalsrc=0.08*sin(2*PI*440*t)+0.12*sin(2*PI*880*t):s=48000:d=2",
+           "-ac", "2", str(mix))
+    stem = room.with_name("isolated voice fixture.wav")
+    ffmpeg(tool, "-f", "lavfi", "-i", "aevalsrc=0.08*sin(2*PI*440*t):s=48000:d=2", "-ac", "2", str(stem))
+    asset.update(path=str(mix), relativePath=mix.name, voiceStem=dict(
+        path="/Users/fixture/Originals/vocals.wav", relativePath=stem.name,
+        source=[mix.stat().st_size, mix.stat().st_mtime_ns]))
+    project["clips"] = [video, companion, audio]
+    audio.update(start=0.75, sourceStart=0.5, duration=1)
+    source = room.with_name("voice isolation.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    original = source.read_bytes()
+    invocation = [sys.executable, str(PROBE)]
+    render = []
+    for state, amount in (("off", "100"), ("on", "50"), ("on", "100")):
+        destination = room.with_name(f"voice-{state}-{amount}.room")
+        plan = json.loads(subprocess.check_output([*invocation, str(source), "--voice-isolation", state, amount,
+                                                  "--selected-clip", companion["id"], "--save-copy",
+                                                  str(destination)], encoding="utf-8"))
+        current = json.loads(destination.read_text(encoding="utf-8"))["project"]
+        edited = current["clips"][2]
+        require(current["clips"][:2] == [video, companion] and edited == dict(
+            audio, voiceIsolation=dict(on=state == "on", amount=float(amount))) and plan["focusClip"] == companion["id"],
+            "Voice isolation changed the selected picture, link, or unrelated clip settings")
+        render.append(destination)
+
+    bypass, blend, isolated = render
+    require(source.read_bytes() == original, "Voice isolation overwrote the source project")
+    if melt is not None:
+        signal = []
+        for sequence, preview in ((bypass, False), (blend, False), (isolated, False), (blend, True)):
+            output = sequence.with_suffix(".mp4" if preview else ".wav")
+            subprocess.run([*invocation, str(sequence), "--melt", melt, "--ffmpeg", tool,
+                            "--render", str(output), "--export-range", "30", "48",
+                            *(["--playback-preview"] if preview else [])], check=True)
+            samples = mono_samples(tool, output)
+            signal.append([tone_amplitude(samples, 0.2, frequency) for frequency in (440, 880)])
+        base, half, full, preview = signal
+        require(base[0] > 700 and base[1] > 1000 and
+                all(abs(pair[0] / base[0] - 1) < 0.06 for pair in (half, full, preview)) and
+                abs(half[1] / base[1] - 0.5) < 0.035 and abs(preview[1] / base[1] - 0.5) < 0.08 and
+                full[1] < 40, f"Voice isolation blend changed the voice, attenuation, or preview: {signal}")
+
+        asset["voiceStem"]["source"][-1] = 0
+        stale = room.with_name("stale voice stem.room")
+        audio["voiceIsolation"] = dict(on=True, amount=60)
+        stale.write_text(json.dumps(saved), encoding="utf-8")
+        check = subprocess.run([*invocation, str(stale), "--melt", melt, "--render",
+                                str(stale.with_suffix(".wav"))], capture_output=True, encoding="utf-8")
+        require(check.returncode != 0 and "Prepare voice isolation again" in check.stderr,
+                "Voice isolation silently used an outdated stem")
+    target = room.with_name("invalid voice percentage.room")
+    failed = subprocess.run([*invocation, str(source), "--voice-isolation", "on", "101",
+                             "--selected-clip", audio["id"], "--save-copy", str(target)], capture_output=True)
+    require(failed.returncode != 0 and not target.exists(), "Voice isolation accepted more than 100 percent")
+
+
 def verify_audio_ducking(room, invocation, tool, melt=None):
     command = invocation[:-1]
     document = json.loads(room.read_text(encoding="utf-8"))
@@ -3843,6 +3906,8 @@ def main():
         print("PASS: caption style colors, text size, placement, highlighting and visibility", flush=True)
         verify_caption_text(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: caption text edits, source-level fixes, merged timing and redraw", flush=True)
+        verify_voice_isolation(room, tool, None if args.prepare_only else melt)
+        print("PASS: voice isolation bypass, percent blend, linked audio and marked preview", flush=True)
         verify_audio_ducking(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: waveform-driven audio ducking, gain ramps, track states and marked release", flush=True)
         verify_loudness(room, invocation, tool, None if args.prepare_only else melt)

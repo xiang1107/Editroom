@@ -320,7 +320,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
                                    clip.value("freeze").toBool(), clip.value("speed").toDouble(1),
                                    clip.value("reversed").toBool(), clip.value("ramp").toObject(),
                                    clip.value("sourceStart").toDouble(), clip.value("sourceEnd").toDouble(),
-                                   clip.value("waveformKey").toString()});
+                                   clip.value("waveformKey").toString(), clip.value("linkID").toString(),
+                                   clip.value("voiceIsolation").toObject(), clip.value("voiceIsolationReady").toBool()});
         }
         project.tracks.push_back(std::move(track));
     }
@@ -680,6 +681,8 @@ private:
         duplicateAction_->setObjectName("duplicateClip");
         clipGainAction_ = edit->addAction(tr("Set audio clip gain..."), this, [this] { setClipGain(); });
         clipGainAction_->setObjectName("setAudioClipGain");
+        voiceIsolationAction_ = edit->addAction(tr("Voice isolation..."), this, [this] { setVoiceIsolation(); });
+        voiceIsolationAction_->setObjectName("voiceIsolation");
         detachAudioAction_ = edit->addAction(tr("Detach audio"), this, [this] {
             applyTimelineEdit({"--detach-audio", "--selected-clip", timeline_->selectedClip()});
         });
@@ -2188,6 +2191,105 @@ private:
         applyTimelineEdit({"--clip-drop-shadow", json, "--selected-clip", id});
     }
 
+    const TimelineClip *editableVoiceClip() const {
+        auto *selected = timeline_->selectedClipOfKind(false);
+        if (selected) return selected->offline ? nullptr : selected;
+        const auto *picture = timeline_->selectedClipOfKind(true);
+        if (!picture || picture->linkId.isEmpty()) return nullptr;
+        for (const auto &track : timeline_->tracks()) {
+            if (track.video || track.locked) continue;
+            for (const auto &clip : track.clips) {
+                if (clip.linkId.compare(picture->linkId, Qt::CaseInsensitive) != 0) continue;
+                if (selected) return nullptr;
+                selected = &clip;
+            }
+        }
+        return selected && !selected->offline ? selected : nullptr;
+    }
+
+    void setVoiceIsolation() {
+        if (!voiceIsolationAction_->isEnabled()) return;
+        const auto *sound = editableVoiceClip();
+        if (!sound) return;
+        const auto id = timeline_->selectedClip();
+        const auto current = sound->voiceIsolation;
+        const bool ready = sound->voiceIsolationReady;
+        QSettings preferences;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Voice isolation"));
+        auto *form = new QFormLayout(&dialog);
+        auto *enabled = new QCheckBox(tr("Isolate voice"));
+        enabled->setObjectName("voiceIsolationEnabled");
+        enabled->setChecked(current.value("on").toBool(true));
+        form->addRow(enabled);
+        auto *amount = new QDoubleSpinBox;
+        amount->setObjectName("voiceIsolationAmount");
+        amount->setRange(0, 100);
+        amount->setDecimals(1);
+        amount->setSuffix("%");
+        amount->setValue(current.value("amount").toDouble(100));
+        form->addRow(tr("Remove background"), amount);
+
+        auto *configuration = new QWidget;
+        auto *settings = new QFormLayout(configuration);
+        settings->setContentsMargins(0, 0, 0, 0);
+        auto *command = new QLineEdit(preferences.value("voiceIsolation/executable",
+            QStringLiteral("sherpa-onnx-offline-source-separation")).toString());
+        command->setObjectName("voiceSeparatorExecutable");
+        auto *model = new QLineEdit(preferences.value("voiceIsolation/model").toString());
+        model->setObjectName("voiceSeparationModel");
+        const auto addFile = [&](const QString &label, QLineEdit *field, const QString &filter) {
+            auto *row = new QHBoxLayout;
+            row->addWidget(field, 1);
+            auto *browse = new QPushButton(tr("Browse..."));
+            row->addWidget(browse);
+            settings->addRow(label, row);
+            connect(browse, &QPushButton::clicked, &dialog, [&, field, label, filter] {
+                const auto path = QFileDialog::getOpenFileName(&dialog, label, field->text(), filter);
+                if (!path.isEmpty()) field->setText(path);
+            });
+        };
+        addFile(tr("Separation command"), command, tr("All files (*)"));
+        addFile(tr("UVR model"), model, tr("ONNX models (*.onnx)"));
+        form->addRow(configuration);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        const auto refresh = [&] {
+            amount->setEnabled(enabled->isChecked());
+            const bool prepare = enabled->isChecked() && amount->value() > 0 && !ready;
+            configuration->setVisible(prepare);
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!prepare ||
+                (!command->text().trimmed().isEmpty() && !model->text().trimmed().isEmpty()));
+        };
+        connect(enabled, &QCheckBox::toggled, &dialog, refresh);
+        connect(amount, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, refresh);
+        connect(command, &QLineEdit::textChanged, &dialog, refresh);
+        connect(model, &QLineEdit::textChanged, &dialog, refresh);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        refresh();
+        dialog.resize(585, dialog.sizeHint().height());
+        if (dialog.exec() != QDialog::Accepted) return;
+
+        QStringList arguments{"--voice-isolation", enabled->isChecked() ? "on" : "off",
+                              QString::number(amount->value()), "--selected-clip", id, "--ffmpeg", ffmpeg_};
+        if (enabled->isChecked() && amount->value() > 0 && !ready) {
+            const auto appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+            if (appData.isEmpty()) {
+                QMessageBox::warning(this, tr("Voice isolation"), tr("Could not locate the Editroom data directory."));
+                return;
+            }
+            const auto executable = command->text().trimmed();
+            const auto modelPath = model->text().trimmed();
+            preferences.setValue("voiceIsolation/executable", executable);
+            preferences.setValue("voiceIsolation/model", modelPath);
+            arguments << "--voice-separator" << executable << "--voice-model" << modelPath
+                      << "--voice-cache" << QDir(appData).filePath("voice-isolation");
+            statusBar()->showMessage(tr("Separating the voice..."));
+        }
+        applyTimelineEdit(arguments);
+    }
+
     void setClipGain() {
         const auto *clip = timeline_->selectedClipOfKind(false);
         if (!clipGainAction_->isEnabled() || !clip) return;
@@ -3389,6 +3491,7 @@ private:
         copyAction_->setEnabled(deleteButton_->isEnabled());
         pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clip.isEmpty());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
+        voiceIsolationAction_->setEnabled(deleteButton_->isEnabled() && editableVoiceClip());
         addSolidAction_->setEnabled(saveAsAction_->isEnabled());
         addTitleAction_->setEnabled(saveAsAction_->isEnabled());
         const auto *visual = timeline_->selectedClipOfKind(true);
@@ -3524,6 +3627,7 @@ private:
     QAction *moveAction_;
     QAction *duplicateAction_;
     QAction *clipGainAction_;
+    QAction *voiceIsolationAction_;
     QAction *detachAudioAction_;
     QAction *freezeAction_;
     QAction *speedAction_;

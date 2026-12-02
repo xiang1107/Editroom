@@ -708,7 +708,9 @@ def clip_source_after(clip, elapsed, speed=None):
 def validate_clip(clip, kind):
     if clip["kind"] != kind and not (kind == "video" and clip["kind"] in ("solid", "image", "text")):
         raise ValueError(f"Unsupported clip kind on {kind} track: {clip['kind']}")
-    defaults = {"voiceIsolation": None}
+    voice = voice_isolation_settings(clip.get("voiceIsolation"))
+    if voice and kind != "audio":
+        raise ValueError("Voice isolation can only be applied to an audio clip")
     transition = clip.get("transitionIn")
     if transition is not None:
         valid = (kind == "video" and isinstance(transition, dict) and transition.get("kind") in ("dipToBlack", "dissolve", "wipe"))
@@ -722,12 +724,8 @@ def validate_clip(clip, kind):
     rate = playback_rate(clip.get("speed"))
     if (rate != 1 or clip.get("reversed") or clip.get("reversedFrom")) and not plays_source(clip):
         raise ValueError(f"Clip {clip['id']} does not play through a source")
-    if kind != "audio":
-        defaults["gainDB"] = 0
-    for key, default in defaults.items():
-        value = clip.get(key)
-        if value is not None and value != default:
-            raise ValueError(f"Clip {clip['id']} uses unsupported feature: {key}")
+    if kind != "audio" and clip.get("gainDB") not in (None, 0):
+        raise ValueError(f"Clip {clip['id']} uses unsupported feature: gainDB")
     return rate
 
 
@@ -1320,7 +1318,7 @@ def load_timeline(room, saved=None):
             name = "Solid" if clip["kind"] == "solid" else (clip.get("text") or {}).get("string", clip["kind"])
             shown = dict(name=name, path="", offline=False)
         shown.update(id=clip["id"], kind=clip["kind"], start=start, end=end, duration=clip["duration"],
-                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")),
+                     gainDB=clip.get("gainDB", 0), linked=bool(clip.get("linkID")), linkID=clip.get("linkID"),
                      freeze=bool(clip.get("freeze")), speed=clip.get("speed") or 1,
                      ramp=clip.get("ramp") if plays_source(clip) else None,
                      reversed=bool(clip.get("reversed") or clip.get("reversedFrom")),
@@ -1338,7 +1336,12 @@ def load_timeline(room, saved=None):
             matched = sequence_for_asset(asset)
             if matched is not None:
                 shown["canMatchSequence"] = (matched[:2] != (width, height) or abs(float(matched[2] - fps)) >= 0.001)
+        voice = voice_isolation_settings(clip.get("voiceIsolation")) if kind == "audio" else {}
+        stem = None
         if kind == "audio" and media is not None and not media["offline"]:
+            if asset.get("voiceStem") is not None:
+                stem = voice_stem_location(asset, room.parent, Path(media["path"]))
+            shown.update(voiceIsolation=voice, voiceIsolationReady=stem is not None)
             try:
                 shown["waveformKey"] = waveform_key(clip, Path(media["path"]), asset["duration"])
             except OSError:
@@ -1465,6 +1468,9 @@ def load_timeline(room, saved=None):
                 entry.update(title=title_style(clip["text"]), generatorLength=render_length)
             transition_fades = transition_plan.get("fades", ())
             if kind == "audio":
+                if voice.get("on") and voice["amount"]:
+                    entry["voiceIsolation"] = (entry["path"], str(stem) if stem is not None else None,
+                                               voice["amount"], float(asset["duration"]), shown["name"])
                 gain = float(track.get("gainDB", 0)) + float(clip.get("gainDB", 0))
                 if not math.isfinite(gain):
                     raise ValueError(f"Audio clip {clip['id']} or its track has invalid gain")
@@ -1536,8 +1542,9 @@ def rebase_grade_lut(grade, original_dir, destination_dir):
 
 def rebase_media(project, original_dir, destination_dir):
     moved = []
+    stems = [asset["voiceStem"] for asset in project["assets"] if isinstance(asset.get("voiceStem"), dict)]
     for entries, exists in ((project.get("folders") or [], Path.is_dir),
-                            (project["assets"], Path.is_file)):
+                            (project["assets"], Path.is_file), (stems, Path.is_file)):
         for entry in entries:
             candidate = relative_media(entry, original_dir)
             original = Path(entry["path"])
@@ -2437,19 +2444,25 @@ def clipboard_tracks(project, source, clips, same_project):
 def clipboard_assets(project, source, clips, folder):
     required = {clip["assetID"].lower() for clip in clips if clip.get("assetID")}
     required.update(clip["reversedFrom"]["assetID"].lower() for clip in clips if clip.get("reversedFrom"))
-    assets = {asset["id"].lower(): asset["id"] for asset in project["assets"]}
-    by_path = {media_location(asset, folder): asset["id"] for asset in project["assets"]}
+    existing = {asset["id"].lower(): asset for asset in project["assets"]}
+    assets = {key: asset["id"] for key, asset in existing.items()}
+    by_path = {media_location(asset, folder): asset for asset in existing.values()}
     by_path.pop(None, None)
     for asset in source["assets"]:
         key = asset["id"].lower()
-        if key not in required or key in assets:
+        if key not in required:
             continue
         location = media_location(asset, folder)
-        if location not in by_path:
+        target = existing.get(key) or by_path.get(location)
+        if target is None:
+            target = asset
             project["assets"].append(asset)
             if location is not None:
-                by_path[location] = asset["id"]
-        assets[key] = by_path.get(location, asset["id"])
+                by_path[location] = asset
+        elif (target.get("voiceStem") is None and asset.get("voiceStem") is not None
+              and location is not None and location == media_location(target, folder)):
+            target["voiceStem"] = asset["voiceStem"]
+        assets[key] = target["id"]
     return assets
 
 
@@ -2998,6 +3011,129 @@ def process_details(result):
     return "\n".join(details.splitlines()[-4:]) if details else f"exit code {result.returncode}"
 
 
+def voice_isolation_settings(effect):
+    if effect is None:
+        return {}
+    if not isinstance(effect, dict) or not isinstance(effect.get("on", True), bool):
+        raise ValueError("Voice isolation needs a valid on or off setting")
+    amount = float(effect.get("amount", 100))
+    if not 0 <= amount <= 100:
+        raise ValueError("Voice isolation must be between 0 and 100 percent")
+    return dict(on=effect.get("on", True), amount=amount)
+
+
+def voice_source_stamp(source):
+    details = source.stat()
+    return [details.st_size, details.st_mtime_ns]
+
+
+def voice_stem_location(asset, directory, source):
+    stem = asset.get("voiceStem")
+    if stem is None:
+        return None
+    if not isinstance(stem, dict) or not isinstance(stem.get("path"), str):
+        raise ValueError("Invalid voice isolation cache reference")
+    if stem.get("source") != voice_source_stamp(source):
+        return None
+    return media_location(stem, directory)
+
+
+def voice_source_filter(duration, rate):
+    return f"aresample={rate}:async=1:first_pts=0,apad,atrim=duration={duration:.12g},asetpts=PTS-STARTPTS"
+
+
+def run_audio_tool(command, failure):
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode:
+        raise ValueError(failure + ": " + process_details(result))
+
+
+def separate_voice(source, duration, model, executable, cache, ffmpeg):
+    ffmpeg, separator = find_tool(ffmpeg), find_tool(executable)
+    if not model.is_file():
+        raise ValueError(f"Voice separation model not found: {model}")
+    source_stamp = voice_source_stamp(source)
+    recipe = [1, source.as_posix(), source_stamp, duration, model.as_posix(), voice_source_stamp(model),
+              separator, voice_source_stamp(Path(separator))]
+    key = sha256(json.dumps(recipe).encode("utf-8")).hexdigest()
+    cache.mkdir(parents=True, exist_ok=True)
+    destination = cache / f"vocals-{key}.wav"
+    if destination.is_file():
+        return dict(path=str(destination), source=source_stamp)
+
+    with TemporaryDirectory(prefix="editroom-voice-", dir=cache) as directory:
+        work = Path(directory)
+        mix, vocals, rest = (work / f"{name}.wav" for name in ("input", "vocals", "accompaniment"))
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        run_audio_tool([*command, "-copyts", "-start_at_zero", "-i", str(source), "-map", "0:a:0",
+                        "-af", voice_source_filter(duration, 44100), "-ac", "2", "-c:a", "pcm_s16le", str(mix)],
+                       "Could not decode audio for voice separation")
+        threads = min(os.cpu_count() or 1, 4)
+        run_audio_tool([separator, f"--num-threads={threads}", f"--uvr-model={model}", f"--input-wav={mix}",
+                        f"--output-vocals-wav={vocals}", f"--output-accompaniment-wav={rest}"],
+                       "Could not separate the voice")
+        if not vocals.is_file():
+            raise ValueError("The voice separation tool did not produce a vocal track")
+        padded = work / "padded.wav"
+        run_audio_tool([*command, "-i", str(vocals), "-map", "0:a:0", "-af", voice_source_filter(duration, 48000),
+                        "-ac", "2", "-c:a", "pcm_s24le", str(padded)], "Could not read the isolated voice")
+        if voice_source_stamp(source) != source_stamp:
+            raise ValueError("The source changed while voice isolation was running")
+        try:
+            publish_new_file(padded, destination)
+        except FileExistsError:
+            if not destination.is_file():
+                raise
+    return dict(path=str(destination), source=source_stamp)
+
+
+def prepare_isolated_audio(timeline, working, ffmpeg, cache):
+    def audio_path(clip):
+        spec = clip.get("voiceIsolation")
+        if not spec:
+            return clip
+        original, stem, amount, duration, name = spec
+        if not stem:
+            raise ValueError(f"Prepare voice isolation again for {name}, or turn it off before rendering audio")
+        if amount == 100:
+            return dict(clip, path=stem)
+        key = original, stem, amount, duration
+        if key not in cache:
+            mixed = working / f"voice-mix-{len(cache)}.wav"
+            ratio = amount / 100
+            filters = (f"[0:a]{voice_source_filter(duration, 48000)},aformat=channel_layouts=stereo[original];"
+                       f"[1:a]aformat=channel_layouts=stereo[voice];[original][voice]amix=inputs=2:"
+                       f"weights='{1 - ratio:.12g} {ratio:.12g}':normalize=0:duration=first")
+            run_audio_tool([find_tool(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-copyts",
+                            "-start_at_zero", "-i", original, "-i", stem, "-filter_complex", filters,
+                            "-c:a", "pcm_f32le", str(mixed)], "Could not mix the isolated voice")
+            cache[key] = str(mixed)
+        return dict(clip, path=cache[key])
+
+    return dict(timeline, tracks=[dict(track, clips=[audio_path(clip) for clip in track["clips"]])
+                                  if track["kind"] == "audio" else track for track in timeline["tracks"]])
+
+
+def voice_isolation_copy(room, destination, selected_clip, enabled, amount, model, separator, cache, ffmpeg):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    selected, target = selected_sound(project, selected_clip)
+    effect = voice_isolation_settings(dict(on=enabled, amount=float(amount)))
+    asset = next(item for item in project["assets"] if item["id"].lower() == target["assetID"].lower())
+    if effect["on"] and effect["amount"]:
+        location = media_location(asset, room.parent)
+        if location is None:
+            raise ValueError("Locate the original media before preparing voice isolation")
+        if voice_stem_location(asset, room.parent, location) is None:
+            if model is None or cache is None:
+                raise ValueError("Choose a voice separation model and a cache directory")
+            asset["voiceStem"] = separate_voice(location, float(asset["duration"]), model.resolve(),
+                                                separator, cache.resolve(), ffmpeg)
+    target["voiceIsolation"] = effect
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+
+
 def transcript_tokens(value):
     normalized = unicodedata.normalize("NFKD", value.casefold())
     plain = "".join(char for char in normalized if not unicodedata.combining(char))
@@ -3082,16 +3218,20 @@ def attach_transcript_copy(room, destination, selected_clip, path):
                                    lambda _asset: json.loads(path.read_text(encoding="utf-8-sig")))
 
 
-def caption_transcript_copy(room, destination, selected_clip, read_transcript):
-    validate_copy_path(destination)
-    saved = read_room(room)
-    project = saved["project"]
+def selected_sound(project, selected_clip):
     group = selected_group(project, selected_clip)
     selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
     targets = [selected] if selected["kind"] == "audio" else [clip for clip in group if clip["kind"] == "audio"]
     if len(targets) != 1 or not plays_source(targets[0]):
         raise ValueError("Select a moving audio clip or a video with one linked audio clip")
-    target = targets[0]
+    return selected, targets[0]
+
+
+def caption_transcript_copy(room, destination, selected_clip, read_transcript):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    selected, target = selected_sound(project, selected_clip)
     asset = next(item for item in project["assets"] if item["id"].lower() == target["assetID"].lower())
     data = transcript_data(read_transcript(asset))
     if not data["words"]:
@@ -3261,7 +3401,7 @@ def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
 
     for key in ("path", "duration", "width", "height", "fps", "hasAudio"):
         asset[key] = fresh[key]
-    for key in ("relativePath", "playablePath", "bookmark"):
+    for key in ("relativePath", "playablePath", "bookmark", "voiceStem"):
         asset.pop(key, None)
     return write_project_copy(saved, room, destination)
 
@@ -3873,7 +4013,7 @@ def duck_levels(spans, amount, fps, start_frame, length):
     return ";".join(f"{position}={level(position):.7f}" for position in sorted(positions))
 
 
-def prepare_ducking(timeline, source, offset, working, melt, environment):
+def prepare_ducking(timeline, source, offset, working, melt, environment, ffmpeg, isolation_cache):
     voice_ids = {track.get("duckUnder") for track in timeline["tracks"] if track.get("duckDB", 0) < 0}
     voices = [track for track in source["tracks"] if track["kind"] == "audio" and track["id"] in voice_ids]
     activity = {}
@@ -3882,6 +4022,7 @@ def prepare_ducking(timeline, source, offset, working, melt, environment):
         length = max(clip["end"] for clip in clips)
         analysis = dict(source, frames=length, width=16, height=16, tracks=[dict(track, clips=clips)],
                         composite=False)
+        analysis = prepare_isolated_audio(analysis, working, ffmpeg, isolation_cache)
         xml = working / f"duck-{number}.mlt"
         write_mlt(analysis, xml, draw_captions=False)
         command = mlt_audio_command(melt, xml, "s16le")
@@ -3923,7 +4064,9 @@ def measure_loudness(source, melt, ffmpeg, export_range=None):
     timeline = dict(timeline, width=16, height=16, tracks=tracks, composite=False)
     with TemporaryDirectory(prefix="editroom-meter-") as temp:
         working = Path(temp)
-        timeline = prepare_ducking(timeline, source, offset, working, melt, environment)
+        isolation_cache = {}
+        timeline = prepare_isolated_audio(timeline, working, ffmpeg, isolation_cache)
+        timeline = prepare_ducking(timeline, source, offset, working, melt, environment, ffmpeg, isolation_cache)
         xml = working / "mix.mlt"
         write_mlt(timeline, xml, draw_captions=False)
         if any(track.get("duckLevels") for track in timeline["tracks"]):
@@ -4104,9 +4247,13 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         draft = Path(working) / "draft.mkv" if normalize or resize else result
         draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"]) and not resize
         environment = mlt_environment(melt)
-        if seek_frame is None and any(track.get("duckUnder") for track in timeline["tracks"]):
-            offset = export_range[0] if export_range is not None else 0
-            timeline = prepare_ducking(timeline, source, offset, Path(working), melt, environment)
+        if seek_frame is None:
+            isolation_cache = {}
+            timeline = prepare_isolated_audio(timeline, Path(working), ffmpeg, isolation_cache)
+            if any(track.get("duckUnder") for track in timeline["tracks"]):
+                offset = export_range[0] if export_range is not None else 0
+                timeline = prepare_ducking(timeline, source, offset, Path(working), melt, environment, ffmpeg,
+                                           isolation_cache)
         write_mlt(timeline, xml, draw_captions=draw_captions)
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
         command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{draft.name}",
@@ -4491,6 +4638,11 @@ def main():
     edits.add_argument("--clip-zoom", metavar="JSON", help="Set a visual clip's zoom animation, or null to remove it")
     edits.add_argument("--clip-framing", nargs=3, metavar=("SCALE", "X", "Y"),
                        help="Set the selected visual clip's scale and normalized position")
+    edits.add_argument("--voice-isolation", nargs=2, metavar=("ON_OR_OFF", "PERCENT"),
+                       help="Set voice isolation on the selected audio or linked video")
+    parser.add_argument("--voice-separator", help="Path to sherpa-onnx-offline-source-separation")
+    parser.add_argument("--voice-model", type=Path, help="UVR .onnx model for local voice separation")
+    parser.add_argument("--voice-cache", type=Path, help="Directory to store generated vocal tracks")
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
     edits.add_argument("--audio-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
                        help="Set both fades for the selected audio clip")
@@ -4539,6 +4691,10 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if not args.voice_isolation and (args.voice_separator or args.voice_model or args.voice_cache):
+        parser.error("Voice separation options require --voice-isolation")
+    if args.voice_isolation and args.voice_isolation[0] not in ("on", "off"):
+        parser.error("--voice-isolation requires on or off")
     if args.transcribe_clip is None and (args.whisper_cli is not None or args.transcript_language is not None):
         parser.error("Whisper options require --transcribe-clip")
     if args.transcript_language is not None and not re.fullmatch(r"auto|[a-z]{2,3}", args.transcript_language):
@@ -4638,6 +4794,8 @@ def main():
         operation = "clip-zoom"
     if args.clip_framing:
         operation = "clip-framing"
+    if args.voice_isolation:
+        operation = "voice-isolation"
     if args.clip_gain is not None:
         operation = "clip-gain"
     if args.audio_fades is not None:
@@ -4672,7 +4830,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -4760,6 +4918,11 @@ def main():
             timeline = clip_motion_copy(room, args.save_copy.resolve(), args.selected_clip, "zoom", args.clip_zoom)
         elif args.clip_framing:
             timeline = clip_framing_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_framing)
+        elif operation == "voice-isolation":
+            state, amount = args.voice_isolation
+            timeline = voice_isolation_copy(room, args.save_copy.resolve(), args.selected_clip, state == "on", amount,
+                                            args.voice_model, args.voice_separator or "sherpa-onnx-offline-source-separation",
+                                            args.voice_cache, args.ffmpeg)
         elif operation == "clip-gain":
             timeline = clip_gain_copy(room, args.save_copy.resolve(), args.selected_clip, edit_gain(args.clip_gain))
         elif operation == "audio-fades":

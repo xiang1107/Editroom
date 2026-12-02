@@ -42,6 +42,9 @@ struct TimelineClip {
     double sourceStart;
     double sourceEnd;
     QString waveformKey;
+    QString linkId;
+    QJsonObject voiceIsolation;
+    bool voiceIsolationReady;
 };
 
 struct TimelineTrack {
