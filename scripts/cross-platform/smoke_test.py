@@ -1830,6 +1830,70 @@ def verify_loudness(room, invocation, ffmpeg_path, melt=None):
     require(invalid.returncode and "export range" in invalid.stderr, "Invalid measurement range was accepted")
 
 
+def verify_loudness_export(room, invocation, tool, probe=None, melt=None):
+    if melt is None:
+        return
+    source = room.with_name("ducking-on.room")
+    command = invocation[:-1]
+
+    def render(project, name, target, *options):
+        output = room.with_name(name)
+        subprocess.run([*command, str(project), "--render", str(output), "--melt", melt, "--ffmpeg", tool,
+                        "--loudness-target", str(target), *options], check=True)
+        return output
+
+    def measure(output):
+        report = subprocess.run([tool, "-hide_banner", "-loglevel", "info", "-nostats", "-i", str(output),
+                                 "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"],
+                                check=True, capture_output=True, encoding="utf-8").stderr.split("Summary:")[-1]
+        loudness = float(report.split("I:")[1].split()[0])
+        true_peak = float(report.split("True peak:")[1].split("Peak:")[1].split()[0])
+        return loudness, true_peak
+
+    wav = render(source, "loudness-web.wav", -14)
+    loudness, peak = measure(wav)
+    with wave.open(str(wav), "rb") as audio:
+        require(audio.getnframes() == 192000 and audio.getframerate() == 48000 and audio.getnchannels() == 2,
+                "Loudness targeting changed the audio duration or format")
+    require(abs(loudness + 14) <= 0.2 and peak <= -1.0, f"Unexpected WAV loudness: {loudness}, {peak}")
+
+    picture = render(room, "loudness-podcast.mp4", -16, "--export-range", "24", "54")
+    loudness, peak = measure(picture)
+    info = json.loads(subprocess.check_output([probe, "-v", "error", "-show_streams", "-of", "json", str(picture)],
+                                             encoding="utf-8"))
+    video, audio = info["streams"]
+    require(video["codec_name"] == "h264" and int(video["nb_frames"]) == 30 and audio["codec_name"] == "aac"
+            and abs(float(audio["duration"]) - 1) < 0.03 and abs(loudness + 16) <= 0.3 and peak <= -1.0,
+            f"Unexpected marked MP4 timing, codecs or loudness: {loudness}, {peak}")
+
+    session = json.loads(room.with_name("ducking-original.room").read_text(encoding="utf-8"))
+    project = session["project"]
+    audio_clip = project["clips"][2]
+    project["clips"] = [audio_clip]
+    media = next(asset for asset in project["assets"] if asset["id"] == audio_clip["assetID"])
+    transient = room.with_name("media & clips") / "crest.wav"
+    ffmpeg(tool, "-f", "lavfi", "-i",
+           r"aevalsrc=if(lt(abs(t-1.2)\,0.003)\,0.86*sin(2*PI*6100*t)\,0.018*sin(2*PI*440*t)):s=48000:d=4",
+           str(transient))
+    media.update(path=str(transient), relativePath=transient.relative_to(room.parent).as_posix())
+    crest = room.with_name("loudness-crest.room")
+    crest.write_text(json.dumps(session), encoding="utf-8")
+    result = render(crest, "loudness-web-limited.wav", -14)
+    loudness, peak = measure(result)
+    require(abs(loudness + 14) <= 0.35 and -2.2 <= peak <= -1.0,
+            f"A high crest mix missed its loudness or true peak ceiling: {loudness}, {peak}")
+
+    broadcast = render(source, "loudness-broadcast.wav", -23)
+    loudness, peak = measure(broadcast)
+    require(abs(loudness + 23) <= 0.2 and peak <= -1.0,
+            f"Broadcast preset missed its target: {loudness}, {peak}")
+
+    invalid = room.with_name("loudness-invalid.png")
+    rejected = subprocess.run([*invocation, "--render", str(invalid), "--frame", "20",
+                               "--loudness-target", "-14"], capture_output=True)
+    require(rejected.returncode and not invalid.exists(), "An image export accepted an audio loudness target")
+
+
 def verify_ripple_trim(room, invocation, tool, melt=None):
     before = room.read_bytes()
     project = json.loads(before)["project"]
@@ -3327,6 +3391,9 @@ def main():
         print("PASS: waveform-driven audio ducking, gain ramps, track states and marked release", flush=True)
         verify_loudness(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: integrated loudness, sample and true peaks, ducking, marked range and silence", flush=True)
+        verify_loudness_export(room, invocation, tool, None if args.prepare_only else probe,
+                               None if args.prepare_only else melt)
+        print("PASS: target LUFS, true peak limiting, WAV and marked MP4 timing", flush=True)
         verify_ripple_trim(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: ripple head/tail scopes, split links, locks, seek and rendered sync", flush=True)
         verify_close_gap(room, invocation, tool, None if args.prepare_only else melt)

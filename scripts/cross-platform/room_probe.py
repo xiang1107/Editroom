@@ -3429,18 +3429,27 @@ def measure_loudness(source, melt, ffmpeg, export_range=None):
         if any(track.get("duckLevels") for track in timeline["tracks"]):
             require_filters(melt, environment, ("volume",))
         draft = mlt_audio_command(melt, xml, "f32le")
-        command = [ffmpeg, "-hide_banner", "-loglevel", "info", "-nostats",
-                   "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
-                   "-af", "ebur128=peak=sample+true:framelog=verbose", "-f", "null", "-"]
+        pcm = ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]
         with subprocess.Popen(draft, cwd=working, env=environment, stdout=subprocess.PIPE) as mix:
             try:
-                report = subprocess.run(command, stdin=mix.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                        env=dict(os.environ, LC_ALL="C"), text=True, encoding="utf-8",
-                                        errors="replace", check=True)
+                report = ebur128_report(ffmpeg, pcm, stdin=mix.stdout)
             finally:
                 mix.stdout.close()
         if mix.returncode:
             raise subprocess.CalledProcessError(mix.returncode, draft)
+    if timeline["frames"] / float(Fraction(timeline["fps"])) < 0.4:
+        report["lufs"] = None
+    return dict(frames=timeline["frames"], **report)
+
+
+def ebur128_report(ffmpeg, source_options, stdin=None, filters=()):
+    chain = ",".join((*filters, "ebur128=peak=sample+true:framelog=verbose"))
+    command = [ffmpeg, "-hide_banner", "-loglevel", "info", "-nostats", *source_options,
+               "-map", "0:a:0", "-af", chain, "-f", "null", "-"]
+    report = subprocess.run(command, stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            env=dict(os.environ, LC_ALL="C"), text=True, encoding="utf-8", errors="replace")
+    if report.returncode:
+        raise ValueError("FFmpeg could not measure the mix: " + (report.stderr.strip() or str(report.returncode)))
     summary = report.stderr.rpartition("Summary:")[2]
 
     def reading(label):
@@ -3453,13 +3462,46 @@ def measure_loudness(source, melt, ffmpeg, export_range=None):
     integrated = reading(r"Integrated loudness:\s+I:")
     peak = reading(r"Sample peak:\s+Peak:")
     true_peak = reading(r"True peak:\s+Peak:")
-    duration = timeline["frames"] / float(Fraction(timeline["fps"]))
-    if duration < 0.4 or peak is None or (integrated is not None and integrated <= -70):
+    if peak is None or (integrated is not None and integrated <= -70):
         integrated = None
-    return dict(frames=timeline["frames"], lufs=integrated, peakDB=peak, truePeakDB=true_peak)
+    return dict(lufs=integrated, peakDB=peak, truePeakDB=true_peak)
 
 
-def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None):
+def normalize_export(ffmpeg, draft, output, target, duration):
+    video = output.suffix == ".mp4"
+    audio = ["-i", str(draft)]
+    filters = []
+    if duration >= 0.4:
+        measured = ebur128_report(ffmpeg, audio)
+        if measured["lufs"] is not None:
+            gain = min(target - measured["lufs"], 40)
+            ceiling = -1.5 if video else -1.1
+            limiter = []
+            if measured["truePeakDB"] is not None and measured["truePeakDB"] + gain > ceiling:
+                limiter = ["aresample=192000",
+                           f"alimiter=limit={10 ** ((ceiling - 0.1) / 20):.9f}:attack=5:release=50:level=0:latency=1",
+                           "aresample=48000"]
+                for _ in range(4):
+                    adjusted = ebur128_report(ffmpeg, audio, filters=[f"volume={gain:.8g}dB:precision=double", *limiter])
+                    level = adjusted["lufs"]
+                    if level is None:
+                        break
+                    difference = target - level
+                    revised = min(gain + difference, 40)
+                    if abs(revised - gain) < 0.1:
+                        break
+                    gain = revised
+            filters = [f"volume={gain:.8g}dB:precision=double", *limiter]
+    options = ["-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart"] if video else []
+    codec = "aac" if video else "pcm_s16le"
+    if filters:
+        options += ["-af", ",".join(filters)]
+    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n", *audio, *options,
+                    "-map", "0:a:0", "-c:a", codec, "-ar", "48000", str(output)], check=True)
+
+
+def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
+           loudness_target=None, ffmpeg="ffmpeg"):
     source = timeline
     if export_range is not None:
         timeline = timeline_range(timeline, *export_range)
@@ -3487,9 +3529,15 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
     melt = find_tool(melt)
+    normalize = loudness_target is not None and any(track["kind"] == "audio" for track in timeline["tracks"])
+    if normalize:
+        ffmpeg = find_tool(ffmpeg)
+        encoding = [value for value in encoding if not value.startswith(("f=", "acodec="))]
+        encoding.extend(("f=matroska", "acodec=pcm_f32le"))
     with TemporaryDirectory(prefix="editroom-", dir=output.parent) as working:
         xml = Path(working) / "timeline.mlt"
         result = Path(working) / ("render" + output.suffix.lower())
+        draft = Path(working) / "mix.mkv" if normalize else result
         draw_captions = output.suffix.lower() != ".wav" and bool(timeline["captionSegments"])
         environment = mlt_environment(melt)
         if seek_frame is None and any(track.get("duckUnder") for track in timeline["tracks"]):
@@ -3497,7 +3545,7 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
             timeline = prepare_ducking(timeline, source, offset, Path(working), melt, environment)
         write_mlt(timeline, xml, draw_captions=draw_captions)
         position = [] if seek_frame is None else [f"in={seek_frame}", f"out={seek_frame}"]
-        command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{result.name}",
+        command = [melt, "-silent", xml.name, *position, "-consumer", f"avformat:{draft.name}",
                    "real_time=-1", "frequency=48000", "channels=2", *encoding]
         clips = [clip for track in timeline["tracks"] for clip in track["clips"]]
         needs_alpha = any("greenScreen" in clip or "mask" in clip or "dropShadow" in clip for clip in clips)
@@ -3515,8 +3563,10 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         if required:
             require_filters(melt, environment, required)
         subprocess.run(command, cwd=working, env=environment, check=True)
-        if not result.is_file() or result.stat().st_size == 0:
+        if not draft.is_file() or draft.stat().st_size == 0:
             raise ValueError("MLT did not produce an output file")
+        if normalize:
+            normalize_export(ffmpeg, draft, result, loudness_target, timeline["frames"] / float(Fraction(timeline["fps"])))
         publish_new_file(result, output)
 
 
@@ -3525,6 +3575,7 @@ def main():
     parser.add_argument("room", type=Path)
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
     parser.add_argument("--measure-loudness", action="store_true", help="Measure integrated loudness and mix peaks")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable used for loudness analysis")
     parser.add_argument("--playback-preview", action="store_true",
@@ -3616,6 +3667,8 @@ def main():
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
     args = parser.parse_args()
+    if args.loudness_target is not None and (args.render is None or args.frame is not None or args.playback_preview):
+        parser.error("--loudness-target requires a video or audio export")
     if args.frame is not None and (args.export_range is not None or args.playback_preview):
         parser.error("--frame cannot be combined with a range or playback preview")
     if (args.frame is not None or args.playback_preview) and args.render is None:
@@ -3856,7 +3909,8 @@ def main():
         else:
             timeline = load_timeline(room)
         if args.render:
-            render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range)
+            render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range,
+                   loudness_target=args.loudness_target, ffmpeg=args.ffmpeg)
             print(args.render)
         elif args.measure_loudness:
             print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))

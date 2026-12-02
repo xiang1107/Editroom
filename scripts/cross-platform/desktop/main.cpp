@@ -1,5 +1,6 @@
 #include "timeline.h"
 
+#include <QActionGroup>
 #include <QApplication>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QAudioDevice>
@@ -332,6 +333,8 @@ public:
         exporting_ = QFileInfo(filename).absoluteFilePath();
         statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(exporting_).fileName()));
         QStringList arguments{room_, "--render", exporting_, "--melt", melt_};
+        if (const auto *target = loudnessTargets_->checkedAction(); target && target->data().isValid())
+            arguments << "--loudness-target" << target->data().toString() << "--ffmpeg" << ffmpeg_;
         if (rangeOnly) {
             arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
         }
@@ -562,6 +565,22 @@ private:
         rangeAudio_ = formats->addAction(tr("Marked range as WAV..."), this, [this] {
             chooseExport(".wav", tr("WAV audio (*.wav)"), true);
         });
+        formats->addSeparator();
+        auto *loudness = formats->addMenu(tr("Loudness target"));
+        loudnessTargets_ = new QActionGroup(loudness);
+        loudnessTargets_->setExclusive(true);
+        const auto addTarget = [&](const QString &label, const QString &name, const QVariant &target = {}) {
+            auto *option = loudness->addAction(label);
+            option->setObjectName(name);
+            option->setCheckable(true);
+            option->setData(target);
+            loudnessTargets_->addAction(option);
+            return option;
+        };
+        addTarget(tr("As mixed"), "loudnessAsMixed")->setChecked(true);
+        addTarget(tr("-14 LUFS (web and YouTube)"), "loudnessWeb", -14);
+        addTarget(tr("-16 LUFS (podcasts)"), "loudnessPodcast", -16);
+        addTarget(tr("-23 LUFS (broadcast)"), "loudnessBroadcast", -23);
         formats->addSeparator();
         auto *meter = formats->addAction(tr("Measure mix loudness..."), this, [this] { measureMixLoudness(false); });
         meter->setObjectName("measureMixLoudness");
@@ -2867,6 +2886,7 @@ private:
     QAction *rangeVideo_;
     QAction *rangeAudio_;
     QAction *rangeLoudness_;
+    QActionGroup *loudnessTargets_;
     QPushButton *newButton_;
     QPushButton *importButton_;
     QPushButton *openButton_;
