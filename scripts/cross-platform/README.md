@@ -164,6 +164,8 @@ Use the **Tracks** menu to add video or audio tracks. Click a track label to rem
 
 Select an audio clip or a video with linked audio, then choose **Edit → Voice isolation**. **Remove background** controls how much of the original background remains. The first use needs the local [sherpa-onnx source separation command](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.12.34) and a [UVR ONNX model](https://k2-fsa.github.io/sherpa/onnx/source-separation/models.html#uvr). Editroom keeps the isolated voice in its local data directory so that changing the amount does not rerun the model. Reopen **Voice isolation** to prepare the source again on another computer or after replacing the original media.
 
+Use **Magic → Describe an edit** to write a request and generate a plan using a local model installed in [Ollama](https://docs.ollama.com/). Start Ollama on its default local port, enter the model name and choose **Generate plan**. Try a request such as “Add a marker at the playhead and a title that says ‘Opening’ at 1 second.” Editroom passes the playhead, selected clip and a summary of the timeline to the local model. Review the resulting steps before applying them.
+
 Use **Magic → Open edit plan** to review and apply a JSON plan against the current project. The plan is checked on a temporary copy before the confirmation dialog enables **Apply plan**. Confirming applies all steps as one undoable edit. For example, this plan adds a marker and title. Times are in timeline seconds.
 
 ```json

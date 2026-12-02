@@ -5,6 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right
 import colorsys
 from hashlib import sha256
+from http.client import HTTPConnection, HTTPException
 import json
 import math
 import os
@@ -3950,6 +3951,138 @@ MAGIC_PLAN_FIELDS = {
 }
 
 
+def magic_prompt_context(project, playhead, selection):
+    assets = {asset["id"].lower(): asset.get("name", "") for asset in project["assets"]}
+    tracks = {}
+    for kind in ("video", "audio"):
+        for index, track in enumerate(project[f"{kind}Tracks"], 1):
+            tracks[track["id"].lower()] = (f"{kind[0].upper()}{index}", bool(track.get("locked")))
+    ordered = sorted(project["clips"], key=lambda clip: (clip["start"], clip["trackID"]))
+    selection = selection.lower() if isinstance(selection, str) else ""
+
+    def distance(clip):
+        start = clip["start"]
+        return clip["id"].lower() != selection, max(start - playhead, playhead - start - clip["duration"], 0)
+
+    # Keep the selection and the clips nearest the playhead when the model cannot see the whole edit.
+    closest = sorted(ordered, key=distance)[:80]
+    clip_ids = {}
+    rows = []
+    for index, clip in enumerate(sorted(closest, key=lambda item: item["start"]), 1):
+        alias = f"c{index}"
+        clip_ids[alias] = clip["id"]
+        track, locked = tracks[clip["trackID"].lower()]
+        asset = assets.get((clip.get("assetID") or "").lower(), "")
+        rows.append([alias, track, locked, clip["kind"], round(clip["start"], 3),
+                     round(clip["start"] + clip["duration"], 3), asset[:100], clip["id"].lower() == selection])
+    markers = sorted(project.get("markers") or (), key=lambda marker: abs(marker["time"] - playhead))
+    context = {
+        "playhead": playhead,
+        "duration": round(max((clip["start"] + clip["duration"] for clip in ordered), default=0), 3),
+        "sequence": {key: project[key] for key in ("width", "height", "fps")},
+        "clipColumns": ["id", "track", "locked", "kind", "start", "end", "media", "selected"],
+        "clips": rows,
+        "omittedClips": len(ordered) - len(rows),
+        "tracks": list(tracks.values()),
+        "markers": [[round(marker["time"], 3), (marker.get("name") or "")[:100]] for marker in markers[:25]],
+    }
+    return context, clip_ids, {alias: key for key, (alias, _) in tracks.items()}
+
+
+def magic_model_reply(model, port, context, request):
+    instructions = (
+        "Turn the request into an Editroom timeline edit plan. Output one JSON object with steps and message. "
+        "Use only listed tools and fields. Each step is an object with a tool field and its arguments. "
+        "Use the listed clip IDs (c1, c2, …) and track IDs (V1, A1, …), and timeline seconds for time fields. "
+        "Resolve 'here' with playhead and 'selected clip' with the selected column. Never target a locked track. "
+        "When the request cannot be done with the tools or the available project context, return an empty steps "
+        "array and explain why in message. Do not use file paths or invent clip IDs. "
+        "For example: {\"steps\":[{\"tool\":\"add_marker\",\"at\":1.25}],\"message\":\"\"}.\n"
+        "Transition kinds are none, dipToBlack, dissolve and wipe. Speed is a multiplier (0.5 is half speed). "
+        "Tool arguments below show optional fields in square brackets.\n"
+        + "\n".join(f"{name}: {', '.join((*required, *(f'[{field}]' for field in optional)))}"
+                    for name, (required, optional) in MAGIC_PLAN_FIELDS.items())
+    )
+    payload = json.dumps({
+        "model": model, "stream": False, "format": "json",
+        "options": {"temperature": 0, "num_ctx": 8192},
+        "messages": [{"role": "system", "content": instructions},
+                     {"role": "user", "content": json.dumps({"request": request, "timeline": context},
+                                                           ensure_ascii=False, separators=(",", ":"))}],
+    }, ensure_ascii=False).encode("utf-8")
+    connection = HTTPConnection("127.0.0.1", port, timeout=180)
+    try:
+        connection.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        data = response.read((1 << 20) + 1)
+        if len(data) > 1 << 20:
+            raise ValueError("Ollama returned too much data")
+        raw = json.loads(data)
+        if not isinstance(raw, dict):
+            raise ValueError("Ollama returned an invalid response")
+        if response.status != 200:
+            detail = str(raw.get("error") or response.reason)[:320]
+            raise ValueError(f"Ollama could not use {model!r}: {detail}")
+        message = raw.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise ValueError("Ollama returned an invalid response")
+        return json.loads(message["content"])
+    except (OSError, HTTPException) as error:
+        raise ValueError(f"Could not reach local Ollama at 127.0.0.1:{port}. Start Ollama and try again.") from error
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("Ollama returned an invalid JSON plan. Try a more specific request.") from error
+    finally:
+        connection.close()
+
+
+def generate_magic_plan(room, options_file):
+    if options_file.stat().st_size > 32 * 1024:
+        raise ValueError("The Magic request file exceeds 32 KiB")
+    options = json.loads(options_file.read_text(encoding="utf-8"))
+    if not isinstance(options, dict):
+        raise ValueError("Invalid Magic request")
+    request = options.get("request")
+    model = options.get("model")
+    if not isinstance(request, str) or not request.strip() or len(request) > 4000:
+        raise ValueError("Describe the edit in 1 to 4000 characters")
+    if (not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model)
+            or re.search(r"(?:[:-]cloud)$", model, re.I)):
+        raise ValueError("Choose the name of an installed local Ollama model")
+    playhead = options.get("playhead", 0)
+    port = options.get("port", 11434)
+    if type(playhead) not in (int, float) or not math.isfinite(playhead) or playhead < 0:
+        raise ValueError("Invalid playhead time")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid local Ollama port")
+    context, clip_ids, track_ids = magic_prompt_context(read_room(room)["project"], playhead, options.get("selection"))
+    result = magic_model_reply(model, port, context, request.strip())
+    steps = result.get("steps") if isinstance(result, dict) else None
+    if not isinstance(steps, list) or len(steps) > 100 or not all(isinstance(step, dict) for step in steps):
+        raise ValueError("Ollama returned an invalid edit plan. Try a more specific request.")
+    if not steps:
+        message = result.get("message")
+        raise ValueError(message[:320] if isinstance(message, str) and message.strip()
+                         else "The local model did not find any edits to suggest")
+    try:
+        for step in steps:
+            if "clip_id" in step:
+                step["clip_id"] = clip_ids[step["clip_id"]]
+            if "clip_ids" in step and isinstance(step["clip_ids"], list):
+                step["clip_ids"] = [clip_ids[alias] for alias in step["clip_ids"]]
+            if "track" in step:
+                step["track"] = track_ids[step["track"]]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Ollama referred to a clip or track outside the available timeline") from error
+    plan = {"steps": steps}
+    try:
+        payload = json.dumps(plan, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeError, ValueError) as error:
+        raise ValueError("Ollama returned invalid text or numbers in the edit plan") from error
+    if len(payload) > 256 * 1024:
+        raise ValueError("The suggested edit plan exceeds 256 KiB")
+    return plan
+
+
 def read_magic_plan(path):
     if path.stat().st_size > 256 * 1024:
         raise ValueError("An edit plan must be no more than 256 KiB")
@@ -5247,6 +5380,7 @@ def main():
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--generate-magic-plan", type=Path, help="Suggest edits using an installed local Ollama model")
     parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
     parser.add_argument("--scene-model", type=Path, metavar="FOLDER", help="Path to the local TinyCLIP model")
@@ -5483,7 +5617,8 @@ def main():
     if (args.find_scene is None) != (args.scene_model is None):
         parser.error("--find-scene and --scene-model must be supplied together")
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
-                     args.find_scene is not None, args.preview_magic_plan is not None))
+                     args.find_scene is not None, args.preview_magic_plan is not None,
+                     args.generate_magic_plan is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -5515,6 +5650,9 @@ def main():
         if args.export_fcpxml is not None:
             export_fcpxml(room, args.export_fcpxml, args.project_title)
             print(args.export_fcpxml)
+            return 0
+        if args.generate_magic_plan is not None:
+            print(json.dumps(generate_magic_plan(room, args.generate_magic_plan.resolve())))
             return 0
         if args.preview_magic_plan is not None:
             print(json.dumps(magic_plan_copy(room, args.preview_magic_plan.resolve())))

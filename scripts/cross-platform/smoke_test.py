@@ -4,10 +4,12 @@ import argparse
 import json
 from fractions import Fraction
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import math
 import struct
 import subprocess
 import sys
+from threading import Thread
 import wave
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
@@ -203,6 +205,70 @@ def verify_music_beats(room, tool, melt):
                                "--add-beat-markers", "--save-copy", str(result)], capture_output=True, encoding="utf-8")
     require(rejected.returncode != 0 and "No steady beat" in rejected.stderr and not result.exists(),
             "Music analysis generated a beat grid for silence")
+
+
+def verify_local_magic(room):
+    requested = []
+    selected = next(clip for clip in json.loads(room.read_text(encoding="utf-8"))["project"]["clips"]
+                    if clip["kind"] == "video" and clip["start"] == 0.5)
+
+    class ModelHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            content = json.loads(payload["messages"][-1]["content"])
+            requested.append((self.path, payload["model"], content))
+            if content["request"] == "Outside timeline":
+                steps = [{"tool": "delete_clips", "clip_ids": ["c999"]}]
+            else:
+                timeline = content["timeline"]
+                alias = next(row[0] for row in timeline["clips"] if row[-1])
+                steps = [{"tool": "split_clip", "clip_id": alias, "at": timeline["playhead"]},
+                         {"tool": "add_title", "text": "开场", "start": 0.5, "duration": 1}]
+            message = json.dumps({"steps": steps, "message": ""})
+            response = json.dumps({"message": {"content": message}, "done": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, _format, *_arguments):
+            pass
+
+    options = room.with_name("local-magic-request.json")
+    before = room.read_bytes()
+    generate = [sys.executable, str(PROBE), str(room), "--generate-magic-plan", str(options)]
+    with HTTPServer(("127.0.0.1", 0), ModelHandler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            request = {"request": "在这里切开选中的片段，开头加标题", "model": "fixture:local",
+                       "selection": selected["id"].lower(), "playhead": 1.5, "port": server.server_port}
+            options.write_text(json.dumps(request), encoding="utf-8")
+            output = subprocess.check_output(generate, timeout=20)
+            plan = json.loads(output)
+            steps = plan["steps"]
+            require(steps[0]["clip_id"] == selected["id"] and steps[0]["at"] == 1.5
+                    and steps[1]["text"] == "开场", "Local Magic lost the selection, playhead or title text")
+            path, model, content = requested[0]
+            require(path == "/api/chat" and model == request["model"] and content["request"] == request["request"],
+                    "Local Magic did not send the request to the local model")
+            require(str(room.parent) not in json.dumps(content) and content["timeline"]["duration"] == 3,
+                    "Local Magic sent the media paths or lost the sequence duration")
+            plan_file = room.with_name("local-magic-plan.json")
+            plan_file.write_bytes(output)
+            preview = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(room),
+                "--preview-magic-plan", str(plan_file)], timeout=20))
+            require(len(preview["steps"]) == 2, "Local Magic produced a plan that cannot be reviewed")
+            request["request"] = "Outside timeline"
+            options.write_text(json.dumps(request), encoding="utf-8")
+            rejected = subprocess.run(generate, text=True, capture_output=True, timeout=20)
+            require(rejected.returncode and "outside the available timeline" in rejected.stderr,
+                    "Local Magic accepted a fabricated clip ID")
+        finally:
+            server.shutdown()
+            worker.join()
+    require(room.read_bytes() == before, "Local Magic generation or preview modified the project")
 
 
 def verify_magic_plan(room):
@@ -4118,6 +4184,8 @@ def main():
         print("PASS: colored and blurred clip shadows, mask override and bypass", flush=True)
         verify_speed_ramp(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: variable speed, linked split and trim, reversal, marks and pitch", flush=True)
+        verify_local_magic(room)
+        print("PASS: generate and preview an edit from local model context without modifying the project", flush=True)
         verify_magic_plan(room)
         print("PASS: reviewed multi-step edit plans and rollback on late failure", flush=True)
         verify_transcript_search(room)

@@ -793,6 +793,8 @@ private:
         clearMarkerAction_->setObjectName("clearTimelineMarkers");
 
         auto *magic = menuBar()->addMenu(tr("&Magic"));
+        describeEditAction_ = magic->addAction(tr("Describe an edit..."), this, [this] { describeMagicEdit(); });
+        describeEditAction_->setObjectName("describeMagicEdit");
         magicPlanAction_ = magic->addAction(tr("Open edit plan..."), this, [this] { reviewMagicPlan(); });
         magicPlanAction_->setObjectName("openMagicPlan");
         magic->addSeparator();
@@ -1299,11 +1301,11 @@ private:
         plan.close();
         if (apply) {
             mcpLoadReply_ = reply;
-            mcpPlanFile_ = filename;
+            activePlanFile_ = filename;
             statusBar()->showMessage(tr("Applying MCP edit plan..."));
             if (!applyTimelineEdit({"--apply-magic-plan", filename})) {
                 mcpLoadReply_ = {};
-                mcpPlanFile_.clear();
+                activePlanFile_.clear();
                 QFile::remove(filename);
                 reply({{"error", tr("Could not start the edit plan.")}});
             }
@@ -1382,6 +1384,89 @@ private:
     }
 
 
+    void describeMagicEdit() {
+        if (!describeEditAction_->isEnabled()) return;
+        pausePlayback();
+        QSettings settings;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Describe an edit"));
+        dialog.resize(520, 270);
+        auto *layout = new QFormLayout(&dialog);
+        auto *request = new QPlainTextEdit;
+        request->setObjectName("magicEditRequest");
+        request->setPlaceholderText(tr("Add a marker here and put a title at the start"));
+        request->setTabChangesFocus(true);
+        auto *model = new QLineEdit(settings.value("magic/ollamaModel").toString());
+        model->setObjectName("magicOllamaModel");
+        model->setMaxLength(128);
+        model->setPlaceholderText(tr("Name of an installed model"));
+        layout->addRow(tr("Edit request"), request);
+        layout->addRow(tr("Local Ollama model"), model);
+        auto *status = new QLabel;
+        status->setObjectName("magicGenerationStatus");
+        status->setTextFormat(Qt::PlainText);
+        status->setWordWrap(true);
+        layout->addRow(status);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto *generate = buttons->addButton(tr("Generate plan"), QDialogButtonBox::ActionRole);
+        generate->setObjectName("generateMagicPlan");
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+        QByteArray plan;
+        std::unique_ptr<QTemporaryFile> input;
+        QProcess generation;
+        const auto refresh = [&] {
+            const bool running = generation.state() != QProcess::NotRunning;
+            const auto text = request->toPlainText().trimmed();
+            generate->setEnabled(!running && !text.isEmpty() && text.size() <= 4000
+                                 && !model->text().trimmed().isEmpty());
+            model->setReadOnly(running);
+            request->setReadOnly(running);
+        };
+        connect(&generation, &QProcess::stateChanged, &dialog, refresh);
+        connect(request, &QPlainTextEdit::textChanged, &dialog, refresh);
+        connect(model, &QLineEdit::textChanged, &dialog, refresh);
+        refresh();
+
+        connectJob(generation, [&](bool ok) {
+            input.reset();
+            if (!ok) {
+                status->setText(backendError(generation));
+                return;
+            }
+            plan = generation.readAllStandardOutput();
+            if (!QJsonDocument::fromJson(plan).object().value("steps").isArray()) {
+                status->setText(tr("The local model did not return an edit plan."));
+                return;
+            }
+            settings.setValue("magic/ollamaModel", model->text().trimmed());
+            dialog.accept();
+        });
+        connect(generate, &QPushButton::clicked, &dialog, [&] {
+            const auto options = QJsonDocument(QJsonObject{
+                {"request", request->toPlainText().trimmed()}, {"model", model->text().trimmed()},
+                {"playhead", fps_ > 0 ? std::max(0, position_) / fps_ : 0},
+                {"selection", timeline_->selectedClip()},
+            }).toJson(QJsonDocument::Compact);
+            input = std::make_unique<QTemporaryFile>(workspace_.filePath("magic-request-XXXXXX.json"));
+            if (!input->open() || input->write(options) != options.size() || !input->flush()) {
+                status->setText(tr("Could not prepare the edit request."));
+                input.reset();
+                return;
+            }
+            input->close();
+            status->setText(tr("Generating an edit plan with the local model..."));
+            run(generation, {room_, "--generate-magic-plan", input->fileName()});
+        });
+        const bool accepted = dialog.exec() == QDialog::Accepted;
+        if (generation.state() != QProcess::NotRunning) {
+            generation.kill();
+            generation.waitForFinished(1000);
+        }
+        if (accepted) reviewMagicPlan(plan);
+    }
+
     void reviewMagicPlan() {
         if (!magicPlanAction_->isEnabled()) return;
         const auto filename = QFileDialog::getOpenFileName(this, tr("Open edit plan"), {}, tr("Edit plans (*.json)"));
@@ -1391,8 +1476,11 @@ private:
             QMessageBox::warning(this, tr("Edit plan"), tr("Choose a readable edit plan of at most 256 KiB."));
             return;
         }
+        reviewMagicPlan(source.read(256 * 1024 + 1));
+    }
+
+    void reviewMagicPlan(const QByteArray &data) {
         QTemporaryFile plan(workspace_.filePath("plan-XXXXXX.json"));
-        const auto data = source.read(256 * 1024 + 1);
         if (data.size() > 256 * 1024 || !plan.open() || plan.write(data) != data.size() || !plan.flush()) {
             QMessageBox::warning(this, tr("Edit plan"), tr("Could not prepare the edit plan."));
             return;
@@ -1405,6 +1493,7 @@ private:
         auto *layout = new QVBoxLayout(&dialog);
         auto *summary = new QLabel(tr("Checking the edits..."));
         summary->setObjectName("magicPlanSummary");
+        summary->setTextFormat(Qt::PlainText);
         summary->setWordWrap(true);
         layout->addWidget(summary);
         auto *edits = new QPlainTextEdit;
@@ -1445,8 +1534,9 @@ private:
             verification.waitForFinished(1000);
         }
         if (!accepted) return;
-        plan.setAutoRemove(false);
-        applyTimelineEdit({"--apply-magic-plan", plan.fileName()});
+        activePlanFile_ = plan.fileName();
+        if (applyTimelineEdit({"--apply-magic-plan", activePlanFile_})) plan.setAutoRemove(false);
+        else activePlanFile_.clear();
     }
 
     void findMedia(bool scenes) {
@@ -3327,7 +3417,7 @@ private:
     void finishOpen(bool ok) {
         const bool resume = std::exchange(resumeAfterEdit_, false);
         const auto agentReply = std::exchange(mcpLoadReply_, {});
-        const auto planFile = std::exchange(mcpPlanFile_, {});
+        const auto planFile = std::exchange(activePlanFile_, {});
         if (!planFile.isEmpty()) QFile::remove(planFile);
         if (closing_) {
             if (agentReply) agentReply({{"error", tr("Editroom is closing.")}});
@@ -3828,6 +3918,7 @@ private:
         findTranscriptAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         findSceneAction_->setEnabled(findTranscriptAction_->isEnabled());
         magicPlanAction_->setEnabled(findTranscriptAction_->isEnabled());
+        describeEditAction_->setEnabled(magicPlanAction_->isEnabled());
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
@@ -3986,6 +4077,7 @@ private:
     QAction *transcribeAction_;
     QAction *findTranscriptAction_;
     QAction *findSceneAction_;
+    QAction *describeEditAction_;
     QAction *magicPlanAction_;
     QAction *enableMcpAction_;
     QAction *copyMcpEndpointAction_;
@@ -3997,7 +4089,7 @@ private:
     QString mcpPreviewRevision_;
     QString mcpPreviewFile_;
     LocalMcpEndpoint::Reply mcpLoadReply_;
-    QString mcpPlanFile_;
+    QString activePlanFile_;
     QAction *showCaptionsAction_;
     QAction *captionStyleAction_;
     QAction *editCaptionAction_;
