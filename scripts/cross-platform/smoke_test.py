@@ -4347,6 +4347,21 @@ def verify_titles(room, tool, melt=None):
     restored = json.loads(outlined.read_text(encoding="utf-8"))["project"]["clips"][-1]
     require(restored == dict(replacement, text=dict(replacement["text"], outline=outline)),
             "Adding a title outline changed other title settings")
+    styled = room.with_name("title mcp style.room")
+    patch = dict(text="Style", font="System", size=144, color="#F0F0F0", outline_width=24,
+                 shadow=True, shadow_opacity=0.4, shadow_blur=9)
+    style_command = [*args, str(outlined), "--selected-clip", clip["id"], "--set-title-style"]
+    report = json.loads(subprocess.check_output([*style_command, json.dumps(patch), "--save-copy", str(styled)]))
+    style = report["editResult"]["clips"][0]["text"]
+    require(style["string"] == "Style" and style["fontName"] == "" and style["size"] == 144
+            and style["outline"] == dict(outline, width=24) and style["shadow"]["distance"] == 5
+            and style["shadow"]["opacity"] == 0.4 and style["shadow"]["blur"] == 9
+            and style["x"] == replacement["text"]["x"] and style["y"] == replacement["text"]["y"],
+            "One title edit failed to preserve fields alongside outline and shadow")
+    rejected = room.with_name("invalid title mcp style.room")
+    invalid = subprocess.run([*style_command, '{"color":"invalid","size":200}', "--save-copy", str(rejected)],
+                             capture_output=True)
+    require(invalid.returncode and not rejected.exists(), "An invalid title edit was partially saved")
     if melt is None:
         return
 

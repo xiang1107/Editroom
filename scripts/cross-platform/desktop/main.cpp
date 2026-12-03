@@ -26,6 +26,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFontComboBox>
+#include <QFontDatabase>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -2033,6 +2034,34 @@ private:
         }
     }
 
+    void setMcpTitleStyle(QJsonObject arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (arguments.contains("font")) {
+            const auto value = arguments.value("font");
+            if (!value.isString()) {
+                reply({{"error", tr("Choose a font name.")}});
+                return;
+            }
+            const auto font = value.toString().trimmed();
+            if (!font.isEmpty() && font.compare("system", Qt::CaseInsensitive) != 0) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+                const auto installed = QFontDatabase::families();
+#else
+                const auto installed = QFontDatabase().families();
+#endif
+                const auto match = std::find_if(installed.begin(), installed.end(), [&](const QString &family) {
+                    return family.compare(font, Qt::CaseInsensitive) == 0;
+                });
+                if (match == installed.end()) {
+                    reply({{"error", tr("The font %1 is unavailable. Choose an installed font or System.").arg(font)}});
+                    return;
+                }
+                arguments.insert("font", *match);
+            }
+        }
+        const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+        applyMcpClipEdit({"--set-title-style", json}, arguments, reply);
+    }
+
     void setMcpCaptions(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
         QStringList options{"--set-captions", json};
@@ -2357,6 +2386,8 @@ private:
         } else if (tool == "set_transform") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
             applyMcpClipEdit({"--set-transform", json}, arguments, reply);
+        } else if (tool == "set_title_style") {
+            setMcpTitleStyle(arguments, reply);
         } else if (tool == "set_captions") {
             setMcpCaptions(arguments, reply);
         } else if (tool == "set_audio") {

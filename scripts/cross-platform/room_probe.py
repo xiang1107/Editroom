@@ -3497,6 +3497,63 @@ def title_copy(room, destination, data, *, position=None, seconds=None, selected
     return dict(write_project_copy(saved, room, destination), focusFrame=start)
 
 
+def title_style_request_copy(room, destination, clip_id, request):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id, "text")
+    if not isinstance(request, dict):
+        raise ValueError("Give title style settings")
+    updates = {}
+
+    def set_number(target, key, field, low, high):
+        if key in request:
+            value = request[key]
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"Choose a numeric value for {key}")
+            target[field] = min(high, max(low, value))
+
+    def set_flag(target, key, field):
+        if key in request:
+            if type(request[key]) is not bool:
+                raise ValueError(f"Choose true or false for {key}")
+            target[field] = request[key]
+
+    if "text" in request:
+        updates["string"] = request["text"]
+    if "font" in request:
+        font = request["font"]
+        if not isinstance(font, str):
+            raise ValueError("Choose a font name")
+        updates["fontName"] = "" if font.strip().lower() == "system" else font.strip()
+    if "color" in request:
+        updates["color"] = hexadecimal_color(request["color"])
+    for key, low, high in (("size", 12, 600), ("x", 0, 1), ("y", 0, 1)):
+        set_number(updates, key, key, low, high)
+    set_flag(updates, "bold", "bold")
+
+    black = dict(r=0, g=0, b=0, a=1)
+    for effect, defaults, fields in (
+            ("outline", dict(color=black, width=6), (("width", 1, 40),)),
+            ("shadow", dict(color=black, opacity=0.6, blur=14, distance=5),
+             (("opacity", 0, 1), ("blur", 0, 60), ("distance", 0, 60)))):
+        changes = {}
+        set_flag(changes, effect, "on")
+        key = f"{effect}_color"
+        if key in request:
+            changes["color"] = hexadecimal_color(request[key])
+        for field, low, high in fields:
+            set_number(changes, f"{effect}_{field}", field, low, high)
+        if changes:
+            changes.setdefault("on", True)
+            nested = dict(defaults, **(clip["text"].get(effect) or {}))
+            nested.update(changes)
+            updates[effect] = nested
+    if not updates:
+        raise ValueError("Give at least one title setting")
+    clip["text"] = title_style(dict(clip["text"], **updates))
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"], editResult={"clips": [clip]})
+
+
 def title_producer(root, identifier, style, length, width, height):
     duration = {"in": "0", "out": str(length - 1)}
     base, words = identifier + "_transparent", identifier + "_glyphs"
@@ -6753,6 +6810,7 @@ def main():
     edits.add_argument("--insert-title", nargs=3, metavar=("FRAME", "SECONDS", "STYLE_JSON"),
                        help="Insert a title at or after a timeline frame")
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
+    edits.add_argument("--set-title-style", metavar="JSON", help="Update text and style on the selected title")
     edits.add_argument("--insert-solid", metavar="JSON", help="Place a solid color at an exact timeline time")
     edits.add_argument("--solid-color", metavar="HEX", help="Set a solid clip’s color")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
@@ -6948,6 +7006,8 @@ def main():
         operation = "insert-title"
     if args.update_title is not None:
         operation = "update-title"
+    if args.set_title_style is not None:
+        operation = "set-title-style"
     if args.attach_transcript is not None:
         operation = "attach-transcript"
     if args.transcribe_clip is not None:
@@ -7040,7 +7100,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -7118,6 +7178,9 @@ def main():
         elif args.insert_title:
             position, seconds, style = args.insert_title
             timeline = title_copy(room, args.save_copy.resolve(), style, position=int(position), seconds=seconds)
+        elif operation == "set-title-style":
+            timeline = title_style_request_copy(room, args.save_copy.resolve(), args.selected_clip,
+                                                json.loads(args.set_title_style))
         elif args.update_title is not None:
             timeline = title_copy(room, args.save_copy.resolve(), args.update_title, selected_clip=args.selected_clip)
         elif operation == "solid-color":
