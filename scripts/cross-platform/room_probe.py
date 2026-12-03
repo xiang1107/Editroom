@@ -4556,6 +4556,28 @@ def magic_prompt_context(project, playhead, selection):
     return context, clip_ids, {alias: key for key, (alias, _) in tracks.items()}, media_ids
 
 
+def magic_response_schema():
+    string = {"type": "string"}
+    number = {"type": "number"}
+    integer = {"type": "integer"}
+    boolean = {"type": "boolean"}
+    fields = {
+        "asset_id": string, "clip_id": string, "clip_ids": {"type": "array", "items": string},
+        "track": string, "text": string, "ripple": boolean, "hdr": boolean,
+        "width": integer, "height": integer,
+        "kind": {"enum": ["none", "dipToBlack", "dissolve", "wipe"]},
+    }
+    steps = []
+    for tool, (required, optional) in MAGIC_PLAN_FIELDS.items():
+        properties = {"tool": {"const": tool}}
+        properties.update({name: fields.get(name, number) for name in (*required, *optional)})
+        steps.append({"type": "object", "properties": properties,
+                      "required": ["tool", *required], "additionalProperties": False})
+    return {"type": "object", "properties": {"steps": {"type": "array", "items": {"anyOf": steps}, "maxItems": 100},
+                                             "message": string},
+            "required": ["steps", "message"], "additionalProperties": False}
+
+
 def magic_model_reply(model, port, context, request):
     instructions = (
         "Turn the request into an Editroom timeline edit plan. Output one JSON object with steps and message. "
@@ -4572,7 +4594,7 @@ def magic_model_reply(model, port, context, request):
                     for name, (required, optional) in MAGIC_PLAN_FIELDS.items())
     )
     payload = json.dumps({
-        "model": model, "stream": False, "format": "json",
+        "model": model, "stream": False, "format": magic_response_schema(),
         "options": {"temperature": 0, "num_ctx": 8192},
         "messages": [{"role": "system", "content": instructions},
                      {"role": "user", "content": json.dumps({"request": request, "timeline": context},

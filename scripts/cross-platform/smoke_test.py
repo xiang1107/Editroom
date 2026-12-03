@@ -219,7 +219,7 @@ def verify_local_magic(room):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             content = json.loads(payload["messages"][-1]["content"])
-            requested.append((self.path, payload["model"], content))
+            requested.append((self.path, payload["model"], content, payload["format"]))
             if content["request"] == "Outside timeline":
                 steps = [{"tool": "delete_clips", "clip_ids": ["c999"]}]
             else:
@@ -253,7 +253,11 @@ def verify_local_magic(room):
             steps = plan["steps"]
             require(steps[0]["clip_id"] == selected["id"] and steps[0]["at"] == 1.5
                     and steps[1]["text"] == "开场", "Local Magic lost the selection, playhead or title text")
-            path, model, content = requested[0]
+            path, model, content, response_format = requested[0]
+            plans = response_format["properties"]["steps"]["items"]["anyOf"]
+            marker = next(item for item in plans if item["properties"]["tool"]["const"] == "add_marker")
+            require(marker["required"] == ["tool", "at"] and set(marker["properties"]) == {"tool", "at"}
+                    and not marker["additionalProperties"], "Ollama can attach unrelated fields to a marker step")
             require(path == "/api/chat" and model == request["model"] and content["request"] == request["request"],
                     "Local Magic did not send the request to the local model")
             require(str(room.parent) not in json.dumps(content) and content["timeline"]["duration"] == 3,
