@@ -2613,12 +2613,13 @@ def track_settings_request(room, destination, request):
     return track_settings_copy(room, destination, request["track"], updates)
 
 
-def move_copy(room, destination, selected_clip, destination_frame, destination_track=None):
+def move_copy(room, destination, selected_clip, destination_frame, destination_track=None, *, overwrite=False):
     validate_copy_path(destination)
     saved = read_room(room)
     timeline = load_timeline(room, saved)
-    if not 0 <= destination_frame <= timeline["frames"]:
-        raise ValueError("The destination frame must be on the timeline or at its end")
+    last_frame = 2_147_483_647 if overwrite else timeline["frames"]
+    if not 0 <= destination_frame <= last_frame:
+        raise ValueError("Choose a destination frame within the timeline limits")
 
     project = saved["project"]
     selected = next((clip for clip in project["clips"]
@@ -2655,8 +2656,14 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         start = Fraction(str(clip["start"])) + delta
         if start < -epsilon:
             raise ValueError("The move would place a linked clip before the start of the timeline")
+        if overwrite and (start + Fraction(str(clip["duration"]))) * fps > last_frame:
+            raise ValueError("The moved clip must fit within the timeline")
         clip["start"] = float(max(0, start))
 
+    if overwrite:
+        moving_ids = {clip["id"] for clip in moving}
+        project["clips"] = [clip for clip in project["clips"] if clip["id"] not in moving_ids]
+        overwrite_clips(project, moving)
     intervals = {track: [] for track in moving_tracks}
     for clip in project["clips"]:
         track = clip["trackID"].lower()
@@ -2667,7 +2674,7 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         track.sort()
         if any(end > next_start + epsilon for (_, end), (next_start, _) in zip(track, track[1:])):
             raise ValueError("The move would overlap another clip on the same track")
-    return write_project_copy(saved, room, destination)
+    return dict(write_project_copy(saved, room, destination), editResult={"clips": moving})
 
 
 def overwrite_clips(project, inserted):
@@ -5816,7 +5823,12 @@ def run_magic_step(perform, project, step):
             if key in step:
                 perform(edit_copy, position(key), clip, operation)
     elif name == "move_clip":
-        perform(move_copy, clip, position("start"), text("track") if "track" in step else None)
+        destination_track = None
+        if "track" in step:
+            selected = editable_clip(project, clip)
+            kind = "audio" if selected["kind"] == "audio" else "video"
+            destination_track = media_placement_track(project, kind, text("track").strip())
+        perform(move_copy, clip, position("start"), destination_track, overwrite=True)
     elif name == "set_speed":
         perform(speed_copy, clip, numeric("speed"))
     elif name == "delete_clips":

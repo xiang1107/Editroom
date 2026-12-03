@@ -100,6 +100,8 @@ TOOLS = (
     tool("set_speed", "Set playback speed for a source clip and linked sound while retaining its source span.",
          {"clip_id": CLIP, "speed": {"type": "number", "minimum": 0.05, "maximum": 100}, "revision": REVISION},
          ("clip_id", "speed")),
+    tool("move_clip", "Move a clip and its linked clips to a timeline time, optionally changing the selected clip’s track.",
+         {"clip_id": CLIP, "start": SECONDS, "track": TEXT, "revision": REVISION}, ("clip_id", "start")),
     tool("add_title", "Insert a title at a timeline time on an overlay or a specified video track.",
          {"text": TEXT, "start": SECONDS, "duration": SECONDS, "track": TEXT, "revision": REVISION}, ("text",)),
     tool("set_transition", "Set or remove a transition from the touching clip before the selected video clip.",
