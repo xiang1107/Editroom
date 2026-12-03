@@ -2462,7 +2462,8 @@ def reverse_copy(room, destination, selected_clip):
                 clip["reversed"] = True
             else:
                 clip.pop("reversed", None)
-    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"],
+                editResult={"clips": group})
 
 
 def freeze_copy(room, destination, selected_clip, position, seconds):

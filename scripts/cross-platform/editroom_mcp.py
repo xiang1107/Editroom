@@ -94,6 +94,8 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("reverse_clip", "Toggle playback direction for a source clip and its linked sound.",
+         {"clip_id": CLIP, "revision": REVISION}, ("clip_id",)),
     tool("add_track", "Add an empty audio or video track and return its name and ID.",
          {"kind": {"enum": ["video", "audio"]}, "revision": REVISION}, ("kind",)),
     tool("set_track", "Set track switches or gain in one undoable edit. Use a track name such as V1 or its ID.",

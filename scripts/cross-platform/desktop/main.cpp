@@ -2033,6 +2033,16 @@ private:
         }
     }
 
+    void applyMcpClipEdit(QStringList options, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto clip = arguments.value("clip_id").toString().trimmed();
+        if (clip.isEmpty()) {
+            reply({{"error", tr("Choose a timeline clip by ID.")}});
+            return;
+        }
+        options << "--selected-clip" << clip;
+        applyMcpTimelineEdit(options, arguments, reply);
+    }
+
     void applyMcpJsonEdit(const QString &option, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         auto settings = arguments;
         settings.remove("revision");
@@ -2307,6 +2317,8 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "reverse_clip") {
+            applyMcpClipEdit({"--reverse-clip"}, arguments, reply);
         } else if (tool == "add_track") {
             const auto kind = arguments.value("kind").toString();
             if (kind != "video" && kind != "audio") {

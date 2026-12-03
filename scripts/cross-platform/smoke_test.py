@@ -2998,7 +2998,8 @@ def verify_reverse(room, invocation, tool, melt=None):
     clips = json.loads(target.read_text(encoding="utf-8"))["project"]["clips"]
     require(clips == [lower, dict(video, reversed=True, sourceStart=0.4),
                       dict(audio, reversed=True, sourceStart=0.5), locked]
-            and plan["focusClip"] == video["id"], "Reverse did not preserve the selected source intervals and links")
+            and plan["focusClip"] == video["id"] and plan["editResult"]["clips"] == clips[1:3],
+            "Reverse did not preserve or report the selected source intervals and links")
     require(source.read_bytes() == before and plan["frames"] == 90, "Reverse changed the timeline length or source file")
 
     restored = room.with_name("reverse-restored.room")
