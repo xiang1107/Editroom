@@ -1845,7 +1845,7 @@ def timeline_marker_request(room, destination, request, delete=False):
         project["markers"] = markers
     else:
         project.pop("markers", None)
-    return dict(write_project_copy(saved, room, destination), markerChange=changes)
+    return dict(write_project_copy(saved, room, destination), editResult=changes)
 
 
 def align_music_cuts(project, track_id, reference, beats, fps):
@@ -1960,8 +1960,11 @@ def track_structure_copy(room, destination, *, kind=None, track_to_remove=None):
     saved = read_room(room)
     project = saved["project"]
     if kind is not None:
-        project[kind + "Tracks"].append(new_track(kind))
-        return write_project_copy(saved, room, destination)
+        tracks = project[kind + "Tracks"]
+        track = new_track(kind)
+        tracks.append(track)
+        result = dict(id=track["id"], kind=kind, track=f"{kind[0].upper()}{len(tracks)}")
+        return dict(write_project_copy(saved, room, destination), editResult=result)
 
     remove = track_to_remove.lower()
     for tracks in (project["videoTracks"], project["audioTracks"]):
@@ -2198,19 +2201,42 @@ def track_duck_copy(room, destination, track_id, voice_id, amount):
     return write_project_copy(saved, room, destination)
 
 
-def track_setting_copy(room, destination, track_id, setting, value):
+def track_settings_copy(room, destination, reference, updates):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
+    alias = re.fullmatch(r"([va])([1-9][0-9]*)", reference.strip().lower())
     for kind, choices in (("video", ("hidden",)), ("audio", ("muted", "solo", "gainDB"))):
-        for track in project[kind + "Tracks"]:
-            if track["id"].lower() != track_id.lower():
+        tracks = project[kind + "Tracks"]
+        for number, track in enumerate(tracks, 1):
+            if track["id"].lower() != reference.lower() and (
+                    alias is None or alias[1] != kind[0] or alias[2] != str(number)):
                 continue
-            if setting != "locked" and setting not in choices:
-                raise ValueError(f"The {setting} setting is unavailable on a {kind} track")
-            track[setting] = value
-            return write_project_copy(saved, room, destination)
-    raise ValueError(f"Track does not exist: {track_id}")
+            for setting in updates:
+                if setting != "locked" and setting not in choices:
+                    raise ValueError(f"The {setting} setting is unavailable on a {kind} track")
+            track.update(updates)
+            result = dict(id=track["id"], track=f"{kind[0].upper()}{number}", kind=kind,
+                          hidden=bool(track.get("hidden")), muted=bool(track.get("muted")),
+                          solo=bool(track.get("solo")), locked=bool(track.get("locked")), gain_db=track.get("gainDB", 0))
+            return dict(write_project_copy(saved, room, destination), editResult=result)
+    raise ValueError(f"Track does not exist: {reference}")
+
+
+def track_settings_request(room, destination, request):
+    if not isinstance(request, dict) or not isinstance(request.get("track"), str) or not request["track"].strip():
+        raise ValueError("Choose a track by name or ID")
+    updates = {name: request[name] for name in ("hidden", "muted", "solo", "locked") if name in request}
+    if any(type(value) is not bool for value in updates.values()):
+        raise ValueError("Track switches must be true or false")
+    if "gain_db" in request:
+        gain = request["gain_db"]
+        if type(gain) not in (int, float):
+            raise ValueError("Choose a numeric track gain")
+        updates["gainDB"] = edit_gain(gain)
+    if not updates:
+        raise ValueError("Give a track switch or gain to update")
+    return track_settings_copy(room, destination, request["track"], updates)
 
 
 def move_copy(room, destination, selected_clip, destination_frame, destination_track=None):
@@ -6362,6 +6388,7 @@ def main():
     edits.add_argument("--remove-track", metavar="TRACK", help="Remove a track and its clips")
     edits.add_argument("--track-duck", nargs=3, metavar=("TRACK", "VOICE", "DB"),
                        help="Duck an audio track under another track, or use none")
+    edits.add_argument("--set-track", metavar="JSON", help="Set multiple track properties as one edit")
     edits.add_argument("--track-setting", nargs=3, metavar=("TRACK", "SETTING", "STATE"),
                        help="Set track hidden/muted/solo/locked to on or off, or gainDB to a dB value")
     edits.add_argument("--sequence", nargs=3, metavar=("WIDTH", "HEIGHT", "FPS"),
@@ -6493,7 +6520,7 @@ def main():
     if (args.append_media or args.import_media or args.link_media_folder or args.refresh_media_folders
             or args.import_library_path):
         operation = "append"
-    if args.track_setting or args.track_duck or args.add_track or args.remove_track:
+    if args.track_setting or args.set_track is not None or args.track_duck or args.add_track or args.remove_track:
         operation = "track"
     if args.relink_media:
         operation = "relink"
@@ -6680,6 +6707,8 @@ def main():
                                             track_to_remove=args.remove_track)
         elif args.track_duck:
             timeline = track_duck_copy(room, args.save_copy.resolve(), *args.track_duck)
+        elif args.set_track is not None:
+            timeline = track_settings_request(room, args.save_copy.resolve(), json.loads(args.set_track))
         elif args.track_setting:
             track_id, setting, state = args.track_setting
             if setting == "gainDB":
@@ -6688,7 +6717,7 @@ def main():
                 value = state == "on"
             else:
                 raise ValueError("Track state must be on or off")
-            timeline = track_setting_copy(room, args.save_copy.resolve(), track_id, setting, value)
+            timeline = track_settings_copy(room, args.save_copy.resolve(), track_id, {setting: value})
         elif operation == "paste-grade":
             source_path, source_clip = args.paste_grade
             timeline = paste_grade_copy(room, args.save_copy.resolve(), Path(source_path).resolve(), source_clip,

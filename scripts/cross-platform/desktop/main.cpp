@@ -257,7 +257,7 @@ struct ProjectView {
     QString focusClip;
     QJsonArray addedClips;
     QJsonArray importedMedia;
-    QJsonObject markerChange;
+    QJsonObject editResult;
     bool unchangedImport = false;
     int folderCount = 0;
     int skippedImport = 0;
@@ -283,7 +283,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     ProjectView project;
     project.frames = root.value("frames").toInt();
     project.importedMedia = root.value("importedMedia").toArray();
-    project.markerChange = root.value("markerChange").toObject();
+    project.editResult = root.value("editResult").toObject();
     project.width = root.value("width").toInt();
     project.height = root.value("height").toInt();
     project.frameRate = root.value("fps").toString();
@@ -2019,19 +2019,25 @@ private:
         reply({{"result", QJsonObject{{"asset_id", id}, {"notes", bounded}, {"revision", mcpRevision()}}}});
     }
 
-    void editMcpMarkers(const QJsonObject &arguments, bool deleting, const LocalMcpEndpoint::Reply &reply) {
-        auto settings = arguments;
-        const auto revision = settings.take("revision");
+    void applyMcpTimelineEdit(const QStringList &switches, const QJsonObject &arguments,
+                              const LocalMcpEndpoint::Reply &reply) {
+        const auto revision = arguments.value("revision");
         if (!revision.isUndefined() && revision.toString() != mcpRevision()) {
-            reply({{"error", tr("The project changed. Inspect the current revision before editing markers.")}});
+            reply({{"error", tr("The project changed. Inspect the current revision before editing.")}});
             return;
         }
-        const auto json = QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact));
         mcpLoadReply_ = reply;
-        if (!applyTimelineEdit({deleting ? "--delete-markers" : "--set-marker", json})) {
+        if (!applyTimelineEdit(switches)) {
             mcpLoadReply_ = {};
-            reply({{"error", tr("Could not start editing timeline markers.")}});
+            reply({{"error", tr("Could not start the timeline edit.")}});
         }
+    }
+
+    void applyMcpJsonEdit(const QString &option, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        auto settings = arguments;
+        settings.remove("revision");
+        const auto json = QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact));
+        applyMcpTimelineEdit({option, json}, arguments, reply);
     }
 
     void setMcpRange(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
@@ -2301,8 +2307,17 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "add_track") {
+            const auto kind = arguments.value("kind").toString();
+            if (kind != "video" && kind != "audio") {
+                reply({{"error", tr("Choose a video or audio track.")}});
+                return;
+            }
+            applyMcpTimelineEdit({"--add-track", kind}, arguments, reply);
+        } else if (tool == "set_track") {
+            applyMcpJsonEdit("--set-track", arguments, reply);
         } else if (tool == "set_marker" || tool == "delete_markers") {
-            editMcpMarkers(arguments, tool == "delete_markers", reply);
+            applyMcpJsonEdit(tool == "set_marker" ? "--set-marker" : "--delete-markers", arguments, reply);
         } else if (tool == "set_in_out") {
             setMcpRange(arguments, reply);
         } else if (tool == "save_project") {
@@ -4644,7 +4659,7 @@ private:
         if (agentReply) {
             auto result = mcpPosition();
             if (!project.addedClips.isEmpty()) result.insert("added", project.addedClips);
-            for (auto field = project.markerChange.constBegin(); field != project.markerChange.constEnd(); ++field)
+            for (auto field = project.editResult.constBegin(); field != project.editResult.constEnd(); ++field)
                 result.insert(field.key(), field.value());
             if (loadMode_ == LoadMode::Import || loadMode_ == LoadMode::RefreshMedia) {
                 result.insert("imported", project.importedMedia);

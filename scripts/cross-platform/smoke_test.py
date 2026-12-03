@@ -4008,6 +4008,15 @@ def verify_track_settings(room, tool, melt=None):
     rejected = subprocess.run([*args, str(room), "--track-setting", audio, "hidden", "on",
                                "--save-copy", str(invalid)], capture_output=True)
     require(rejected.returncode != 0 and not invalid.exists(), "Invalid track setting was accepted")
+    compound = room.with_name("track compound settings.room")
+    patch = {"track": "a1", "muted": True, "solo": True, "locked": True, "gain_db": -9.3}
+    result = json.loads(subprocess.check_output(
+        [*args, str(room), "--set-track", json.dumps(patch), "--save-copy", str(compound)], encoding="utf-8"))
+    require(result["editResult"]["id"] == audio and all(result["editResult"][key] for key in ("muted", "solo", "locked"))
+            and result["editResult"]["gain_db"] == -9.3, "Compound settings did not update the intended audio track")
+    rejected = subprocess.run([*args, str(room), "--set-track", json.dumps(dict(patch, hidden=True)),
+                               "--save-copy", str(invalid)], capture_output=True)
+    require(rejected.returncode != 0 and not invalid.exists(), "A partially invalid compound edit left a project copy")
     require(room.read_bytes() == original, "Changing track state overwrote the input project")
 
     if melt is not None:
