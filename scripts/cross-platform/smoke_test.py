@@ -1017,6 +1017,20 @@ def verify_axis_motion(room, invocation, tool, melt=None):
     expected = dict(scale=0.45, x=0.33, y=0.25, xMove=x_move, yMove=y_move, zoom=zoom)
     require(clips == [original[0], dict(video, transform=expected), *original[2:]],
             "Axis animation changed the linked clip or discarded another move")
+    requested = change(room, "transform request", "--set-transform", json.dumps({
+        "scale": 0.45, "x": 0.33, "y": 0.25, "x_from": -0.33, "x_seconds": 0.4, "x_smooth": False,
+        "y_move": "in_out", "y_from": -0.25, "y_seconds": 0.4,
+        "zoom": "in", "zoom_start": 0.05, "zoom_seconds": 0.35, "zoom_from": 0.55,
+    }))
+    configured = json.loads(requested.read_text(encoding="utf-8"))["project"]["clips"][1]["transform"]
+    require(configured["xMove"] == x_move and configured["yMove"]["mode"] == "inOut"
+            and abs(configured["yMove"]["p3"] - 0.6) < 1e-9
+            and all(abs(configured["zoom"][key] - zoom[key]) < 1e-9 for key in ("from", "p1", "p2", "p3", "p4")),
+            "A combined framing request did not preserve independent motion settings")
+    removed_x = change(requested, "transform remove x", "--set-transform", '{"x_move":"off"}')
+    state = json.loads(removed_x.read_text(encoding="utf-8"))["project"]["clips"][1]["transform"]
+    require(state == {key: value for key, value in configured.items() if key != "xMove"},
+            "Disabling one movement changed the others")
     disabled = change(composed, "axes-horizontal-disabled", "--clip-axis", "x", "null")
     transform = json.loads(disabled.read_text(encoding="utf-8"))["project"]["clips"][1]["transform"]
     require(transform == {key: value for key, value in expected.items() if key != "xMove"},

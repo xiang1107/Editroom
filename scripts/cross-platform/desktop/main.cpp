@@ -2354,6 +2354,9 @@ private:
                 return;
             }
             applyMcpClipEdit({"--solid-color=" + color}, arguments, reply);
+        } else if (tool == "set_transform") {
+            const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+            applyMcpClipEdit({"--set-transform", json}, arguments, reply);
         } else if (tool == "set_captions") {
             setMcpCaptions(arguments, reply);
         } else if (tool == "set_audio") {

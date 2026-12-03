@@ -2218,6 +2218,121 @@ def clip_motion_copy(room, destination, clip_id, field, value):
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
+def transform_request_copy(room, destination, clip_id, request):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id)
+    if clip["kind"] not in ("video", "image", "solid"):
+        raise ValueError("Choose a video, photo or solid to transform")
+    if not isinstance(request, dict):
+        raise ValueError("Give transform settings as an object")
+
+    def number(key):
+        if key not in request:
+            return None
+        value = request[key]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Choose a finite number for {key}")
+        return value
+
+    def bound(value, low, high):
+        return min(high, max(low, value))
+
+    reset = request.get("reset", False)
+    if type(reset) is not bool:
+        raise ValueError("Choose whether to reset the transform")
+    transform = dict(scale=1, x=0, y=0)
+    if not reset:
+        transform.update(clip.get("transform") or {})
+    scale = number("scale")
+    zoom_mode = request.get("zoom")
+    if scale is not None:
+        transform["scale"] = bound(scale, 0.05, 10)
+    elif zoom_mode in ("in", "in_out", "out") and float(transform["scale"]) <= 1.01:
+        transform["scale"] = 2
+
+    def focus_offset(point):
+        return bound((0.5 - bound(point, 0, 1)) * float(transform["scale"]), -5, 5)
+
+    for axis in ("x", "y"):
+        position = number(axis)
+        focus = number(f"focus_{axis}")
+        if focus is not None:
+            transform[axis] = focus_offset(focus)
+        elif position is not None:
+            transform[axis] = bound(position, -5, 5)
+
+    duration = float(clip["duration"])
+    modes = {"in": "in", "out": "out", "in_out": "inOut", "off": None}
+    for prefix, field in (("zoom", "zoom"), ("x", "xMove"), ("y", "yMove")):
+        is_zoom = field == "zoom"
+        selector = prefix if is_zoom else f"{prefix}_move"
+        requested_mode = request.get(selector)
+        if selector in request and (not isinstance(requested_mode, str) or requested_mode not in modes):
+            raise ValueError(f"Choose in, in_out, out or off for {selector}")
+        if requested_mode == "off":
+            transform.pop(field, None)
+            continue
+        current = transform.get(field)
+        origin = number(f"{prefix}_from")
+        focus = None if is_zoom else number(f"from_focus_{prefix}")
+        if focus is not None:
+            origin = focus_offset(focus)
+        if origin is not None:
+            origin = bound(origin, 0.05, 10) if is_zoom else bound(origin, -5, 5)
+        seconds = number(f"{prefix}_seconds")
+        start_at = number(f"{prefix}_start")
+        smooth = request.get(f"{prefix}_smooth")
+        if f"{prefix}_smooth" in request and type(smooth) is not bool:
+            raise ValueError(f"Choose whether {prefix} motion is eased")
+        if requested_mode is None and not current and (is_zoom or origin is None):
+            continue
+        mode = modes[requested_mode] if requested_mode is not None else current["mode"] if current else "in"
+        motion = dict(current or {})
+        motion["mode"] = mode
+        if origin is not None:
+            motion["from"] = origin
+        elif is_zoom and requested_mode is not None:
+            motion.pop("from", None)
+        elif not is_zoom:
+            motion.setdefault("from", 0)
+        if smooth is not None or "smooth" not in motion:
+            motion["smooth"] = True if smooth is None else smooth
+
+        if requested_mode is not None or not current or seconds is not None or start_at is not None:
+            if seconds is not None:
+                span = max(0.05, seconds)
+            elif current and requested_mode is None:
+                start_key, stop_key = ("p3", "p4") if mode == "out" else ("p1", "p2")
+                span = float(current[stop_key]) - float(current[start_key])
+            elif not is_zoom and requested_mode is None:
+                span = duration
+            else:
+                span = min(max(duration / 4, 0.5), 2, duration / 2)
+            span = min(span, duration / 2 if mode == "inOut" else duration)
+            if mode == "out":
+                start = duration - span if start_at is None else start_at
+                points = (0, 0, start, start + span)
+            else:
+                start = 0 if start_at is None else start_at
+                if current and requested_mode is None and start_at is None:
+                    start = float(current["p1"])
+                end = start + span
+                points = (start, end, max(end, duration - span) if mode == "inOut" else duration, duration)
+            fitted = []
+            for point in points:
+                fitted.append(max(fitted[-1] if fitted else 0, bound(point, 0, duration)))
+            motion.update(zip(("p1", "p2", "p3", "p4"), fitted))
+        framing_motion(motion, field)
+        transform[field] = motion
+
+    if framing_settings(transform) or transform.keys() - {"scale", "x", "y"}:
+        clip["transform"] = transform
+    else:
+        clip.pop("transform", None)
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"], editResult={"clips": [clip]})
+
+
 def clip_fades_copy(room, destination, clip_id, fade_options, kind="audio"):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -6666,6 +6781,7 @@ def main():
     edits.add_argument("--clip-axis", nargs=2, metavar=("AXIS", "JSON"),
                        help="Animate a visual clip's x or y position, or set null to remove the move")
     edits.add_argument("--clip-zoom", metavar="JSON", help="Set a visual clip's zoom animation, or null to remove it")
+    edits.add_argument("--set-transform", metavar="JSON", help="Set framing, zoom, pan or tilt on a visual clip")
     edits.add_argument("--clip-framing", nargs=3, metavar=("SCALE", "X", "Y"),
                        help="Set the selected visual clip's scale and normalized position")
     edits.add_argument("--voice-isolation", nargs=2, metavar=("ON_OR_OFF", "PERCENT"),
@@ -6868,6 +6984,8 @@ def main():
         operation = "clip-zoom"
     if args.clip_framing:
         operation = "clip-framing"
+    if args.set_transform is not None:
+        operation = "set-transform"
     if args.voice_isolation:
         operation = "voice-isolation"
     if args.clip_gain is not None:
@@ -6922,7 +7040,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -7063,6 +7181,8 @@ def main():
             timeline = clip_motion_copy(room, args.save_copy.resolve(), args.selected_clip, axis + "Move", data)
         elif operation == "clip-zoom":
             timeline = clip_motion_copy(room, args.save_copy.resolve(), args.selected_clip, "zoom", args.clip_zoom)
+        elif operation == "set-transform":
+            timeline = transform_request_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.set_transform))
         elif args.clip_framing:
             timeline = clip_framing_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_framing)
         elif operation == "voice-isolation":
