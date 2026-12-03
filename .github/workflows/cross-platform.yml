@@ -111,6 +111,7 @@ jobs:
             python:p
             ffmpeg:p
             mlt:p
+            sdl3:p
             gdk-pixbuf2:p
             pango:p
             rubberband:p

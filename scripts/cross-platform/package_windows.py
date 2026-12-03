@@ -53,6 +53,8 @@ def assemble(prefix, desktop, bundle):
     copy(HERE.parents[1] / "LICENSE", bundle / "LICENSE.txt")
     for name in PROGRAMS:
         copy(prefix / "bin" / name, bin_dir / name)
+    # MSYS2's SDL2 compatibility library loads SDL3 at runtime instead of importing it.
+    copy(prefix / "bin" / "SDL3.dll", bin_dir / "SDL3.dll")
 
     stdlib = Path(sysconfig.get_path("stdlib")).resolve()
     if not stdlib.is_relative_to(prefix):
@@ -91,12 +93,9 @@ def verify(bundle, directory):
     test_scripts = directory / "test scripts"
     copy(HERE / "smoke_test.py", test_scripts / "smoke_test.py")
     copy(bin_dir / "room_probe.py", test_scripts / "room_probe.py")
-    render_probe = HERE / "windows_render_probe.py"
-    if render_probe.is_file():
-        print("Checking packaged render entry points", flush=True)
-        copy(render_probe, test_scripts / render_probe.name)
-        subprocess.run([str(bin_dir / "python.exe"), "-B", str(test_scripts / render_probe.name),
-                        str(bin_dir), str(directory)], cwd=directory, env=environment, check=True, timeout=100)
+    print("Checking the packaged MLT executable", flush=True)
+    subprocess.run([str(bin_dir / "melt.exe"), "--version"], cwd=directory, env=environment, stdin=subprocess.DEVNULL,
+                   check=True, timeout=20)
     subprocess.run([str(bin_dir / "python.exe"), "-s", "-B", str(test_scripts / "smoke_test.py"),
                     str(directory / "media tests"),
                     "--melt", str(bin_dir / "melt.exe"), "--ffmpeg", str(bin_dir / "ffmpeg.exe"),
