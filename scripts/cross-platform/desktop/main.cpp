@@ -2415,6 +2415,9 @@ private:
             applyMcpClipEdit({"--set-transform", json}, arguments, reply);
         } else if (tool == "split_clip" || tool == "set_speed") {
             applyMcpPlanStep(tool, arguments, reply);
+        } else if (tool == "trim_clip") {
+            const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+            applyMcpClipEdit({"--trim-clip", json}, arguments, reply);
         } else if (tool == "set_effects") {
             setMcpEffects(arguments, reply);
         } else if (tool == "set_title_style") {

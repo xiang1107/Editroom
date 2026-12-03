@@ -1645,6 +1645,67 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     return dict(write_project_copy(saved, room, destination), editResult=result)
 
 
+def trim_group_copy(room, destination, selected_clip, request):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    targets = selected_group(project, selected_clip)
+    if not isinstance(request, dict) or not ({"start", "end"} & request.keys()):
+        raise ValueError("Choose a start or end edge to trim")
+    for key in ("start", "end"):
+        if key in request and (type(request[key]) not in (int, float)
+                               or not math.isfinite(request[key]) or request[key] < 0):
+            raise ValueError(f"Choose a nonnegative timeline {key}")
+    fps = Fraction(load_timeline(room, saved)["fps"])
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    head = frame(request["start"], fps) if "start" in request else None
+    tail = frame(request["end"], fps) if "end" in request else None
+    earliest = 0
+    latest = 2_147_483_647
+    for clip in targets:
+        if not plays_source(clip):
+            continue
+        asset = assets[clip["assetID"].lower()]
+        source = Fraction(str(clip["sourceStart"]))
+        limit = Fraction(str(asset["duration"]))
+        start = Fraction(str(clip["start"]))
+        speed = playback_rate(clip.get("speed"))
+        ramp = clip_ramp(clip, speed)
+        headroom, remaining = ((ramp.span(0, float(source)), ramp.span(float(source), float(limit)))
+                               if ramp else (source / speed, (limit - source) / speed))
+        earliest = max(earliest, math.ceil(float((start - headroom) * fps) - 1e-7))
+        latest = min(latest, math.floor(float((start + remaining) * fps) + 1e-7))
+    if head is not None:
+        head = max(head, earliest)
+    if tail is not None:
+        tail = min(tail, latest)
+
+    expanded = False
+    for clip in targets:
+        old_head, old_tail = clip_frames(clip, fps)
+        start = old_head if head is None else head
+        end = old_tail if tail is None else tail
+        if start >= end or end > 2_147_483_647:
+            raise ValueError("The clip must retain at least one timeline frame")
+        if start == old_head and end == old_tail:
+            continue
+        if start < old_head or end > old_tail:
+            expanded = True
+        delta = Fraction(start - old_head, 1) / fps
+        if head is not None:
+            clip["start"] = float(start / fps)
+            if plays_source(clip):
+                clip["sourceStart"] = float(max(0, clip_source_after(clip, delta)))
+        clip["duration"] = float((end - start) / fps)
+        fit_framing(clip, float(delta))
+        limit_fades(clip)
+    if expanded:
+        target_ids = {clip["id"] for clip in targets}
+        project["clips"] = [clip for clip in project["clips"] if clip["id"] not in target_ids]
+        overwrite_clips(project, targets)
+    return dict(write_project_copy(saved, room, destination), editResult={"clips": targets})
+
+
 def crosses_cut(clip, cut, fps):
     minimum = Fraction(1, 2) / fps
     start = Fraction(str(clip["start"]))
@@ -7078,6 +7139,7 @@ def main():
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
                        help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
+    edits.add_argument("--trim-clip", metavar="JSON", help="Set one or both edges of a linked selection")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--place-source", metavar="SETTINGS_JSON", help="Place a library item or range on the timeline")
@@ -7232,6 +7294,8 @@ def main():
     deleting = args.delete or args.ripple_delete
     if deleting:
         operation = "delete"
+    if args.trim_clip is not None:
+        operation = "trim-clip"
     if args.detach_audio:
         operation = "detach-audio"
     if args.close_gap:
@@ -7378,7 +7442,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "trim-clip", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -7636,6 +7700,8 @@ def main():
             timeline = close_gap_copy(room, args.save_copy.resolve(), track, int(position))
         elif args.detach_audio:
             timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif operation == "trim-clip":
+            timeline = trim_group_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.trim_clip))
         elif operation in ("ripple-head", "ripple-tail"):
             timeline = ripple_trim_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip,
                                         head=operation == "ripple-head")

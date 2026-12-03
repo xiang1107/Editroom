@@ -99,6 +99,8 @@ TOOLS = (
     tool("set_speed", "Set playback speed for a source clip and linked sound while retaining its source span.",
          {"clip_id": CLIP, "speed": {"type": "number", "minimum": 0.05, "maximum": 100}, "revision": REVISION},
          ("clip_id", "speed")),
+    tool("trim_clip", "Adjust one or both timeline edges of a clip and its linked clips within their source limits.",
+         {"clip_id": CLIP, "start": SECONDS, "end": SECONDS, "revision": REVISION}, ("clip_id",)),
     tool("split_clip", "Split a clip and its linked clips at a timeline time. Returns the left and right pieces.",
          {"clip_id": CLIP, "at": SECONDS, "revision": REVISION}, ("clip_id", "at")),
     tool("set_effects", "Apply, bypass or remove hue and saturation, levels, masks, chroma key, and voice isolation.",
