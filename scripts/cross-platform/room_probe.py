@@ -2147,6 +2147,119 @@ def clip_effect_copy(room, destination, clip_id, value, key, validate, kinds, la
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
 
 
+def effect_request_values(name, request, existing):
+    if request is False:
+        return None
+    if not isinstance(request, dict):
+        raise ValueError(f"Give {name} settings as an object or false")
+    for flag in ("on", "remove"):
+        if flag in request and type(request[flag]) is not bool:
+            raise ValueError(f"Choose true or false for {name}.{flag}")
+    if request.get("remove"):
+        return None
+    value = dict(existing or {}, on=request.get("on", True))
+
+    def numbers(target, fields):
+        for field, low, high in fields:
+            if field in request:
+                number = request[field]
+                if type(number) not in (int, float) or not math.isfinite(number):
+                    raise ValueError(f"Choose a finite value for {name}.{field}")
+                target[field] = max(low, min(high, number))
+
+    if name == "hue_saturation":
+        band = request.get("range", "master")
+        if not isinstance(band, str) or band.lower() not in HUE_CENTERS:
+            raise ValueError("Choose a supported Hue/Saturation range")
+        band = band.lower()
+        shifts = dict(value.get("shifts") or {})
+        shift = dict(shifts.get(band) or {})
+        numbers(shift, [(key, -limit, limit) for key, limit in HUE_LIMITS.items()])
+        if any(shift.values()):
+            shifts[band] = shift
+        else:
+            shifts.pop(band, None)
+        value["shifts"] = shifts
+    elif name == "levels":
+        numbers(value, (("black", 0, 254), ("white", 1, 255)))
+        black, white = value.get("black", 0), value.get("white", 255)
+        white = max(black + 1, white)
+        value["white"] = white
+        middle = {}
+        numbers(middle, (("midtones", 0, 255),))
+        if middle:
+            gap = min(2, (white - black) / 4)
+            point = min(white - gap, max(black + gap, middle["midtones"]))
+            if abs(point - (black + white) / 2) <= 0.5:
+                value.pop("midtones", None)
+            else:
+                gamma = math.log((point - black) / (white - black)) / math.log(0.5)
+                value["midtones"] = max(0.01, min(9.99, gamma))
+    elif name == "mask":
+        numbers(value, (("x", -1, 2), ("y", -1, 2), ("width", 0.02, 2), ("height", 0.02, 2),
+                        ("corners", 0, 100), ("feather", 0, 200), ("shadow", 0, 100), ("rotation", -360, 360)))
+        if "keep_outside" in request:
+            if type(request["keep_outside"]) is not bool:
+                raise ValueError("Choose whether the mask keeps the outside")
+            value["keepOutside"] = request["keep_outside"]
+    elif name == "green_screen":
+        numbers(value, (("threshold", 0, 100), ("feather", 0, 100)))
+        if "screen" in request:
+            if request["screen"] not in ("green", "blue"):
+                raise ValueError("Choose a green or blue screen")
+            value["blue"] = request["screen"] == "blue"
+    else:
+        numbers(value, (("amount", 0, 100),))
+    return value
+
+
+def clip_effects_request_copy(room, destination, clip_id, request, model, separator, cache, ffmpeg):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    selected = editable_clip(project, clip_id)
+    if not isinstance(request, dict):
+        raise ValueError("Give effect settings as an object")
+    effects = {
+        "hue_saturation": ("hueSaturation", hue_saturation_settings, ("video", "image")),
+        "levels": ("levels", levels_settings, ("video", "image")),
+        "mask": ("mask", mask_settings, ("video", "image", "solid")),
+        "green_screen": ("greenScreen", green_screen_settings, ("video", "image")),
+    }
+    if not any(key in request for key in (*effects, "voice_isolation")):
+        raise ValueError("Give one or more effects to change")
+    if selected["kind"] == "text":
+        raise ValueError("Use title style for title effects")
+    for name, (field, validate, kinds) in effects.items():
+        if name not in request:
+            continue
+        if selected["kind"] not in kinds:
+            raise ValueError(f"{name} cannot be applied to this kind of clip")
+        value = effect_request_values(name, request[name], selected.get(field))
+        validate(value)
+        if value is None:
+            selected.pop(field, None)
+        else:
+            selected[field] = value
+
+    changed = [selected]
+    if "voice_isolation" in request:
+        targets = [clip for clip in selected_group(project, clip_id) if clip["kind"] == "audio" and plays_source(clip)]
+        if not targets:
+            raise ValueError("Choose a clip with sound on an unlocked track")
+        for target in targets:
+            value = effect_request_values("voice_isolation", request["voice_isolation"], target.get("voiceIsolation"))
+            if value is None:
+                target.pop("voiceIsolation", None)
+            else:
+                effect = voice_isolation_settings(value)
+                prepare_voice_effect(room, project, target, effect, model, separator, cache, ffmpeg)
+                target["voiceIsolation"] = effect
+            if target is not selected:
+                changed.append(target)
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"], editResult={"clips": changed})
+
+
 def clip_transition_copy(room, destination, clip_id, kind, seconds):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -3927,6 +4040,12 @@ def voice_isolation_copy(room, destination, selected_clip, enabled, amount, mode
     project = saved["project"]
     selected, target = selected_sound(project, selected_clip)
     effect = voice_isolation_settings(dict(on=enabled, amount=float(amount)))
+    prepare_voice_effect(room, project, target, effect, model, separator, cache, ffmpeg)
+    target["voiceIsolation"] = effect
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+
+
+def prepare_voice_effect(room, project, target, effect, model, separator, cache, ffmpeg):
     asset = next(item for item in project["assets"] if item["id"].lower() == target["assetID"].lower())
     if effect["on"] and effect["amount"]:
         location = media_location(asset, room.parent)
@@ -3937,8 +4056,6 @@ def voice_isolation_copy(room, destination, selected_clip, enabled, amount, mode
                 raise ValueError("Choose a voice separation model and a cache directory")
             asset["voiceStem"] = separate_voice(location, float(asset["duration"]), model.resolve(),
                                                 separator, cache.resolve(), ffmpeg)
-    target["voiceIsolation"] = effect
-    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
 
 
 def transcript_tokens(value):
@@ -6826,6 +6943,7 @@ def main():
     edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
     edits.add_argument("--set-speed-ramp", metavar="JSON", help="Set ramp speeds and transitions by source time")
     edits.add_argument("--clip-drop-shadow", metavar="JSON", help="Set a visual clip shadow")
+    edits.add_argument("--set-effects", metavar="JSON", help="Update picture or voice effects together")
     edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
     edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
     edits.add_argument("--clip-levels", metavar="JSON", help="Set black, white and gamma levels on video or images")
@@ -6906,7 +7024,7 @@ def main():
     default_melt = str(packaged_melt) if sys.platform == "linux" and packaged_melt.is_file() else "melt"
     parser.add_argument("--melt", default=default_melt, help="Path to the MLT executable")
     args = parser.parse_args()
-    if not args.voice_isolation and (args.voice_separator or args.voice_model or args.voice_cache):
+    if not args.voice_isolation and args.set_effects is None and (args.voice_separator or args.voice_model or args.voice_cache):
         parser.error("Voice separation options require --voice-isolation")
     if args.voice_isolation and args.voice_isolation[0] not in ("on", "off"):
         parser.error("--voice-isolation requires on or off")
@@ -7024,6 +7142,8 @@ def main():
         operation = "speed-ramp"
     if args.clip_drop_shadow is not None:
         operation = "clip-drop-shadow"
+    if args.set_effects is not None:
+        operation = "set-effects"
     if args.clip_mask is not None:
         operation = "clip-mask"
     if args.clip_green_screen is not None:
@@ -7100,7 +7220,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -7231,6 +7351,10 @@ def main():
         elif operation == "clip-mask":
             timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
                                         args.clip_mask, "mask", mask_settings, ("video", "image", "solid"), "Mask")
+        elif operation == "set-effects":
+            timeline = clip_effects_request_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.set_effects),
+                                                 args.voice_model, args.voice_separator or "sherpa-onnx-offline-source-separation",
+                                                 args.voice_cache, args.ffmpeg)
         elif operation == "clip-drop-shadow":
             timeline = clip_effect_copy(room, args.save_copy.resolve(), args.selected_clip,
                                         args.clip_drop_shadow, "dropShadow", drop_shadow_settings,

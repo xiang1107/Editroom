@@ -2034,6 +2034,22 @@ private:
         }
     }
 
+    void setMcpEffects(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+        QStringList options{"--set-effects", json};
+        if (arguments.contains("voice_isolation")) {
+            QSettings settings;
+            const auto model = settings.value("voiceIsolation/model").toString();
+            const auto cache = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+            if (!model.isEmpty() && !cache.isEmpty())
+                options << "--voice-model" << model << "--voice-cache" << QDir(cache).filePath("voice-isolation")
+                        << "--voice-separator"
+                        << settings.value("voiceIsolation/executable", QStringLiteral("sherpa-onnx-offline-source-separation")).toString()
+                        << "--ffmpeg" << ffmpeg_;
+        }
+        applyMcpClipEdit(options, arguments, reply);
+    }
+
     void setMcpTitleStyle(QJsonObject arguments, const LocalMcpEndpoint::Reply &reply) {
         if (arguments.contains("font")) {
             const auto value = arguments.value("font");
@@ -2386,6 +2402,8 @@ private:
         } else if (tool == "set_transform") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
             applyMcpClipEdit({"--set-transform", json}, arguments, reply);
+        } else if (tool == "set_effects") {
+            setMcpEffects(arguments, reply);
         } else if (tool == "set_title_style") {
             setMcpTitleStyle(arguments, reply);
         } else if (tool == "set_captions") {

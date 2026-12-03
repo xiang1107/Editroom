@@ -2381,6 +2381,22 @@ def verify_voice_isolation(room, tool, melt=None):
         render.append(destination)
 
     bypass, blend, isolated = render
+    combined = room.with_name("combined picture and voice effects.room")
+    request = {"mask": {"corners": 36, "shadow": 42}, "green_screen": {"screen": "blue", "threshold": 39},
+               "hue_saturation": {"range": "reds", "hue": 26}, "levels": {"black": 20, "white": 230, "midtones": 70},
+               "voice_isolation": {"amount": 50}}
+    command = [*invocation, str(source), "--selected-clip", companion["id"], "--set-effects"]
+    report = json.loads(subprocess.check_output([*command, json.dumps(request), "--save-copy", str(combined)]))
+    picture, dialogue = report["editResult"]["clips"]
+    require(picture["mask"]["corners"] == 36 and picture["mask"]["shadow"] == 42 and picture["greenScreen"]["blue"]
+            and picture["hueSaturation"]["shifts"]["reds"]["hue"] == 26
+            and picture["levels"]["midtones"] > 1 and dialogue["voiceIsolation"] == dict(on=True, amount=50),
+            "The effect request did not update both picture and linked sound")
+    bad = room.with_name("invalid combined effects.room")
+    rejected = subprocess.run([*command, json.dumps(dict(request, green_screen={"screen": "invalid"})),
+                               "--save-copy", str(bad)], capture_output=True)
+    require(rejected.returncode and not bad.exists() and source.read_bytes() == original,
+            "An invalid effect partially applied the picture or sound changes")
     require(source.read_bytes() == original, "Voice isolation overwrote the source project")
     if melt is not None:
         signal = []

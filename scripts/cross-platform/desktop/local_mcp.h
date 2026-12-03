@@ -115,7 +115,7 @@ private:
                 reply({{"error", tr("Invalid MCP tool request.")}});
                 return;
             }
-            if (tool == "auto_edit" || tool == "export" || tool == "get_transcript" || tool == "import_media" || tool == "look_at_media" || tool == "search_media" || tool == "set_captions") deadline->start(300000);
+            if (tool == "auto_edit" || tool == "export" || tool == "get_transcript" || tool == "import_media" || tool == "look_at_media" || tool == "search_media" || tool == "set_captions" || tool == "set_effects") deadline->start(300000);
             dispatch(tool, args.toObject(), reply);
         };
         connect(socket, &QTcpSocket::readyRead, this, receive);

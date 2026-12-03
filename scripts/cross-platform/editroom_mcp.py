@@ -94,6 +94,15 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("set_effects", "Apply, bypass or remove hue and saturation, levels, masks, chroma key, and voice isolation.",
+         {"clip_id": CLIP, "revision": REVISION,
+          **{key: {"type": ["object", "boolean"], "description": description} for key, description in {
+              "hue_saturation": "range, hue, saturation, lightness, on or remove.",
+              "levels": "black, white, midtones, on or remove.",
+              "mask": "x, y, width, height, corners, feather, shadow, rotation, keep_outside, on or remove.",
+              "green_screen": "screen (green or blue), threshold, feather, on or remove.",
+              "voice_isolation": "amount from 0 to 100, on or remove.",
+          }.items()}}, ("clip_id",)),
     tool("set_title_style", "Update title text, font, placement, outline and shadow.",
          {"clip_id": CLIP, "text": TEXT, "font": TEXT, "color": TEXT, "bold": FLAG, "size": {"type": "number"},
           "x": {"type": "number"}, "y": {"type": "number"}, "outline": FLAG, "outline_color": TEXT,
@@ -195,7 +204,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action in ("auto_edit", "export", "get_transcript", "import_media", "look_at_media", "search_media", "set_captions"):
+        if action in ("auto_edit", "export", "get_transcript", "import_media", "look_at_media", "search_media", "set_captions", "set_effects"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:
