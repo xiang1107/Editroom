@@ -3395,8 +3395,8 @@ def verify_detach(room, invocation, tool, probe, melt=None):
     expected = [dict(clip) for clip in clips]
     for index in (1, 2):
         expected[index].pop("linkID")
-    require(detached == expected and room.read_bytes() == before,
-            "Detaching changed clip timing, media or the original project")
+    require(detached == expected and room.read_bytes() == before and plan["editResult"]["clips"] == expected[1:3],
+            "Detaching changed clip timing, media or the original project, or reported the wrong clips")
     require(not any(clip["linked"] for track in plan["displayTracks"] for clip in track["clips"]),
             "Timeline still shows detached clips as linked")
 

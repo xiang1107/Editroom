@@ -2826,10 +2826,10 @@ def unlink_copy(room, destination, selected_clip):
     if selected["trackID"].lower() in locked_tracks(project):
         raise ValueError("The selected clip is on a locked track")
     link = selected["linkID"]
-    for clip in project["clips"]:
-        if same_link(clip, link):
-            clip.pop("linkID")
-    return write_project_copy(saved, room, destination)
+    group = [clip for clip in project["clips"] if same_link(clip, link)]
+    for clip in group:
+        clip.pop("linkID")
+    return dict(write_project_copy(saved, room, destination), editResult={"clips": group})
 
 
 def delete_copy(room, destination, selected_clip, ripple=False):

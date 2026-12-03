@@ -2319,6 +2319,8 @@ private:
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
         } else if (tool == "reverse_clip") {
             applyMcpClipEdit({"--reverse-clip"}, arguments, reply);
+        } else if (tool == "detach_audio") {
+            applyMcpClipEdit({"--detach-audio"}, arguments, reply);
         } else if (tool == "add_track") {
             const auto kind = arguments.value("kind").toString();
             if (kind != "video" && kind != "audio") {
