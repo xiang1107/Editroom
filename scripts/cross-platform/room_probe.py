@@ -3263,7 +3263,9 @@ def unlink_copy(room, destination, selected_clip):
 
 
 def delete_copy(room, destination, selected_clip, ripple=False):
-    return delete_clips_copy(room, destination, [selected_clip], ripple=ripple)
+    result = delete_clips_copy(room, destination, [selected_clip], ripple=ripple)
+    result.pop("editResult")
+    return result
 
 
 def delete_clips_copy(room, destination, selected_ids, *, ripple=False):
