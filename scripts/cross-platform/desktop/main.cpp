@@ -432,6 +432,7 @@ public:
             QSettings().setValue("timeline/stickyEdges", sticky);
             timeline_->setStickyEdges(sticky);
         });
+        connect(snappingAction_, &QAction::toggled, timeline_, &TimelineView::setSnapping);
         timeline_->editMarker = [this](const QString &id) { showMarker(id); };
         timeline_->moveMarker = [this](const QString &id, int frame) {
             if (const auto *marker = findMarker(id)) updateMarker(*marker, frame, marker->name, marker->tint);
@@ -596,6 +597,7 @@ private:
         registerShortcut("ripple-head", tr("Ripple trim start"), rippleHeadAction_);
         registerShortcut("ripple-tail", tr("Ripple trim end"), rippleTailAction_);
         registerShortcut("sticky-edges", tr("Sticky edges"), stickyEdgesAction_);
+        registerShortcut("snapping", tr("Snapping"), snappingAction_);
         registerShortcut("duplicate", tr("Duplicate clip"), duplicateAction_);
         registerShortcut("detach-audio", tr("Detach audio"), detachAudioAction_);
         registerShortcut("freeze-frame", tr("Insert freeze frame"), freezeAction_);
@@ -807,6 +809,11 @@ private:
         stickyEdgesAction_->setCheckable(true);
         stickyEdgesAction_->setShortcut(QKeySequence(Qt::Key_R));
         stickyEdgesAction_->setChecked(QSettings().value("timeline/stickyEdges", false).toBool());
+        snappingAction_ = edit->addAction(tr("Snapping"));
+        snappingAction_->setObjectName("timelineSnapping");
+        snappingAction_->setCheckable(true);
+        snappingAction_->setChecked(true);
+        snappingAction_->setShortcut(QKeySequence(Qt::Key_S));
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -5534,6 +5541,7 @@ private:
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;
     QAction *stickyEdgesAction_;
+    QAction *snappingAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

@@ -82,6 +82,7 @@ public:
     void setPosition(int frame);
     void setRange(int start, int end);
     void setStickyEdges(bool enabled) { stickyEdges_ = enabled; }
+    void setSnapping(bool enabled) { snapping_ = enabled; }
     QString selectedClip() const { return selected_; }
     const std::vector<TimelineTrack> &tracks() const { return tracks_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
@@ -138,13 +139,16 @@ private:
     const TimelineMarker *markerAt(const QPoint &point) const;
     const TimelineClip *clipAt(int row, int x) const;
     std::optional<bool> trimEdgeAt(const TimelineClip &clip, int x) const;
-    void updateMarkerDrag(const QPoint &point);
-    double frameX(int frame) const;
-    int horizontalFrames(int distance) const;
+    void updateMarkerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
+    double frameX(double frame) const;
+    double horizontalFrames(int distance) const;
     int rowAt(int y) const;
-    void seekAt(int x);
-    void updateDrag(const QPoint &point);
-    void updateEdgeDrag(int x);
+    void seekAt(int x, Qt::KeyboardModifiers modifiers);
+    void updateDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
+    void updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers);
+    double snapAdjustment(const QVector<double> &candidates, Qt::KeyboardModifiers modifiers, int pixels,
+                          bool includePlayhead, const QString &excludedMarker = {},
+                          const TimelineClip *excludedClip = nullptr);
 
     std::vector<TimelineTrack> tracks_;
     QHash<QString, QVector<int>> waveforms_;
@@ -156,9 +160,11 @@ private:
     std::optional<ClipDrag> drag_;
     std::optional<EdgeDrag> edgeDrag_;
     std::optional<MarkerDrag> markerDrag_;
+    std::optional<int> snapLine_;
     bool selectionLocked_ = false;
     bool hasProject_ = false;
     bool stickyEdges_ = false;
+    bool snapping_ = true;
     int in_ = -1;
     int out_ = -1;
 };
