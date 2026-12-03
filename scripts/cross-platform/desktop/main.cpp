@@ -1095,10 +1095,7 @@ private:
         auto *rangeMenu = new QMenu(rangeButton_);
         rangeMenu->addAction(tr("Set in point (I)"), this, [this] { markIn(); });
         rangeMenu->addAction(tr("Set out point (O)"), this, [this] { markOut(); });
-        clearRange_ = rangeMenu->addAction(tr("Clear range"), this, [this] {
-            in_ = out_ = -1;
-            showRange();
-        });
+        clearRange_ = rangeMenu->addAction(tr("Clear range"), this, [this] { setMarkedRange(-1, -1); });
         rangeMenu->addSeparator();
         loopAction_ = rangeMenu->addAction(tr("Loop playback"));
         loopAction_->setObjectName("loopPlayback");
@@ -2037,6 +2034,48 @@ private:
         reply({{"result", QJsonObject{{"asset_id", id}, {"notes", bounded}, {"revision", mcpRevision()}}}});
     }
 
+    void setMcpRange(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto start = arguments.value("in");
+        const auto end = arguments.value("out");
+        const auto clear = arguments.value("clear");
+        const auto revision = arguments.value("revision");
+        const auto validTime = [this](const QJsonValue &value) {
+            return value.isUndefined() || (value.isDouble() && std::isfinite(value.toDouble())
+                && value.toDouble() >= 0 && value.toDouble() <= frames_ / fps_);
+        };
+        if (!revision.isUndefined() && revision.toString() != mcpRevision()) {
+            reply({{"error", tr("The project changed. Inspect the current revision before setting the range.")}});
+            return;
+        }
+        if ((!clear.isUndefined() && !clear.isBool())
+            || (!clear.toBool() && (!frames_ || (start.isUndefined() && end.isUndefined())
+                                  || !validTime(start) || !validTime(end)))) {
+            reply({{"error", tr("Give an in point or out point within the timeline, or clear the range.")}});
+            return;
+        }
+        int first = in_;
+        int last = out_;
+        if (clear.toBool()) {
+            first = last = -1;
+        } else {
+            if (!start.isUndefined()) first = qRound(start.toDouble() * fps_);
+            if (!end.isUndefined()) last = qRound(end.toDouble() * fps_);
+            if (last >= 0 && first >= last) {
+                if (start.isUndefined()) first = -1;
+                else if (end.isUndefined()) last = -1;
+            }
+            if (std::max(0, first) >= (last < 0 ? frames_ : last)) {
+                reply({{"error", tr("The out point must be after the in point.")}});
+                return;
+            }
+        }
+        setMarkedRange(first, last, true);
+        auto result = mcpPosition();
+        result.insert("in", hasRange() ? QJsonValue(rangeStart() / fps_) : QJsonValue(QJsonValue::Null));
+        result.insert("out", hasRange() ? QJsonValue(rangeEnd() / fps_) : QJsonValue(QJsonValue::Null));
+        reply({{"result", result}});
+    }
+
     void runMcpTool(const QString &tool, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (closing_ || !openButton_->isEnabled() || QApplication::activeModalWidget()) {
             reply({{"error", tr("Editroom is busy with another edit or dialog.")}});
@@ -2052,14 +2091,21 @@ private:
                 reply({{"error", tr("Could not read the open project.")}});
                 return;
             }
-            const auto project = QJsonDocument::fromJson(file.readAll()).object().value("project").toObject();
+            auto project = QJsonDocument::fromJson(file.readAll()).object().value("project").toObject();
             if (project.isEmpty()) {
                 reply({{"error", tr("Could not read the open project.")}});
                 return;
             }
             auto result = mcpPosition();
-            if (tool == "get_project") result.insert("project", project);
-            else result.insert("media", mediaWithNotes(project.value("assets").toArray()));
+            if (tool == "get_project") {
+                if (in_ < 0) project.remove("inPoint");
+                else project.insert("inPoint", in_ / fps_);
+                if (out_ < 0) project.remove("outPoint");
+                else project.insert("outPoint", out_ / fps_);
+                result.insert("project", project);
+            } else {
+                result.insert("media", mediaWithNotes(project.value("assets").toArray()));
+            }
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
@@ -2092,6 +2138,8 @@ private:
             }
         } else if (tool == "preview_edit_plan" || tool == "apply_edit_plan") {
             mcpPlan(arguments, tool == "apply_edit_plan", reply);
+        } else if (tool == "set_in_out") {
+            setMcpRange(arguments, reply);
         } else if (tool == "save_project") {
             if (document_.isEmpty()) {
                 reply({{"error", tr("Save the project to a file in Editroom first.")}});
@@ -4776,18 +4824,24 @@ private:
     int rangeEnd() const { return out_ < 0 ? frames_ : out_; }
     bool hasRange() const { return (in_ >= 0 || out_ >= 0) && rangeStart() < rangeEnd(); }
 
-    void markIn() {
-        if (!rangeButton_->isEnabled()) return;
-        in_ = position_;
-        if (out_ <= in_) out_ = -1;
+    void setMarkedRange(int first, int last, bool undoable = false) {
+        if (first == in_ && last == out_) return;
+        if (undoable) {
+            undo_.push_back({room_, position_, in_, out_});
+            redo_.clear();
+        }
+        in_ = first;
+        out_ = last;
+        ++mcpRevisionNumber_;
         showRange();
     }
 
+    void markIn() {
+        if (rangeButton_->isEnabled()) setMarkedRange(position_, out_ > position_ ? out_ : -1);
+    }
+
     void markOut() {
-        if (!rangeButton_->isEnabled()) return;
-        out_ = position_;
-        if (in_ >= out_) in_ = -1;
-        showRange();
+        if (rangeButton_->isEnabled()) setMarkedRange(in_ < position_ ? in_ : -1, position_);
     }
 
     void showRange() {
