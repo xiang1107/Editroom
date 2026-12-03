@@ -31,7 +31,8 @@ QColor markerColor(const QString &tint) {
 TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
     setObjectName("timelineView");
     setAccessibleName(tr("Timeline"));
-    setToolTip(tr("Click a track label for controls. Drag to seek. Shift-drag to move a clip. Double-click a marker to edit it."));
+    setToolTip(tr("Click a track label for controls. Drag a clip edge to trim. Shift-drag to move a clip. Double-click a marker to edit it."));
+    setMouseTracking(true);
     setMinimumHeight(130);
 }
 
@@ -52,6 +53,7 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     }
     markers_ = std::move(markers);
     drag_.reset();
+    edgeDrag_.reset();
     markerDrag_.reset();
     selected_.clear();
     setMinimumHeight(std::max(130, RulerHeight + int(tracks_.size()) * TrackHeight + 12));
@@ -128,6 +130,7 @@ bool TimelineView::canRippleTrim(int frame) const {
 void TimelineView::clearSelection() {
     selected_.clear();
     if (drag_) drag_->canceled = true;
+    edgeDrag_.reset();
     markerDrag_.reset();
     update();
     if (selectionChanged) selectionChanged();
@@ -274,6 +277,11 @@ void TimelineView::paintEvent(QPaintEvent *) {
         painter.drawLine(QPointF(left, 1), QPointF(left, height()));
         painter.restore();
     }
+    if (edgeDrag_ && edgeDrag_->active) {
+        const double edge = frameX(edgeDrag_->edge + edgeDrag_->offset);
+        painter.setPen(QPen(QColor("#c8d9ff"), 2, Qt::DashLine));
+        painter.drawLine(QPointF(edge, RulerHeight), QPointF(edge, height()));
+    }
     const auto cursor = frameX(position_);
     painter.setPen(QPen(QColor("#a7bcff"), 1));
     painter.drawLine(QPointF(cursor, 7), QPointF(cursor, height()));
@@ -305,10 +313,39 @@ void TimelineView::updateDrag(const QPoint &point) {
     update();
 }
 
+void TimelineView::updateEdgeDrag(int x) {
+    auto &drag = *edgeDrag_;
+    const int distance = x - drag.pressX;
+    if (!drag.active && std::abs(distance) < QApplication::startDragDistance()) return;
+    drag.active = true;
+    const int offset = horizontalFrames(distance);
+    drag.offset = drag.head ? std::clamp(offset, -drag.edge, drag.length - 1)
+                            : std::max(offset, 1 - drag.length);
+    update();
+}
+
 int TimelineView::rowAt(int y) const {
     if (y < RulerHeight) return -1;
     const int row = (y - RulerHeight) / TrackHeight;
     return row < int(tracks_.size()) ? row : -1;
+}
+
+const TimelineClip *TimelineView::clipAt(int row, int x) const {
+    if (row < 0 || x < TrackLabelWidth) return nullptr;
+    for (const auto &clip : tracks_[row].clips) {
+        const auto left = frameX(clip.start);
+        if (x >= left && x < std::max(left + 1, frameX(clip.end))) return &clip;
+    }
+    return nullptr;
+}
+
+std::optional<bool> TimelineView::trimEdgeAt(const TimelineClip &clip, int x) const {
+    const double left = frameX(clip.start);
+    const double right = frameX(clip.end);
+    const double grip = std::min(6.0, (right - left) / 3);
+    if (x - left <= grip) return true;
+    if (right - x <= grip) return false;
+    return {};
 }
 
 const TimelineMarker *TimelineView::markerAt(const QPoint &point) const {
@@ -365,30 +402,36 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
     if (!hasProject_) return;
     if (event->pos().y() >= RulerHeight) {
         selected_.clear();
-        if (row >= 0) {
-            for (const auto &clip : tracks_[row].clips) {
-                const auto left = frameX(clip.start);
-                const auto right = std::max(left + 1, frameX(clip.end));
-                if (event->pos().x() >= left && event->pos().x() < right) {
-                    selected_ = clip.id;
-                    selectionLocked_ = tracks_[row].locked;
-                    if (!selectionLocked_ && moveSelection && (event->modifiers() & Qt::ShiftModifier)) {
-                        drag_ = ClipDrag{row, clip.start, clip.end - clip.start,
-                                         event->pos(), clip.start, row};
-                    }
-                    break;
+        if (const auto *clip = clipAt(row, event->pos().x())) {
+            selected_ = clip->id;
+            selectionLocked_ = tracks_[row].locked;
+            if (!selectionLocked_ && moveSelection && (event->modifiers() & Qt::ShiftModifier)) {
+                drag_ = ClipDrag{row, clip->start, clip->end - clip->start,
+                                 event->pos(), clip->start, row};
+            } else if (!selectionLocked_ && trimSelection) {
+                if (const auto head = trimEdgeAt(*clip, event->pos().x())) {
+                    edgeDrag_ = EdgeDrag{*head, *head ? clip->start : clip->end, clip->end - clip->start, event->pos().x()};
                 }
             }
         }
         update();
         if (selectionChanged) selectionChanged();
     }
-    if (!drag_) seekAt(event->pos().x());
+    if (!drag_ && !edgeDrag_) seekAt(event->pos().x());
 }
 
 void TimelineView::mouseMoveEvent(QMouseEvent *event) {
-    if (!(event->buttons() & Qt::LeftButton)) return;
+    if (!(event->buttons() & Qt::LeftButton)) {
+        const int row = rowAt(event->pos().y());
+        const auto *clip = clipAt(row, event->pos().x());
+        if (trimSelection && clip && !tracks_[row].locked && trimEdgeAt(*clip, event->pos().x()))
+            setCursor(Qt::SizeHorCursor);
+        else
+            unsetCursor();
+        return;
+    }
     if (markerDrag_) updateMarkerDrag(event->pos());
+    else if (edgeDrag_) updateEdgeDrag(event->pos().x());
     else if (drag_) updateDrag(event->pos());
     else seekAt(event->pos().x());
 }
@@ -412,6 +455,15 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
         update();
         if (marker.start != marker.target && moveMarker) moveMarker(marker.id, marker.target);
         else if (seek) seek(marker.start);
+        return;
+    }
+    if (edgeDrag_) {
+        updateEdgeDrag(event->pos().x());
+        const auto drag = *edgeDrag_;
+        edgeDrag_.reset();
+        update();
+        if (drag.offset && trimSelection) trimSelection(drag.head, drag.offset);
+        else if (!drag.active) seekAt(event->pos().x());
         return;
     }
     if (!drag_) return;

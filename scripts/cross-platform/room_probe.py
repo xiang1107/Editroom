@@ -1645,6 +1645,68 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     return dict(write_project_copy(saved, room, destination), editResult=result)
 
 
+def trim_source_bounds(clip, assets, fps):
+    if not plays_source(clip):
+        return 0, 2_147_483_647
+    asset = assets[clip["assetID"].lower()]
+    source = Fraction(str(clip["sourceStart"]))
+    limit = Fraction(str(asset["duration"]))
+    start = Fraction(str(clip["start"]))
+    speed = playback_rate(clip.get("speed"))
+    ramp = clip_ramp(clip, speed)
+    headroom, remaining = ((ramp.span(0, float(source)), ramp.span(float(source), float(limit)))
+                           if ramp else (source / speed, (limit - source) / speed))
+    return (max(0, math.ceil(float((start - headroom) * fps) - 1e-7)),
+            min(2_147_483_647, math.floor(float((start + remaining) * fps) + 1e-7)))
+
+
+def resize_trimmed_clip(clip, old_head, start, end, fps):
+    delta = Fraction(start - old_head, 1) / fps
+    if start != old_head:
+        clip["start"] = float(start / fps)
+        if plays_source(clip):
+            clip["sourceStart"] = float(max(0, clip_source_after(clip, delta)))
+    clip["duration"] = float((end - start) / fps)
+    fit_framing(clip, float(delta))
+    limit_fades(clip)
+
+
+def drag_trim_copy(room, destination, selected_clip, edge, offset):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    targets = selected_group(project, selected_clip)
+    if edge not in ("start", "end"):
+        raise ValueError("Choose the start or end edge to trim")
+    fps = Fraction(load_timeline(room, saved)["fps"])
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    target_ids = {clip["id"] for clip in targets}
+    neighbors = {}
+    for clip in project["clips"]:
+        if clip["id"] not in target_ids:
+            neighbors.setdefault(clip["trackID"].lower(), []).append(clip_frames(clip, fps))
+    bounds = [clip_frames(clip, fps) for clip in targets]
+    lower, upper = -2_147_483_647, 2_147_483_647
+    for clip, (head, tail) in zip(targets, bounds):
+        earliest, latest = trim_source_bounds(clip, assets, fps)
+        track = neighbors.get(clip["trackID"].lower(), ())
+        if edge == "start":
+            blocker = max((end for _, end in track if end <= head), default=0)
+            lower = max(lower, max(earliest, blocker) - head)
+            upper = min(upper, tail - head - 1)
+        else:
+            blocker = min((start for start, _ in track if start >= tail), default=2_147_483_647)
+            lower = max(lower, head - tail + 1)
+            upper = min(upper, min(latest, blocker) - tail)
+    delta = min(max(offset, min(0, lower)), max(0, upper))
+    if not delta:
+        raise ValueError("The clip edge cannot move any farther")
+    for clip, (head, tail) in zip(targets, bounds):
+        start, end = (head + delta, tail) if edge == "start" else (head, tail + delta)
+        resize_trimmed_clip(clip, head, start, end, fps)
+    return dict(write_project_copy(saved, room, destination), focusClip=editable_clip(project, selected_clip)["id"])
+
+
 def trim_group_copy(room, destination, selected_clip, request):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -1663,18 +1725,9 @@ def trim_group_copy(room, destination, selected_clip, request):
     earliest = 0
     latest = 2_147_483_647
     for clip in targets:
-        if not plays_source(clip):
-            continue
-        asset = assets[clip["assetID"].lower()]
-        source = Fraction(str(clip["sourceStart"]))
-        limit = Fraction(str(asset["duration"]))
-        start = Fraction(str(clip["start"]))
-        speed = playback_rate(clip.get("speed"))
-        ramp = clip_ramp(clip, speed)
-        headroom, remaining = ((ramp.span(0, float(source)), ramp.span(float(source), float(limit)))
-                               if ramp else (source / speed, (limit - source) / speed))
-        earliest = max(earliest, math.ceil(float((start - headroom) * fps) - 1e-7))
-        latest = min(latest, math.floor(float((start + remaining) * fps) + 1e-7))
+        first, last = trim_source_bounds(clip, assets, fps)
+        earliest = max(earliest, first)
+        latest = min(latest, last)
     if head is not None:
         head = max(head, earliest)
     if tail is not None:
@@ -1691,14 +1744,7 @@ def trim_group_copy(room, destination, selected_clip, request):
             continue
         if start < old_head or end > old_tail:
             expanded = True
-        delta = Fraction(start - old_head, 1) / fps
-        if head is not None:
-            clip["start"] = float(start / fps)
-            if plays_source(clip):
-                clip["sourceStart"] = float(max(0, clip_source_after(clip, delta)))
-        clip["duration"] = float((end - start) / fps)
-        fit_framing(clip, float(delta))
-        limit_fades(clip)
+        resize_trimmed_clip(clip, old_head, start, end, fps)
     if expanded:
         target_ids = {clip["id"] for clip in targets}
         project["clips"] = [clip for clip in project["clips"] if clip["id"] not in target_ids]
@@ -7163,6 +7209,8 @@ def main():
                        help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-clip", metavar="JSON", help="Set one or both edges of a linked selection")
+    edits.add_argument("--drag-trim", nargs=2, metavar=("EDGE", "FRAMES"),
+                       help="Move a linked clip edge by a relative number of frames")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--place-source", metavar="SETTINGS_JSON", help="Place a library item or range on the timeline")
@@ -7317,7 +7365,7 @@ def main():
     deleting = args.delete or args.ripple_delete
     if deleting:
         operation = "delete"
-    if args.trim_clip is not None:
+    if args.trim_clip is not None or args.drag_trim:
         operation = "trim-clip"
     if args.detach_audio:
         operation = "detach-audio"
@@ -7723,6 +7771,9 @@ def main():
             timeline = close_gap_copy(room, args.save_copy.resolve(), track, int(position))
         elif args.detach_audio:
             timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif args.drag_trim:
+            edge, offset = args.drag_trim
+            timeline = drag_trim_copy(room, args.save_copy.resolve(), args.selected_clip, edge, int(offset))
         elif operation == "trim-clip":
             timeline = trim_group_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.trim_clip))
         elif operation in ("ripple-head", "ripple-tail"):

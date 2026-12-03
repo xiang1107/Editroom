@@ -92,6 +92,7 @@ public:
     std::function<void(int)> seek;
     std::function<void()> selectionChanged;
     std::function<void(int, const QString &)> moveSelection;
+    std::function<void(bool, int)> trimSelection;
     std::function<void(const QString &)> editMarker;
     std::function<void(const QString &, int)> moveMarker;
     std::function<void(const TimelineTrack &, const QPoint &, int)> trackMenu;
@@ -124,13 +125,25 @@ private:
         QPoint press;
     };
 
+    struct EdgeDrag {
+        bool head;
+        int edge;
+        int length;
+        int pressX;
+        int offset = 0;
+        bool active = false;
+    };
+
     const TimelineMarker *markerAt(const QPoint &point) const;
+    const TimelineClip *clipAt(int row, int x) const;
+    std::optional<bool> trimEdgeAt(const TimelineClip &clip, int x) const;
     void updateMarkerDrag(const QPoint &point);
     double frameX(int frame) const;
     int horizontalFrames(int distance) const;
     int rowAt(int y) const;
     void seekAt(int x);
     void updateDrag(const QPoint &point);
+    void updateEdgeDrag(int x);
 
     std::vector<TimelineTrack> tracks_;
     QHash<QString, QVector<int>> waveforms_;
@@ -140,6 +153,7 @@ private:
     double fps_ = 30;
     QString selected_;
     std::optional<ClipDrag> drag_;
+    std::optional<EdgeDrag> edgeDrag_;
     std::optional<MarkerDrag> markerDrag_;
     bool selectionLocked_ = false;
     bool hasProject_ = false;

@@ -418,6 +418,13 @@ public:
         timeline_->moveSelection = [this](int frame, const QString &track) {
             editTimeline("--move-to", frame, track);
         };
+        timeline_->trimSelection = [this](bool head, int offset) {
+            const auto selected = timeline_->selectedClip();
+            if (selected.isEmpty()) return;
+            if (applyTimelineEdit({"--drag-trim", head ? "start" : "end", QString::number(offset),
+                                   "--selected-clip", selected}))
+                statusBar()->showMessage(tr("Trimming clip edge..."));
+        };
         timeline_->editMarker = [this](const QString &id) { showMarker(id); };
         timeline_->moveMarker = [this](const QString &id, int frame) {
             if (const auto *marker = findMarker(id)) updateMarker(*marker, frame, marker->name, marker->tint);

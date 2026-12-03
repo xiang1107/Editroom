@@ -3612,6 +3612,36 @@ def verify_delete(room, invocation, tool, melt=None):
         verify_audio(tool, video, expected_tones=((0.75, (False, False)), (1.2, (False, True))))
 
 
+def verify_drag_trim(room, invocation):
+    before = room.read_bytes()
+    saved = json.loads(before)
+    project = saved["project"]
+    _, video, audio, locked = project["clips"]
+
+    head = room.with_name("drag trim head.room")
+    subprocess.run([*invocation, "--drag-trim", "start", "6", "--selected-clip", video["id"],
+                    "--save-copy", str(head)], check=True, capture_output=True)
+    changed = json.loads(head.read_text(encoding="utf-8"))["project"]["clips"]
+    require(changed[1]["start"] == 1.2 and changed[2]["start"] == 0.7
+            and changed[1]["sourceStart"] == 0.7 and changed[2]["sourceStart"] == 0.2
+            and changed[3] == locked,
+            "Dragging a linked start changed its offset, source timing or the locked track")
+
+    video["duration"] = audio["duration"] = 0.6
+    neighbor = dict(video, id=uid("drag trim neighbor"), start=1.8, duration=0.3, linkID=None)
+    project["clips"].append(neighbor)
+    adjacent = room.with_name("drag trim adjacent.room")
+    adjacent.write_text(json.dumps(saved), encoding="utf-8")
+    tail = room.with_name("drag trim tail.room")
+    subprocess.run([sys.executable, str(PROBE), str(adjacent), "--drag-trim", "end", "90",
+                    "--selected-clip", video["id"], "--save-copy", str(tail)], check=True, capture_output=True)
+    changed = json.loads(tail.read_text(encoding="utf-8"))["project"]["clips"]
+    require(changed[1]["duration"] == changed[2]["duration"] == 0.8
+            and changed[1]["start"] == video["start"] and changed[2]["start"] == audio["start"]
+            and changed[-1] == neighbor and room.read_bytes() == before,
+            "Dragging a linked end extended past a neighbor or changed the source project")
+
+
 def verify_ripple_delete(room, tool, melt=None):
     saved = json.loads(room.read_text(encoding="utf-8"))
     project = saved["project"]
@@ -4920,6 +4950,8 @@ def main():
         print("PASS: detach audio preserves rendered timing and allows independent clip editing", flush=True)
         verify_delete(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
+        verify_drag_trim(room, invocation)
+        print("PASS: timeline edge drags preserve linked offsets and stop at neighboring clips", flush=True)
         verify_ripple_delete(room, tool, None if args.prepare_only else melt)
         print("PASS: ripple deletion moves following clips on the affected tracks", flush=True)
         verify_move(room, invocation, tool, None if args.prepare_only else melt)
