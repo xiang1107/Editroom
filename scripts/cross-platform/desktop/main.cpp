@@ -2347,6 +2347,13 @@ private:
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
         } else if (tool == "add_solid") {
             applyMcpJsonEdit("--insert-solid", arguments, reply);
+        } else if (tool == "set_solid_color") {
+            const auto color = arguments.value("color").toString().trimmed();
+            if (color.isEmpty()) {
+                reply({{"error", tr("Specify a hexadecimal solid color.")}});
+                return;
+            }
+            applyMcpClipEdit({"--solid-color=" + color}, arguments, reply);
         } else if (tool == "set_captions") {
             setMcpCaptions(arguments, reply);
         } else if (tool == "set_audio") {

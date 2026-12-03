@@ -4576,6 +4576,14 @@ def add_solid_copy(room, destination, position, length_seconds, color_text):
     return dict(result, focusFrame=start)
 
 
+def recolor_solid_copy(room, destination, clip_id, value):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id, "solid")
+    clip["color"] = hexadecimal_color(value)
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"], editResult={"clips": [clip]})
+
+
 def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -6631,6 +6639,7 @@ def main():
                        help="Insert a title at or after a timeline frame")
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
     edits.add_argument("--insert-solid", metavar="JSON", help="Place a solid color at an exact timeline time")
+    edits.add_argument("--solid-color", metavar="HEX", help="Set a solid clip’s color")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--transcribe-clip", type=Path, metavar="MODEL", help="Transcribe selected audio with Whisper")
@@ -6815,6 +6824,8 @@ def main():
         operation = "relink"
     if args.add_solid or args.insert_solid is not None:
         operation = "add-solid"
+    if args.solid_color is not None:
+        operation = "solid-color"
     if args.place_source is not None:
         operation = "place-source"
     if args.insert_title:
@@ -6911,7 +6922,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -6991,6 +7002,8 @@ def main():
             timeline = title_copy(room, args.save_copy.resolve(), style, position=int(position), seconds=seconds)
         elif args.update_title is not None:
             timeline = title_copy(room, args.save_copy.resolve(), args.update_title, selected_clip=args.selected_clip)
+        elif operation == "solid-color":
+            timeline = recolor_solid_copy(room, args.save_copy.resolve(), args.selected_clip, args.solid_color)
         elif args.insert_solid is not None:
             timeline = insert_solid_copy(room, args.save_copy.resolve(), json.loads(args.insert_solid))
         elif args.add_solid:

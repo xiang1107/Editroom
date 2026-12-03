@@ -4266,6 +4266,11 @@ def verify_solids(room, tool, melt=None):
             "Precise placement moved when the existing tracks were full")
     require(placed["color"] == dict(r=1, g=85 / 255, b=17 / 255, a=1),
             "Solid did not decode its RGB color")
+    recolored = room.with_name("recolored solid.room")
+    changed = json.loads(subprocess.check_output(
+        [*args, str(exact), "--solid-color=#5511FF80", "--selected-clip", placed["id"], "--save-copy", str(recolored)]))
+    require(changed["editResult"]["clips"] == [dict(placed, color=dict(r=85 / 255, g=17 / 255, b=1, a=128 / 255))],
+            "Recoloring a solid changed properties other than color")
     require(room.read_bytes() == before, "Inserting a solid changed the source project")
 
     split = room.with_name("split-solid.room")
