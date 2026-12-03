@@ -94,6 +94,8 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("freeze_frame", "Insert a held video frame, shifting following material as needed. Defaults to the clip midpoint.",
+         {"clip_id": CLIP, "at": SECONDS, "seconds": SECONDS, "revision": REVISION}, ("clip_id",)),
     tool("duplicate_clip", "Copy a clip and its linked clips after the selection or at an explicit timeline time.",
          {"clip_id": CLIP, "start": SECONDS, "revision": REVISION}, ("clip_id",)),
     tool("detach_audio", "Unlink a video and its sound so they can be edited separately.",

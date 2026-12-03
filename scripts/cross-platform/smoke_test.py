@@ -3149,6 +3149,14 @@ def verify_freeze(room, invocation, tool, melt=None):
             and {clip["sourceStart"] for clip in tails} == {0.4, 0.8}
             and clips[0] in edited and clips[3] in edited, "Freeze lost sync or moved unrelated clips")
 
+    timed = room.with_name("freeze default midpoint.room")
+    midpoint = json.loads(subprocess.check_output(
+        [*command, str(source), "--freeze-at", "{}", "--selected-clip", video["id"], "--save-copy", str(timed)]))
+    hold = midpoint["editResult"]["clips"][0]
+    require(hold["freeze"] and hold["start"] == 1.5 and hold["duration"] == 2
+            and hold["id"] == midpoint["focusClip"] and midpoint["focusFrame"] == 45,
+            "Timed freeze did not hold the midpoint for the default duration")
+
     split = room.with_name("freeze-split.room")
     subprocess.run([*command, str(result), "--split-frame", "60", "--selected-clip", frozen["id"],
                     "--save-copy", str(split)], capture_output=True, check=True)

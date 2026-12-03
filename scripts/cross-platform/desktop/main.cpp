@@ -2321,6 +2321,12 @@ private:
             applyMcpClipEdit({"--reverse-clip"}, arguments, reply);
         } else if (tool == "detach_audio") {
             applyMcpClipEdit({"--detach-audio"}, arguments, reply);
+        } else if (tool == "freeze_frame") {
+            QJsonObject timing;
+            for (const auto *field : {"at", "seconds"})
+                if (arguments.contains(field)) timing.insert(field, arguments.value(field));
+            const auto json = QString::fromUtf8(QJsonDocument(timing).toJson(QJsonDocument::Compact));
+            applyMcpClipEdit({"--freeze-at", json}, arguments, reply);
         } else if (tool == "duplicate_clip") {
             const auto start = arguments.value("start");
             if (start.isUndefined()) {

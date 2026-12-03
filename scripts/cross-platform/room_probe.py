@@ -2466,23 +2466,27 @@ def reverse_copy(room, destination, selected_clip):
                 editResult={"clips": group})
 
 
-def freeze_copy(room, destination, selected_clip, position, seconds):
+def freeze_copy(room, destination, selected_clip, position, seconds, *, at=None):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
     timeline = load_timeline(room, saved)
     fps = Fraction(timeline["fps"])
-    if not 0 <= position < timeline["frames"]:
-        raise ValueError("Place the playhead on a video clip")
-    length = frame(seconds, fps)
-    if length < 1:
-        raise ValueError("A freeze frame must last at least one timeline frame")
-    cut, hold = Fraction(position, 1) / fps, Fraction(length, 1) / fps
-
     group = selected_group(project, selected_clip)
     selected = next(clip for clip in group if clip["id"].lower() == selected_clip.lower())
     start = Fraction(str(selected["start"]))
     finish = start + Fraction(str(selected["duration"]))
+    length = frame(seconds, fps)
+    if position is None:
+        position = frame((start + finish) / 2 if at is None else at, fps)
+        if position <= frame(start, fps):
+            raise ValueError("Choose a time inside the moving video clip")
+        length = max(1, length)
+    if not 0 <= position < timeline["frames"]:
+        raise ValueError("Place the playhead on a video clip")
+    if length < 1:
+        raise ValueError("A freeze frame must last at least one timeline frame")
+    cut, hold = Fraction(position, 1) / fps, Fraction(length, 1) / fps
     if selected["kind"] != "video" or selected.get("freeze") or not frame(start, fps) <= position < frame(finish, fps):
         raise ValueError("Select a moving video clip at the playhead")
     speed = playback_rate(selected.get("speed"))
@@ -2526,7 +2530,8 @@ def freeze_copy(room, destination, selected_clip, position, seconds):
         clip["start"] = float(Fraction(str(clip["start"])) + hold)
     project["clips"] = [clip for clip in project["clips"] if clip["id"] not in moving_ids]
     overwrite_clips(project, [*moving, frozen])
-    return dict(write_project_copy(saved, room, destination), focusClip=frozen["id"], focusFrame=position)
+    return dict(write_project_copy(saved, room, destination), focusClip=frozen["id"], focusFrame=position,
+                editResult={"clips": [frozen]})
 
 
 def duplicate_copy(room, destination, selected_clip, start=None):
@@ -6418,6 +6423,7 @@ def main():
                        help="Paste a clip and its links from the source project snapshot")
     edits.add_argument("--reverse-clip", action="store_true", help="Reverse the selected clip and its unlocked links")
     edits.add_argument("--clip-speed", metavar="RATE", help="Change playback speed while keeping the source span")
+    edits.add_argument("--freeze-at", metavar="JSON", help="Freeze a selected video at its midpoint or a supplied time")
     edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
                        help="Insert a hold from a selected video at the playhead")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
@@ -6500,7 +6506,7 @@ def main():
         operation = "close-all-gaps"
     if args.duplicate or args.duplicate_at is not None:
         operation = "duplicate"
-    if args.freeze_frame:
+    if args.freeze_frame or args.freeze_at is not None:
         operation = "freeze"
     if args.clip_speed is not None:
         operation = "speed"
@@ -6825,6 +6831,15 @@ def main():
             timeline = caption_style_copy(room, args.save_copy.resolve(), args.caption_style)
         elif operation == "caption-text":
             timeline = edit_caption_copy(room, args.save_copy.resolve(), args.caption_text)
+        elif args.freeze_at is not None:
+            request = json.loads(args.freeze_at)
+            if not isinstance(request, dict):
+                raise ValueError("Give freeze settings as an object")
+            if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                   for key, value in request.items() if key in ("at", "seconds")):
+                raise ValueError("Choose a nonnegative freeze time and duration")
+            timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, None,
+                                   request.get("seconds", 2), at=request.get("at"))
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
