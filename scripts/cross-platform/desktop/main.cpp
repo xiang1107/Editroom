@@ -225,6 +225,7 @@ struct MediaEntry {
     bool offline;
     QString kind;
     double duration;
+    QString sourceStamp;
 };
 
 struct CaptionCue {
@@ -303,7 +304,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
                                  asset.value("path").toString(), asset.value("firstFrame").toInt(-1),
                                  asset.value("offline").toBool(), asset.value("kind").toString(),
-                                 asset.value("duration").toDouble()});
+                                 asset.value("duration").toDouble(), asset.value("sourceStamp").toString()});
     }
     const auto tracks = root.value("displayTracks").toArray();
     for (const auto &value : tracks) {
@@ -369,7 +370,7 @@ QString backendError(QProcess &process) {
 
 enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Relink, RefreshMedia, Undo, Redo };
 enum MediaItemRole { FirstFrameRole = Qt::UserRole, AssetIdRole, AssetPathRole, AssetOfflineRole,
-                     AssetKindRole, AssetDurationRole };
+                     AssetKindRole, AssetDurationRole, AssetSourceStampRole };
 
 struct PlaybackSpan {
     int start;
@@ -414,6 +415,13 @@ public:
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(mcpPreviewJob_, [this](bool ok) { finishMcpPreview(ok); });
         connectJob(mediaIndexJob_, [this](bool ok) { finishMediaIndex(ok); });
+        connectJob(folderScanJob_, [this](bool ok) { finishFolderScan(ok); });
+        folderScanTimer_.setSingleShot(true);
+        connect(&folderScanTimer_, &QTimer::timeout, this, [this] { startFolderScan(); });
+        connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) scheduleFolderScan();
+            else folderScanTimer_.stop();
+        });
         mediaIndexTimer_.setSingleShot(true);
         connect(&mediaIndexTimer_, &QTimer::timeout, this, [this] { startMediaIndex(); });
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
@@ -505,6 +513,8 @@ protected:
         mcp_.stop();
         mediaIndexTimer_.stop();
         mediaIndexFile_.reset();
+        folderScanTimer_.stop();
+        folderScanActive_.reset();
         if (mcpPreviewJob_.state() != QProcess::NotRunning) mcpPreviewJob_.kill();
         if (waveformJob_.state() != QProcess::NotRunning) waveformJob_.kill();
         if (!busy()) {
@@ -1216,6 +1226,72 @@ private:
         QStringList arguments{room_, "--save-copy", target, "--ffprobe", ffprobe_};
         arguments << options;
         loadProject(LoadMode::Import, target, position_, arguments);
+    }
+
+    void scheduleFolderScan() {
+        if (!closing_ && !room_.isEmpty() && folderCount_ > 0) folderScanTimer_.start(600);
+    }
+
+    void startFolderScan() {
+        if (closing_ || room_.isEmpty() || !folderCount_ || folderScanJob_.state() != QProcess::NotRunning) return;
+        if (!openButton_->isEnabled() || playbackWanted_ || QApplication::activeModalWidget()) {
+            scheduleFolderScan();
+            return;
+        }
+        if (!workspace_.isValid()) return;
+        folderScanActive_ = std::make_unique<QTemporaryFile>(workspace_.filePath("folders-XXXXXX.active"));
+        if (!folderScanActive_->open()) {
+            folderScanActive_.reset();
+            return;
+        }
+        folderScanActive_->close();
+        folderScanRoom_ = room_;
+        folderScanTarget_ = nextWorkingCopy();
+        run(folderScanJob_, {folderScanRoom_, "--refresh-media-folders", "--ffprobe", ffprobe_,
+                            "--folder-scan-active", folderScanActive_->fileName(), "--save-copy", folderScanTarget_});
+    }
+
+    bool folderMediaChanged(const ProjectView &project) const {
+        if (static_cast<int>(project.media.size()) != mediaList_->count()) return true;
+        for (int index = 0; index < mediaList_->count(); ++index) {
+            const auto &entry = project.media[index];
+            const auto *item = mediaList_->item(index);
+            if (item->data(AssetIdRole).toString() != entry.id
+                || item->data(AssetPathRole).toString() != entry.path
+                || item->data(AssetSourceStampRole).toString() != entry.sourceStamp
+                || item->data(AssetOfflineRole).toBool() != entry.offline) return true;
+        }
+        return false;
+    }
+
+    void finishFolderScan(bool ok) {
+        folderScanActive_.reset();
+        const auto source = std::exchange(folderScanRoom_, {});
+        const auto target = std::exchange(folderScanTarget_, {});
+        if (closing_) {
+            QFile::remove(target);
+            operationFinished();
+            return;
+        }
+        if (source != room_ || !openButton_->isEnabled() || playbackWanted_ || QApplication::activeModalWidget()) {
+            QFile::remove(target);
+            scheduleFolderScan();
+            return;
+        }
+        const auto project = ok ? decodeTimeline(folderScanJob_.readAllStandardOutput()) : ProjectView{};
+        if (project.fps <= 0) {
+            QFile::remove(target);
+            if (!ok) statusBar()->showMessage(tr("Linked folder scan failed. %1").arg(backendError(folderScanJob_)), 5000);
+            return;
+        }
+        if (project.unchangedImport) {
+            QFile::remove(target);
+            if (folderMediaChanged(project)) loadProject(LoadMode::RefreshMedia, room_, position_, {room_});
+            return;
+        }
+        folderImport_ = true;
+        pendingImport_.clear();
+        loadProject(LoadMode::Import, target, position_, {target});
     }
 
     bool offerSequenceMatch(const QJsonObject &suggestion) {
@@ -3757,6 +3833,10 @@ private:
             }
             pendingImport_.clear();
         }
+        const bool retainSelection = loadMode_ == LoadMode::RefreshMedia || (loadMode_ == LoadMode::Import && folderImport_);
+        const auto selectedClip = retainSelection ? timeline_->selectedClip() : QString{};
+        const auto *selectedAsset = retainSelection ? mediaList_->currentItem() : nullptr;
+        const auto selectedAssetId = selectedAsset ? selectedAsset->data(AssetIdRole).toString() : QString{};
         resetPlayback();
         if (opening) ++documentSerial_;
         const auto revision = applyRevision(project);
@@ -3786,6 +3866,8 @@ private:
             item->setData(AssetOfflineRole, asset.offline);
             item->setData(AssetKindRole, asset.kind);
             item->setData(AssetDurationRole, asset.duration);
+            item->setData(AssetSourceStampRole, asset.sourceStamp);
+            if (asset.id == selectedAssetId) mediaList_->setCurrentItem(item);
         }
         if (opening || loadMode_ == LoadMode::Relink) {
             mediaIndexFile_.reset();
@@ -3793,13 +3875,14 @@ private:
             sceneIndexRequested_ = false;
         }
         const bool indexChangedMedia = opening || loadMode_ == LoadMode::Import || loadMode_ == LoadMode::Relink
-            || mediaPaths != mediaIndexSources_;
+            || loadMode_ == LoadMode::RefreshMedia || mediaPaths != mediaIndexSources_;
         mediaIndexSources_ = std::move(mediaPaths);
         if (indexChangedMedia) requestMediaIndex();
         showMarkers(project.markers);
         timeline_->setProject(frames_, fps_, project.tracks, project.markers);
         requestWaveforms();
-        if (!project.focusClip.isEmpty()) timeline_->selectClip(project.focusClip);
+        const auto focusClip = project.focusClip.isEmpty() ? selectedClip : project.focusClip;
+        if (!focusClip.isEmpty()) timeline_->selectClip(focusClip);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
         out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
         if (opening) saved_ = {room_, revision.frame, in_, out_};
@@ -3825,6 +3908,7 @@ private:
             if (!project.addedClips.isEmpty()) result.insert("added", project.addedClips);
             agentReply({{"result", result}});
         }
+        if (opening) scheduleFolderScan();
         if (resume && frames_ && !closing_) beginPlayback();
     }
 
@@ -4191,7 +4275,8 @@ private:
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning
-            || mcpPreviewJob_.state() != QProcess::NotRunning || mediaIndexJob_.state() != QProcess::NotRunning;
+            || mcpPreviewJob_.state() != QProcess::NotRunning || mediaIndexJob_.state() != QProcess::NotRunning
+            || folderScanJob_.state() != QProcess::NotRunning;
     }
 
     void updatePlayheadActions() {
@@ -4335,6 +4420,11 @@ private:
     QProcess playbackJob_;
     QProcess waveformJob_;
     QProcess mediaIndexJob_;
+    QProcess folderScanJob_;
+    QTimer folderScanTimer_;
+    QString folderScanRoom_;
+    QString folderScanTarget_;
+    std::unique_ptr<QTemporaryFile> folderScanActive_;
     QTimer mediaIndexTimer_;
     enum class MediaIndexKind { Speech, Scenes };
     MediaIndexKind mediaIndexKind_ = MediaIndexKind::Speech;

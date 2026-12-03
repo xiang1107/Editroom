@@ -18,6 +18,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unicodedata
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -38,6 +39,15 @@ def media_location(asset, folder):
     if original.is_absolute() and original.is_file():
         return original.resolve()
     return None
+
+
+def media_view_stamp(location):
+    if location is None:
+        return ""
+    try:
+        return json.dumps(media_file_stamp(location), separators=(",", ":"), sort_keys=True)
+    except OSError:
+        return ""
 
 
 def frame(seconds, fps):
@@ -1279,7 +1289,8 @@ def load_timeline(room, saved=None):
         location = media_location(asset, room.parent)
         library[asset_id] = dict(id=asset["id"], name=asset["name"], kind=asset["kind"],
                                  path=location.as_posix() if location is not None else asset["path"],
-                                 offline=location is None, firstFrame=None, duration=asset.get("duration", 0))
+                                 offline=location is None, firstFrame=None, duration=asset.get("duration", 0),
+                                 sourceStamp=media_view_stamp(location))
     offline_clips = []
     tracks = {}
     display_tracks = {}
@@ -3003,13 +3014,14 @@ def prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame=None, *, hdr=F
                                   if track["kind"] == "video" else track for track in timeline["tracks"]])
 
 
-def probe_source(tool, source):
+def probe_source(tool, source, active_file=None):
     try:
-        data = subprocess.run([tool, "-v", "error", "-protocol_whitelist", "file", "-show_streams",
-                               "-show_format", "-of", "json", "-i", str(source)],
-                              check=True, capture_output=True, timeout=30)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        data = run_index_tool([tool, "-v", "error", "-protocol_whitelist", "file", "-show_streams",
+                               "-show_format", "-of", "json", "-i", str(source)], active_file, timeout=30)
+    except subprocess.TimeoutExpired as error:
         raise ValueError(f"Could not read media metadata: {source}") from error
+    if data.returncode:
+        raise ValueError(f"Could not read media metadata: {source}")
     info = json.loads(data.stdout)
     format_info = info.get("format", {})
     format_names = set(format_info.get("format_name", "").split(","))
@@ -3240,21 +3252,27 @@ def whisper_transcript(recognition):
     return dict(language=recognition.get("result", {}).get("language", "und"), words=words)
 
 
-def run_index_tool(arguments, active_file):
+def run_index_tool(arguments, active_file, timeout=None):
     if active_file is None:
-        return subprocess.run(arguments, capture_output=True)
+        return subprocess.run(arguments, capture_output=True, timeout=timeout)
     if not active_file.is_file():
         raise InterruptedError("Background media indexing stopped")
+    deadline = monotonic() + timeout if timeout is not None else None
     with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         while True:
+            interval = min(0.4, max(0.01, deadline - monotonic())) if deadline is not None else 0.4
             try:
-                stdout, stderr = process.communicate(timeout=0.4)
+                stdout, stderr = process.communicate(timeout=interval)
                 return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
             except subprocess.TimeoutExpired:
-                if not active_file.is_file():
+                stopped = not active_file.is_file()
+                expired = deadline is not None and monotonic() >= deadline
+                if stopped or expired:
                     process.kill()
-                    process.communicate()
-                    raise InterruptedError("Background media indexing stopped")
+                    stdout, stderr = process.communicate()
+                    if stopped:
+                        raise InterruptedError("Background media indexing stopped")
+                    raise subprocess.TimeoutExpired(arguments, timeout, output=stdout, stderr=stderr)
 
 
 def recognize_transcript(room, asset, model, whisper, language, ffmpeg, active_file=None):
@@ -4043,7 +4061,8 @@ def place_media_copy(room, destination, placement):
     return dict(result, focusFrame=first, focusClip=clips[0]["id"], addedClips=added)
 
 
-def collect_imported_assets(room, project, files, ffprobe, *, library_only=False, skip_unreadable=False):
+def collect_imported_assets(room, project, files, ffprobe, *, library_only=False, skip_unreadable=False,
+                            active_file=None):
     ffprobe = find_tool(ffprobe)
     known_assets = {}
     for asset in project["assets"]:
@@ -4060,7 +4079,9 @@ def collect_imported_assets(room, project, files, ffprobe, *, library_only=False
             asset = known_assets.get(source)
             if library_only and asset is not None:
                 continue
-            metadata = probe_source(ffprobe, source)
+            metadata = probe_source(ffprobe, source, active_file)
+        except InterruptedError:
+            raise
         except (OSError, ValueError):
             if not skip_unreadable:
                 raise
@@ -4081,7 +4102,7 @@ FOLDER_MEDIA_EXTENSIONS = {".mkv", ".webm", ".avi", ".flv", ".wmv", ".mts", ".m2
 FOLDER_PACKAGE_EXTENSIONS = {".app", ".photoslibrary", ".photolibrary", ".fcpbundle", ".imovielibrary"}
 
 
-def folder_media_paths(root, hidden):
+def folder_media_paths(root, hidden, active_file=None):
     def available(entry):
         if entry.name.startswith(".") or entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
             return False
@@ -4092,6 +4113,8 @@ def folder_media_paths(root, hidden):
         return not attributes & stat.FILE_ATTRIBUTE_HIDDEN and not any(entry.is_relative_to(path) for path in hidden)
 
     for directory, subfolders, files in os.walk(root):
+        if active_file is not None and not active_file.is_file():
+            raise InterruptedError("Folder scan stopped")
         parent = Path(directory)
         subfolders[:] = sorted((name for name in subfolders
                                 if Path(name).suffix.lower() not in FOLDER_PACKAGE_EXTENSIONS
@@ -4105,8 +4128,10 @@ def folder_media_paths(root, hidden):
                 yield source
 
 
-def linked_folder_import_copy(room, destination, selected_folders, ffprobe):
+def linked_folder_import_copy(room, destination, selected_folders, ffprobe, active_file=None):
     validate_copy_path(destination)
+    if active_file is not None and not active_file.is_file():
+        raise InterruptedError("Folder scan stopped")
     saved = read_room(room)
     project = saved["project"]
     rebase_media(project, room.parent, room.parent)
@@ -4135,9 +4160,11 @@ def linked_folder_import_copy(room, destination, selected_folders, ffprobe):
         missing_ids = {asset["id"] for asset in missing}
         project["assets"] = [asset for asset in project["assets"] if asset["id"] not in missing_ids]
 
-    files = (file for root in roots for file in folder_media_paths(root, hidden))
+    files = (file for root in roots for file in folder_media_paths(root, hidden, active_file))
     imported, unreadable = collect_imported_assets(room, project, files, ffprobe, library_only=True,
-                                                  skip_unreadable=True)
+                                                  skip_unreadable=True, active_file=active_file)
+    if active_file is not None and not active_file.is_file():
+        raise InterruptedError("Folder scan stopped")
     result = write_project_copy(saved, room, destination)
     return dict(result, unchangedImport=not (tuple(folders) != before or imported or missing),
                 skippedImport=len(unreadable))
@@ -5732,6 +5759,8 @@ def main():
     edits.add_argument("--link-media-folder", type=Path, action="append", metavar="DIRECTORY",
                        help="Link a recursive media folder and add its sources to the library")
     edits.add_argument("--refresh-media-folders", action="store_true", help="Refresh linked library folders")
+    parser.add_argument("--folder-scan-active", type=Path, metavar="FILE",
+                        help="Stop a folder scan if this file is removed")
     edits.add_argument("--import-media", type=Path, action="append", metavar="FILE",
                        help="Add a media file to the library without placing a timeline clip")
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
@@ -5986,6 +6015,8 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "place-source", "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
+    if args.folder_scan_active is not None and not (args.link_media_folder or args.refresh_media_folders):
+        parser.error("--folder-scan-active needs a folder import or refresh")
     if args.match_first_video and not args.append_media:
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
@@ -6035,7 +6066,8 @@ def main():
         elif args.workspace_copy is not None:
             timeline = working_copy(room, args.workspace_copy.resolve())
         elif args.link_media_folder or args.refresh_media_folders:
-            timeline = linked_folder_import_copy(room, args.save_copy.resolve(), args.link_media_folder or (), args.ffprobe)
+            timeline = linked_folder_import_copy(room, args.save_copy.resolve(), args.link_media_folder or (),
+                                                args.ffprobe, args.folder_scan_active)
         elif args.append_media or args.import_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media or args.import_media,
                                          args.ffprobe, match_first_video=args.match_first_video,

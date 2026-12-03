@@ -3529,6 +3529,17 @@ def verify_linked_folder_import(room, ffprobe):
             "Linking changed the timeline or indexed skipped files")
     require({asset["name"] for asset in project["assets"]} == {"video", "visible"}
             and original.read_bytes() == before, "The linked library included a hidden file or touched the original")
+    cancelled = project_dir / "cancelled folder scan.room"
+    stopped = subprocess.run([sys.executable, str(PROBE), str(output), "--refresh-media-folders",
+                              "--folder-scan-active", str(project_dir / "missing scan token"),
+                              "--save-copy", str(cancelled)], capture_output=True)
+    require(stopped.returncode and not cancelled.exists(), "A cancelled folder scan published a project")
+    initial_stamp = next(asset["sourceStamp"] for asset in linked["mediaAssets"] if asset["name"] == "visible")
+    visible = subfolder / "visible.wav"
+    visible.write_bytes(visible.read_bytes() + b"changed")
+    changed_stamp = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(output)]))
+    require(next(asset["sourceStamp"] for asset in changed_stamp["mediaAssets"] if asset["name"] == "visible")
+            != initial_stamp, "Changing a source at the same path kept its previous file stamp")
     current = project_dir / "placed.room"
     chosen = next(asset for asset in project["assets"] if asset["kind"] == "video")
     subprocess.run([sys.executable, str(PROBE), str(output), "--place-source",
