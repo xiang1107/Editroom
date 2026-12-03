@@ -81,6 +81,7 @@ public:
     void receiveWaveforms(const QList<QPair<QString, QString>> &batch, const QJsonObject &peaks);
     void setPosition(int frame);
     void setRange(int start, int end);
+    void setStickyEdges(bool enabled) { stickyEdges_ = enabled; }
     QString selectedClip() const { return selected_; }
     const std::vector<TimelineTrack> &tracks() const { return tracks_; }
     bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
@@ -157,6 +158,7 @@ private:
     std::optional<MarkerDrag> markerDrag_;
     bool selectionLocked_ = false;
     bool hasProject_ = false;
+    bool stickyEdges_ = false;
     int in_ = -1;
     int out_ = -1;
 };

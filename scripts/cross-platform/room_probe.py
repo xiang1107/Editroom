@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import colorsys
 from hashlib import sha256
+from heapq import heappop, heappush
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import ipaddress
 from itertools import chain
@@ -1647,7 +1648,7 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
 
 def trim_source_bounds(clip, assets, fps):
     if not plays_source(clip):
-        return 0, 2_147_483_647
+        return -2_147_483_647, 2_147_483_647
     asset = assets[clip["assetID"].lower()]
     source = Fraction(str(clip["sourceStart"]))
     limit = Fraction(str(asset["duration"]))
@@ -1656,7 +1657,7 @@ def trim_source_bounds(clip, assets, fps):
     ramp = clip_ramp(clip, speed)
     headroom, remaining = ((ramp.span(0, float(source)), ramp.span(float(source), float(limit)))
                            if ramp else (source / speed, (limit - source) / speed))
-    return (max(0, math.ceil(float((start - headroom) * fps) - 1e-7)),
+    return (math.ceil(float((start - headroom) * fps) - 1e-7),
             min(2_147_483_647, math.floor(float((start + remaining) * fps) + 1e-7)))
 
 
@@ -1671,7 +1672,67 @@ def resize_trimmed_clip(clip, old_head, start, end, fps):
     limit_fades(clip)
 
 
-def drag_trim_copy(room, destination, selected_clip, edge, offset):
+def carry_sticky_edges(project, edited, fps):
+    clips = {clip["id"]: clip for clip in project["clips"]}
+    frames = {key: clip_frames(clip, fps) for key, clip in clips.items()}
+    tracks = {}
+    linked = {}
+    for key, clip in clips.items():
+        track = clip["trackID"].lower()
+        tracks.setdefault(track, []).append((frames[key][0], key))
+        if clip.get("linkID"):
+            linked.setdefault(clip["linkID"].lower(), []).append(key)
+    for order in tracks.values():
+        order.sort()
+    locked = locked_tracks(project)
+    pending = []
+    for key, clip in edited.items():
+        shift = clip_frames(clip, fps)[1] - frames[key][1]
+        if shift:
+            heappush(pending, (-shift, key))
+    carried = {}
+    while pending:
+        priority, key = heappop(pending)
+        order = tracks[clips[key]["trackID"].lower()]
+        old_end = frames[key][1]
+        index = bisect_left(order, (old_end,))
+        if index == len(order):
+            continue
+        start, next_key = order[index]
+        gap = start - old_end
+        shift = -priority - gap
+        if next_key in edited or (gap and shift <= 0):
+            continue
+        link = (clips[next_key].get("linkID") or "").lower()
+        # Each step subtracts a nonnegative gap, so the first request for a clip is its largest shift.
+        for member in linked.get(link, (next_key,)):
+            if member in edited or member in carried:
+                continue
+            clip = clips[member]
+            if clip["trackID"].lower() in locked:
+                return None
+            start_at = float(Fraction(str(clip["start"])) + Fraction(shift, 1) / fps)
+            carried[member] = dict(clip, start=start_at)
+            heappush(pending, (-shift, member))
+
+    changed = {**edited, **carried}
+    for order in tracks.values():
+        placed = []
+        for _, key in order:
+            clip = changed.get(key, clips[key])
+            start = Fraction(str(clip["start"]))
+            end = start + Fraction(str(clip["duration"]))
+            if key in changed and (start < 0 or frame(end, fps) > 2_147_483_647):
+                return None
+            placed.append((start, end, key in changed))
+        placed.sort()
+        for (_, end, moved), (start, _, next_moved) in zip(placed, placed[1:]):
+            if (moved or next_moved) and end > start + Fraction(1, 1_000_000):
+                return None
+    return changed
+
+
+def drag_trim_copy(room, destination, selected_clip, edge, offset, *, sticky=False):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -1686,24 +1747,52 @@ def drag_trim_copy(room, destination, selected_clip, edge, offset):
         if clip["id"] not in target_ids:
             neighbors.setdefault(clip["trackID"].lower(), []).append(clip_frames(clip, fps))
     bounds = [clip_frames(clip, fps) for clip in targets]
+    if sticky and edge == "start":
+        sticky = any(head == 0 or any(end == head for _, end in neighbors.get(clip["trackID"].lower(), ()))
+                     for clip, (head, _) in zip(targets, bounds))
+    minimum = math.ceil(fps / 60) if sticky else 1
     lower, upper = -2_147_483_647, 2_147_483_647
     for clip, (head, tail) in zip(targets, bounds):
         earliest, latest = trim_source_bounds(clip, assets, fps)
         track = neighbors.get(clip["trackID"].lower(), ())
         if edge == "start":
-            blocker = max((end for _, end in track if end <= head), default=0)
+            blocker = earliest if sticky else max((end for _, end in track if end <= head), default=0)
             lower = max(lower, max(earliest, blocker) - head)
-            upper = min(upper, tail - head - 1)
+            upper = min(upper, tail - head - minimum)
         else:
-            blocker = min((start for start, _ in track if start >= tail), default=2_147_483_647)
-            lower = max(lower, head - tail + 1)
+            blocker = latest if sticky else min((start for start, _ in track if start >= tail),
+                                                default=2_147_483_647)
+            lower = max(lower, head - tail + minimum)
             upper = min(upper, min(latest, blocker) - tail)
     delta = min(max(offset, min(0, lower)), max(0, upper))
     if not delta:
         raise ValueError("The clip edge cannot move any farther")
-    for clip, (head, tail) in zip(targets, bounds):
-        start, end = (head + delta, tail) if edge == "start" else (head, tail + delta)
-        resize_trimmed_clip(clip, head, start, end, fps)
+
+    def trim(displacement):
+        edited = {}
+        for clip, (head, tail) in zip(targets, bounds):
+            update = dict(clip)
+            start, end = (head + displacement, tail) if edge == "start" else (head, tail + displacement)
+            resize_trimmed_clip(update, head, start, end, fps)
+            if sticky and edge == "start":
+                update["start"] = clip["start"]
+            edited[clip["id"]] = update
+        return carry_sticky_edges(project, edited, fps) if sticky else edited
+
+    changed = trim(delta)
+    if changed is None:
+        direction = 1 if delta > 0 else -1
+        good, blocked = 0, abs(delta)
+        while blocked - good > 1:
+            mid = (good + blocked) // 2
+            candidate = trim(direction * mid)
+            if candidate is None:
+                blocked = mid
+            else:
+                good, changed = mid, candidate
+        if changed is None:
+            raise ValueError("A neighboring or locked clip blocks the trim")
+    project["clips"] = [changed.get(clip["id"], clip) for clip in project["clips"]]
     return dict(write_project_copy(saved, room, destination), focusClip=editable_clip(project, selected_clip)["id"])
 
 
@@ -7211,6 +7300,8 @@ def main():
     edits.add_argument("--trim-clip", metavar="JSON", help="Set one or both edges of a linked selection")
     edits.add_argument("--drag-trim", nargs=2, metavar=("EDGE", "FRAMES"),
                        help="Move a linked clip edge by a relative number of frames")
+    parser.add_argument("--sticky-edges", action="store_true",
+                        help="Carry adjacent clips when dragging a clip edge")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--place-source", metavar="SETTINGS_JSON", help="Place a library item or range on the timeline")
@@ -7513,6 +7604,8 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
+    if args.sticky_edges and not args.drag_trim:
+        parser.error("--sticky-edges requires --drag-trim")
     if operation in ("trim-head", "trim-tail", "trim-clip", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
@@ -7773,7 +7866,8 @@ def main():
             timeline = unlink_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif args.drag_trim:
             edge, offset = args.drag_trim
-            timeline = drag_trim_copy(room, args.save_copy.resolve(), args.selected_clip, edge, int(offset))
+            timeline = drag_trim_copy(room, args.save_copy.resolve(), args.selected_clip, edge, int(offset),
+                                      sticky=args.sticky_edges)
         elif operation == "trim-clip":
             timeline = trim_group_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.trim_clip))
         elif operation in ("ripple-head", "ripple-tail"):

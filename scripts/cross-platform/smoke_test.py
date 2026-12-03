@@ -3642,6 +3642,72 @@ def verify_drag_trim(room, invocation):
             "Dragging a linked end extended past a neighbor or changed the source project")
 
 
+def verify_sticky_trim(room):
+    original = room.read_bytes()
+    saved = json.loads(original)
+    project = saved["project"]
+    base, video, audio, locked = project["clips"]
+    before = dict(video, id=uid("sticky previous"), start=0.5, duration=0.5, linkID=None)
+    pair = uid("sticky following link")
+    following = dict(video, id=uid("sticky following video"), start=2, duration=0.4, linkID=pair)
+    partner = dict(audio, id=uid("sticky following audio"), start=2.1, duration=0.3, linkID=pair)
+    chain = dict(video, id=uid("sticky chain"), start=2.4, duration=0.3, linkID=None)
+    project["clips"].extend((before, following, partner, chain))
+
+    def trim(name, selected, edge, frames):
+        source = room.with_name(f"sticky {name}.room")
+        source.write_text(json.dumps(saved), encoding="utf-8")
+        output = room.with_name(f"trimmed sticky {name}.room")
+        subprocess.run([sys.executable, str(PROBE), str(source), "--drag-trim", edge, str(frames),
+                        "--sticky-edges", "--selected-clip", selected["id"], "--save-copy", str(output)],
+                       check=True, capture_output=True)
+        return {item["id"]: item for item in json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]}
+
+    changed = trim("attached head", video, "start", 6)
+    require(changed[video["id"]]["start"] == 1 and changed[audio["id"]]["start"] == 0.5
+            and changed[video["id"]]["sourceStart"] == 0.7 and changed[audio["id"]]["sourceStart"] == 0.2
+            and changed[following["id"]]["start"] == 1.8 and changed[partner["id"]]["start"] == 1.9
+            and changed[chain["id"]]["start"] == 2.2
+            and changed[before["id"]] == before and changed[locked["id"]] == locked,
+            "Sticky start trim did not keep attached heads, source range or the linked chain")
+
+    video["duration"], audio["duration"] = 0.8, 1.3
+    following["start"], chain["start"] = 1.9, 2.3
+    changed = trim("growing tail", video, "end", 12)
+    require(changed[video["id"]]["duration"] == 1 and changed[audio["id"]]["duration"] == 1.5
+            and changed[following["id"]]["start"] == 2 and changed[partner["id"]]["start"] == 2.2
+            and changed[chain["id"]]["start"] == 2.4,
+            "Sticky tail trim did not carry clips met while growing")
+    video["duration"], audio["duration"] = 1, 1.5
+    following["start"], chain["start"] = 2, 2.4
+
+    blocker = dict(audio, id=uid("sticky blocker"), start=61 / 30, duration=1 / 30, linkID=None)
+    project["clips"].append(blocker)
+    changed = trim("blocked tail", video, "end", -6)
+    require(round(changed[following["id"]]["start"] * 30) == 59
+            and round(changed[partner["id"]]["start"] * 30) == 62
+            and changed[blocker["id"]] == blocker and changed[locked["id"]] == locked,
+            "Sticky trim did not stop at the first overlap on a linked track")
+
+    project["clips"].remove(blocker)
+    locked["linkID"] = pair
+    source = room.with_name("sticky locked link.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    outcome = room.with_name("trimmed sticky locked link.room")
+    failed = subprocess.run([sys.executable, str(PROBE), str(source), "--drag-trim", "end", "-6",
+                             "--sticky-edges", "--selected-clip", video["id"], "--save-copy", str(outcome)],
+                            capture_output=True)
+    require(failed.returncode != 0 and b"locked clip blocks the trim" in failed.stderr and not outcome.exists(),
+            "Sticky trim moved through a locked linked partner or published a partial result")
+    locked.pop("linkID")
+
+    base.update(start=0.0, sourceStart=0.2, duration=1.0)
+    changed = trim("start of timeline", base, "start", -6)
+    require(changed[base["id"]]["start"] == 0.0 and changed[base["id"]]["sourceStart"] == 0
+            and changed[base["id"]]["duration"] == 1.2 and room.read_bytes() == original,
+            "Sticky trim at sequence start did not use the earlier source frames")
+
+
 def verify_ripple_delete(room, tool, melt=None):
     saved = json.loads(room.read_text(encoding="utf-8"))
     project = saved["project"]
@@ -4952,6 +5018,8 @@ def main():
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
         verify_drag_trim(room, invocation)
         print("PASS: timeline edge drags preserve linked offsets and stop at neighboring clips", flush=True)
+        verify_sticky_trim(room)
+        print("PASS: sticky trims carry touching clips and linked partners up to the nearest blocker", flush=True)
         verify_ripple_delete(room, tool, None if args.prepare_only else melt)
         print("PASS: ripple deletion moves following clips on the affected tracks", flush=True)
         verify_move(room, invocation, tool, None if args.prepare_only else melt)

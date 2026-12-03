@@ -421,10 +421,17 @@ public:
         timeline_->trimSelection = [this](bool head, int offset) {
             const auto selected = timeline_->selectedClip();
             if (selected.isEmpty()) return;
-            if (applyTimelineEdit({"--drag-trim", head ? "start" : "end", QString::number(offset),
-                                   "--selected-clip", selected}))
+            QStringList edit{"--drag-trim", head ? "start" : "end", QString::number(offset),
+                             "--selected-clip", selected};
+            if (stickyEdgesAction_->isChecked()) edit << "--sticky-edges";
+            if (applyTimelineEdit(edit))
                 statusBar()->showMessage(tr("Trimming clip edge..."));
         };
+        timeline_->setStickyEdges(stickyEdgesAction_->isChecked());
+        connect(stickyEdgesAction_, &QAction::toggled, this, [this](bool sticky) {
+            QSettings().setValue("timeline/stickyEdges", sticky);
+            timeline_->setStickyEdges(sticky);
+        });
         timeline_->editMarker = [this](const QString &id) { showMarker(id); };
         timeline_->moveMarker = [this](const QString &id, int frame) {
             if (const auto *marker = findMarker(id)) updateMarker(*marker, frame, marker->name, marker->tint);
@@ -588,6 +595,7 @@ private:
                 [this] { chooseDelete(true); });
         registerShortcut("ripple-head", tr("Ripple trim start"), rippleHeadAction_);
         registerShortcut("ripple-tail", tr("Ripple trim end"), rippleTailAction_);
+        registerShortcut("sticky-edges", tr("Sticky edges"), stickyEdgesAction_);
         registerShortcut("duplicate", tr("Duplicate clip"), duplicateAction_);
         registerShortcut("detach-audio", tr("Detach audio"), detachAudioAction_);
         registerShortcut("freeze-frame", tr("Insert freeze frame"), freezeAction_);
@@ -794,6 +802,11 @@ private:
         rippleTailAction_->setShortcut(QKeySequence(Qt::Key_W));
         rippleHeadAction_->setObjectName("rippleTrimHead");
         rippleTailAction_->setObjectName("rippleTrimTail");
+        stickyEdgesAction_ = edit->addAction(tr("Sticky edges"));
+        stickyEdgesAction_->setObjectName("stickyEdges");
+        stickyEdgesAction_->setCheckable(true);
+        stickyEdgesAction_->setShortcut(QKeySequence(Qt::Key_R));
+        stickyEdgesAction_->setChecked(QSettings().value("timeline/stickyEdges", false).toBool());
         addSolidAction_ = edit->addAction(tr("Insert solid color..."), this, [this] { addSolid(); });
         addSolidAction_->setObjectName("insertSolidColor");
         addTitleAction_ = edit->addAction(tr("Insert title..."), this, [this] { editTitle(true); });
@@ -5514,6 +5527,7 @@ private:
     QAction *closeGapsAction_;
     QAction *rippleHeadAction_;
     QAction *rippleTailAction_;
+    QAction *stickyEdgesAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;

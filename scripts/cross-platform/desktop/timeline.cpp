@@ -319,7 +319,7 @@ void TimelineView::updateEdgeDrag(int x) {
     if (!drag.active && std::abs(distance) < QApplication::startDragDistance()) return;
     drag.active = true;
     const int offset = horizontalFrames(distance);
-    drag.offset = drag.head ? std::clamp(offset, -drag.edge, drag.length - 1)
+    drag.offset = drag.head ? std::min(stickyEdges_ ? offset : std::max(offset, -drag.edge), drag.length - 1)
                             : std::max(offset, 1 - drag.length);
     update();
 }
