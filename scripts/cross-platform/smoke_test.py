@@ -2687,6 +2687,29 @@ def verify_fcpxml(room, invocation, tool):
     require(overwrite.returncode and output.read_bytes() == before, "FCPXML export overwrote an existing document")
 
 
+def verify_export_encoding(room, invocation, tool, probe, melt):
+    if melt is None:
+        return
+    command = [*invocation, "--melt", melt, "--ffmpeg", tool, "--export-report"]
+    picture = room.with_name("web hevc without audio.mp4")
+    export = json.loads(subprocess.check_output(
+        [*command, "--render", str(picture), "--video-codec", "hevc", "--export-quality", "web", "--no-export-audio",
+         "--video-framing", "vertical", "144", "0.5", "0.5", "--export-range", "15", "45"]))
+    streams = json.loads(subprocess.check_output(
+        [probe, "-v", "error", "-show_streams", "-of", "json", str(picture)]))["streams"]
+    require(len(streams) == 1 and streams[0]["codec_name"] == export["codec"] == "hevc"
+            and streams[0]["pix_fmt"] == "yuv420p" and streams[0]["color_transfer"] == "bt709"
+            and streams[0]["width"] == export["width"] == 144 and streams[0]["height"] == export["height"] == 256
+            and int(streams[0]["nb_frames"]) == export["frames"] == 30 and export["duration"] == 1
+            and not export["include_audio"], "HEVC preview, crop or audio options produced the wrong stream")
+    audio = room.with_name("custom loudness export.wav")
+    loudness = json.loads(subprocess.check_output(
+        [*command, "--render", str(audio), "--loudness-target=-20.5"]))
+    require(loudness["loudnessTarget"] == -20.5 and abs(loudness["lufs"] + 20.5) <= 0.35
+            and loudness["truePeakDB"] <= -1 and loudness["include_audio"],
+            "Export report missed the requested loudness or the level of the written file")
+
+
 def verify_export_framing(room, invocation, tool, probe=None, melt=None):
     if melt is None:
         return
@@ -4633,6 +4656,8 @@ def main():
         verify_loudness_export(room, invocation, tool, None if args.prepare_only else probe,
                                None if args.prepare_only else melt)
         print("PASS: target LUFS, true peak limiting, WAV and marked MP4 timing", flush=True)
+        verify_export_encoding(room, invocation, tool, probe, None if args.prepare_only else melt)
+        print("PASS: silent SDR HEVC, web quality, custom normalized WAV and export metadata", flush=True)
         verify_waveforms(room, invocation, tool)
         print("PASS: source waveform peaks, move cache, trim, reverse and speed ramps", flush=True)
         verify_playback_meter(room, invocation, tool, None if args.prepare_only else melt)

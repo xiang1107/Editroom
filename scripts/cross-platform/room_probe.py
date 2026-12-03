@@ -5669,7 +5669,8 @@ def ebur128_report(ffmpeg, source_options, stdin=None, filters=()):
     return dict(lufs=integrated, peakDB=peak, truePeakDB=true_peak)
 
 
-def finalize_export(ffmpeg, draft, output, target, duration, picture_filters, *, hdr=False):
+def finalize_export(ffmpeg, draft, output, target, duration, picture_filters, *, hdr=False,
+                    video_codec=None, quality=None, include_audio=True):
     video = output.suffix == ".mp4"
     audio = ["-i", str(draft)]
     filters = []
@@ -5699,21 +5700,32 @@ def finalize_export(ffmpeg, draft, output, target, duration, picture_filters, *,
         options = ["-map", "0:v:0", "-movflags", "+faststart"]
         if picture_filters:
             options += ["-vf", ",".join(picture_filters)]
-        if hdr:
-            options += ["-c:v", "libx265", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p10le",
-                        "-tag:v", "hvc1", "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
-                        "-color_trc", "arib-std-b67", "-color_range", "tv", "-fps_mode", "passthrough",
-                        "-x265-params", "pools=2:frame-threads=2:log-level=error"]
-        elif picture_filters:
-            options += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
-                        "-color_trc", "bt709", "-fps_mode", "passthrough"]
+        if hdr or video_codec == "hevc":
+            options += ["-c:v", "libx265", "-crf", "27" if quality == "web" else "17", "-preset", "medium",
+                        "-pix_fmt", "yuv420p10le" if hdr else "yuv420p", "-tag:v", "hvc1",
+                        "-fps_mode", "passthrough", "-x265-params", "pools=2:frame-threads=2:log-level=error"]
+        elif picture_filters or video_codec or quality:
+            options += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"]
+            if quality:
+                options += ["-crf", "27" if quality == "web" else "18"]
         else:
             options += ["-c:v", "copy"]
-    codec = "aac" if video else "pcm_s16le"
-    if filters:
-        options += ["-af", ",".join(filters)]
-    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n", *audio, *options,
-                    "-map", "0:a:0", "-c:a", codec, str(output)], cwd=draft.parent, check=True)
+        if hdr:
+            options += ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67",
+                        "-color_range", "tv"]
+        elif picture_filters or video_codec or quality:
+            options += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+
+    if include_audio:
+        options += ["-map", "0:a:0", "-c:a", "aac" if video else "pcm_s16le"]
+        if video and quality:
+            options += ["-b:a", "160k" if quality == "web" else "256k"]
+        if filters:
+            options += ["-af", ",".join(filters)]
+    else:
+        options += ["-an"]
+    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n", *audio, *options, str(output)],
+                   cwd=draft.parent, check=True)
 
 
 def playback_levels(ffmpeg, media):
@@ -5774,7 +5786,8 @@ def export_framing(width, height, values):
 
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
-           loudness_target=None, ffmpeg="ffmpeg", ffprobe="ffprobe", show_levels=False, framing=None):
+           loudness_target=None, ffmpeg="ffmpeg", ffprobe="ffprobe", show_levels=False, framing=None,
+           video_codec=None, quality=None, include_audio=True, export_report=False):
     source = timeline
     if export_range is not None:
         timeline = timeline_range(timeline, *export_range)
@@ -5816,9 +5829,11 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
             environment = qt_environment
     if output.suffix.lower() != ".wav":
         timeline = prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame, hdr=hdr)
-    normalize = loudness_target is not None and any(track["kind"] == "audio" for track in timeline["tracks"])
+    normalize = (include_audio and loudness_target is not None
+                 and any(track["kind"] == "audio" for track in timeline["tracks"]))
     resize = export_framing(timeline["width"], timeline["height"], framing) if framing else None
-    staged = hdr or normalize or resize
+    reencode = resize or video_codec or quality
+    staged = hdr or normalize or reencode
     if staged:
         ffmpeg = find_tool(ffmpeg)
         encoding = [value for value in encoding if not value.startswith(("f=", "acodec="))]
@@ -5827,8 +5842,10 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         encoding = [value for value in encoding if not value.startswith(("vcodec=", "pix_fmt="))]
         encoding.extend(("vcodec=ffv1", "pix_fmt=yuv420p10le", "mlt_image_format=rgba64",
                          "color_trc=arib-std-b67", "color_primaries=bt2020"))
-    elif resize:
+    elif reencode:
         encoding.extend(("preset=ultrafast", "crf=0"))
+    if not include_audio and not staged:
+        encoding.append("an=1")
     with TemporaryDirectory(prefix="editroom-", dir=output.parent) as working:
         xml = Path(working) / "timeline.mlt"
         result = Path(working) / ("render" + output.suffix.lower())
@@ -5876,7 +5893,8 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
                 write_captions(Path(working) / "reframed-captions.ass", segments, output_width, output_height, rate)
                 picture_filters.append("ass=reframed-captions.ass")
             target = loudness_target if normalize else None
-            finalize_export(ffmpeg, draft, result, target, float(timeline["frames"] / rate), picture_filters, hdr=hdr)
+            finalize_export(ffmpeg, draft, result, target, float(timeline["frames"] / rate), picture_filters, hdr=hdr,
+                            video_codec=video_codec, quality=quality, include_audio=include_audio)
         levels = None
         if show_levels and any(track["kind"] == "audio" for track in timeline["tracks"]):
             try:
@@ -5884,6 +5902,16 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
             except (OSError, ValueError):
                 # Audio metering is optional when a preview can still be played.
                 pass
+        if export_report:
+            rate = Fraction(timeline["fps"])
+            levels = {"file": str(output), "frames": timeline["frames"], "duration": float(timeline["frames"] / rate),
+                      "include_audio": include_audio}
+            if output.suffix.lower() == ".mp4":
+                width, height = resize[1] if resize else (timeline["width"], timeline["height"])
+                levels.update(width=width, height=height, codec="hevc" if hdr else (video_codec or "h264"))
+            if normalize:
+                levels["loudnessTarget"] = loudness_target
+                levels.update(ebur128_report(ffmpeg, ["-i", str(result)]))
         publish_new_file(result, output)
         return levels
 
@@ -6171,7 +6199,11 @@ def main():
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
-    parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--video-codec", choices=("h264", "hevc"), help="Select the MP4 codec; HDR always uses HEVC")
+    parser.add_argument("--export-quality", choices=("high", "web"), help="Select the MP4 encoding quality")
+    parser.add_argument("--no-export-audio", action="store_true", help="Omit the audio stream from MP4")
+    parser.add_argument("--export-report", action="store_true", help="Return JSON metadata for an MP4 or WAV export")
+    parser.add_argument("--loudness-target", type=float, help="Set the export loudness in LUFS, from -40 to -5")
     parser.add_argument("--suggest-library-cut", type=Path, help="Suggest a rough cut from the project library")
     parser.add_argument("--generate-magic-plan", type=Path, help="Suggest edits using an installed local Ollama model")
     parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
@@ -6343,11 +6375,13 @@ def main():
         parser.error("--playback-levels requires --playback-preview")
     if args.waveform_clip and not args.waveforms:
         parser.error("--waveform-clip requires --waveforms")
-    if args.video_framing and (args.render is None or args.render.suffix.lower() != ".mp4"
-                               or args.frame is not None or args.playback_preview):
-        parser.error("--video-framing requires an MP4 export")
-    if args.loudness_target is not None and (args.render is None or args.frame is not None or args.playback_preview):
-        parser.error("--loudness-target requires a video or audio export")
+    output_format = args.render.suffix.lower() if args.render is not None and args.frame is None and not args.playback_preview else None
+    if (args.video_framing or args.video_codec or args.export_quality or args.no_export_audio) and output_format != ".mp4":
+        parser.error("Video framing, codec, quality and audio removal require an MP4 export")
+    if (args.loudness_target is not None or args.export_report) and output_format not in (".mp4", ".wav"):
+        parser.error("The loudness target and export report require an MP4 or WAV export")
+    if args.loudness_target is not None and not -40 <= args.loudness_target <= -5:
+        parser.error("Choose a loudness target from -40 to -5 LUFS")
     if args.frame is not None and (args.export_range is not None or args.playback_preview):
         parser.error("--frame cannot be combined with a range or playback preview")
     if (args.frame is not None or args.playback_preview) and args.render is None:
@@ -6712,9 +6746,10 @@ def main():
         if args.render:
             levels = render(timeline, args.render, args.melt, args.frame, args.playback_preview, args.export_range,
                             loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
-                            show_levels=args.playback_levels,
-                            framing=args.video_framing)
-            print(json.dumps(levels or {}) if args.playback_levels else args.render)
+                            show_levels=args.playback_levels, framing=args.video_framing,
+                            video_codec=args.video_codec, quality=args.export_quality, include_audio=not args.no_export_audio,
+                            export_report=args.export_report)
+            print(json.dumps(levels or {}, allow_nan=False) if args.playback_levels or args.export_report else args.render)
         elif args.measure_loudness:
             print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))
         else:

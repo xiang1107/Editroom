@@ -71,6 +71,8 @@ python3 -B scripts/cross-platform/room_probe.py build/cross-platform-smoke/basic
 
 For MP4 or WAV, add `--export-range START END` to export a frame interval. It starts at the zero-based START frame and excludes END.
 
+Use `--video-codec hevc` for HEVC, `--export-quality web` for a smaller MP4, or `--no-export-audio` for video without sound. `--loudness-target` accepts a target from −40 to −5 LUFS. `--export-report` returns the output dimensions or duration and any measured loudness as JSON.
+
 ## Save the current project under a new name
 
 Use **File → Save As** to save the current edit and its marked range to a new `.room` file. Relative media paths are recalculated when the destination is in another folder. The desktop switches to the new file and keeps the current undo and redo history.
