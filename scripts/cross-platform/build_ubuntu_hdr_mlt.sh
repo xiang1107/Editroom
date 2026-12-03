@@ -44,15 +44,33 @@ patch --directory "$source" -p1 <<'PATCH'
      }
 PATCH
 
+# Keep the same media runtime usable from the build tree and the installed package.
+patch --directory "$source" -p1 <<'PATCH'
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -88,7 +88,7 @@
+ # https://gitlab.kitware.com/cmake/community/-/wikis/doc/cmake/RPATH-handling
+ set(CMAKE_SKIP_BUILD_RPATH FALSE)
+ set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
+-set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
+-set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
++set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN/..")
++set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
+ list(FIND CMAKE_PLATFORM_IMPLICIT_LINK_DIRECTORIES "${CMAKE_INSTALL_PREFIX}/lib" isSystemDir)
+ if(NOT "${isSystemDir}" STREQUAL "-1")
+PATCH
+
 cmake -S "$source" -B "$work/build" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
     -DCMAKE_INSTALL_LIBDIR=lib \
-    -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib;$ORIGIN/..' -DRELOCATABLE=ON \
+    -DRELOCATABLE=ON \
     -DCLANG_FORMAT=OFF -DUSE_LV2=OFF \
     -DMOD_DECKLINK=OFF -DMOD_FREI0R=OFF -DMOD_JACKRACK=OFF -DMOD_MOVIT=OFF \
     -DMOD_OPENFX=OFF -DMOD_RTAUDIO=OFF -DMOD_SDL2=OFF -DMOD_SOX=OFF \
     -DMOD_VIDSTAB=OFF -DMOD_VORBIS=OFF -DMOD_XINE=OFF
 cmake --build "$work/build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 cmake --install "$work/build"
+install -D -m 0644 "$source/COPYING" "$prefix/share/doc/editroom-mlt/COPYING"
+install -m 0644 "$archive" "$prefix/share/doc/editroom-mlt/mlt-source.tar.gz"
 
 "$prefix/bin/melt" --version

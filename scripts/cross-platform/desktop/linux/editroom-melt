@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+runtime=$(CDPATH= cd -- "$(dirname -- "$0")/mlt" && pwd)
+export LD_LIBRARY_PATH="$runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MLT_REPOSITORY="$runtime/lib/mlt-7"
+export MLT_DATA="$runtime/share/mlt-7"
+export MLT_PROFILES_PATH="$MLT_DATA/profiles"
+exec "$runtime/bin/melt" "$@"

@@ -26,6 +26,19 @@ scripts/cross-platform/build_ubuntu_hdr_mlt.sh build/ubuntu-hdr-mlt
 python3 -B scripts/cross-platform/smoke_test.py build/ubuntu-hdr-smoke --melt build/ubuntu-hdr-mlt/bin/melt
 ```
 
+### Ubuntu package with HDR export
+
+Build the MLT runtime on Ubuntu 24.04 with the dependencies from the HDR workflow, then pass its install directory when configuring the Qt 6 desktop. The resulting package selects the bundled runtime automatically when opening or exporting a project.
+
+```sh
+scripts/cross-platform/build_ubuntu_hdr_mlt.sh build/ubuntu-hdr-mlt
+cmake -S scripts/cross-platform/desktop -B build/ubuntu-hdr-desktop -DCMAKE_BUILD_TYPE=Release \
+  -DEDITROOM_UBUNTU_MLT_DIR="$PWD/build/ubuntu-hdr-mlt"
+cmake --build build/ubuntu-hdr-desktop --parallel
+cpack --config build/ubuntu-hdr-desktop/CPackConfig.cmake -B build/packages-hdr
+sudo apt install ./build/packages-hdr/editroom-desktop_0.1.0_amd64.deb
+```
+
 ### Windows x64
 
 Open the [MSYS2 UCRT64 shell](https://www.msys2.org/) and run:

@@ -5625,7 +5625,9 @@ def main():
     parser.add_argument("--move-track", metavar="TRACK", help="Optional destination track for --move-to")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
-    parser.add_argument("--melt", default="melt", help="Path to the MLT executable")
+    packaged_melt = Path(__file__).with_name("editroom-melt")
+    default_melt = str(packaged_melt) if sys.platform == "linux" and packaged_melt.is_file() else "melt"
+    parser.add_argument("--melt", default=default_melt, help="Path to the MLT executable")
     args = parser.parse_args()
     if not args.voice_isolation and (args.voice_separator or args.voice_model or args.voice_cache):
         parser.error("Voice separation options require --voice-isolation")

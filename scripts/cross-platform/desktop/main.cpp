@@ -4375,7 +4375,12 @@ int main(int argc, char **argv) {
     parser.addHelpOption();
     parser.addPositionalArgument("project", "An Editroom .room project to open.", "[project]");
     parser.addOption({"python", "Python executable for the media backend.", "path", python});
-    const auto melt = bundledProgram("melt.exe");
+    auto melt = bundledProgram("melt.exe");
+#ifdef EDITROOM_INSTALLED_MELT
+    const auto packagedMelt = QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral(EDITROOM_INSTALLED_MELT));
+    if (QFileInfo(packagedMelt).isExecutable()) melt = packagedMelt;
+#endif
     const auto ffprobe = bundledProgram("ffprobe.exe");
     const auto ffmpeg = bundledProgram("ffmpeg.exe");
     parser.addOption({"melt", "MLT melt executable.", "path", melt.isEmpty() ? QString("melt") : melt});
