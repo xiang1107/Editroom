@@ -1699,6 +1699,31 @@ private:
                              QString::number(length, 'g', 12), "--ffmpeg", ffmpeg_});
     }
 
+    void searchMcpLibrary(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already analyzing media.")}});
+            return;
+        }
+        const auto shows = arguments.value("shows");
+        const auto said = arguments.value("said");
+        if ((!shows.isUndefined() && !shows.isString()) || (!said.isUndefined() && !said.isString())
+            || (shows.toString().trimmed().isEmpty() && said.toString().trimmed().isEmpty())) {
+            reply({{"error", tr("Enter what the source shows or what someone says.")}});
+            return;
+        }
+        const auto query = QJsonDocument(QJsonObject{{"shows", shows.toString()}, {"said", said.toString()}});
+        QStringList options{room_, "--search-library", QString::fromUtf8(query.toJson(QJsonDocument::Compact))};
+        if (!said.toString().trimmed().isEmpty()) options << transcriptCacheArguments();
+        QSettings settings;
+        const auto model = settings.value("sceneSearch/model").toString().trimmed();
+        const auto executable = settings.value("sceneSearch/python").toString().trimmed();
+        const bool pictures = !shows.toString().trimmed().isEmpty() && !model.isEmpty() && !executable.isEmpty();
+        if (pictures) options << "--scene-model" << model << "--ffmpeg" << ffmpeg_;
+        mcpAnalysisRevision_ = mcpRevision();
+        mcpAnalysisReply_ = reply;
+        run(mcpAnalysisJob_, options, pictures ? executable : QString{});
+    }
+
     void getMcpTranscript(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
             reply({{"error", tr("Editroom is already analyzing media.")}});
@@ -2046,6 +2071,8 @@ private:
             lookAtMcpMedia(arguments, reply);
         } else if (tool == "get_frame") {
             readMcpFrame(arguments, reply);
+        } else if (tool == "search_media") {
+            searchMcpLibrary(arguments, reply);
         } else if (tool == "get_transcript") {
             getMcpTranscript(arguments, reply);
         } else if (tool == "analyze_media") {

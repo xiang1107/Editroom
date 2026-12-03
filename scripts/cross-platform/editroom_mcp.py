@@ -65,6 +65,8 @@ TOOLS = (
                     "items": {"type": "number", "minimum": 0}}}, ("asset_id",), read_only=True),
     tool("get_frame", "Render a PNG of the current timeline at the playhead or a time in seconds.",
          {"time": SECONDS}, read_only=True),
+    tool("search_media", "Find library items by pictured content, spoken phrases, or both. Returns source times.",
+         {"shows": {"type": "string", "maxLength": 512}, "said": {"type": "string", "maxLength": 512}}, read_only=True),
     tool("get_transcript", "Read timed speech, sentences and pauses in a source. Uses the configured local Whisper model if needed.",
          {"asset_id": ADD_CLIP_FIELDS["asset_id"], "words": FLAG}, ("asset_id",), read_only=True),
     tool("analyze_media", "Rate visual moments by detail, exposure, color and steadiness, or measure music beats.",
@@ -122,7 +124,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action in ("auto_edit", "get_transcript", "import_media", "look_at_media"):
+        if action in ("auto_edit", "get_transcript", "import_media", "look_at_media", "search_media"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:

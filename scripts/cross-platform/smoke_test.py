@@ -420,6 +420,21 @@ def verify_transcript_search(room):
     require(incompatible.returncode != 0, "Phrase search silently combined two read operations")
 
 
+    def search(**queries):
+        return json.loads(subprocess.check_output([*invocation, "--search-library", json.dumps(queries)],
+                                                 encoding="utf-8"))
+
+    combined = search(shows="unplaced audio", said="CAFE, TI")
+    require(len(combined["found"]) == 1 and combined["found"][0]["asset_id"] == project["assets"][-1]["id"]
+            and combined["found"][0]["name_match"] and combined["indexed"]["speech"] == 3
+            and [(item["start"], item["end"]) for item in combined["found"][0]["said"]]
+            == [(0.55, 0.82), (1.75, 1.99)] and not combined["truncated"],
+            "Combined search did not intersect source names with timed phrases")
+    spoken = search(said="动作")
+    require(len(spoken["found"]) == 1 and spoken["found"][0]["said"][0]["frame"] == 54
+            and search(shows="unplaced audio", said="absent")["found"] == []
+            and source.read_bytes() == prior, "Library search changed the timeline or returned unrelated sources")
+
 def verify_source_transcript(room):
     source = room.with_name("transcripts for phrase search.room")
     before = source.read_bytes()

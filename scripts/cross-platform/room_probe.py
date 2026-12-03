@@ -3873,7 +3873,7 @@ def index_project_scenes(room, model_folder, ffmpeg, active_file=None):
     return dict(indexed=indexed, created=created, failed=failed, error=first_error)
 
 
-def search_project_scenes(room, text, model_folder, ffmpeg):
+def search_project_scenes(room, text, model_folder, ffmpeg, *, asset_ids=None):
     saved = read_room(room)
     project = saved["project"]
     if not text.strip():
@@ -3891,6 +3891,8 @@ def search_project_scenes(room, text, model_folder, ffmpeg):
     matches, failures = [], []
     indexed = 0
     for asset, source, image, duration in scene_sources(room, project):
+        if asset_ids is not None and asset["id"].lower() not in asset_ids:
+            continue
         try:
             times, vectors, _created = model.image_vectors(source, image, duration, ffmpeg, cache)
         except (OSError, ValueError) as error:
@@ -3926,7 +3928,7 @@ def search_project_scenes(room, text, model_folder, ffmpeg):
     return dict(indexed=indexed, matches=matches[:60], truncated=len(matches) > 60, skipped=len(failures))
 
 
-def search_project_transcripts(room, text, cache=None, model=None, language="auto"):
+def search_project_transcripts(room, text, cache=None, model=None, language="auto", *, max_matches=200, per_asset=None):
     project = read_room(room)["project"]
     query = transcript_tokens(text)
     try:
@@ -3967,7 +3969,9 @@ def search_project_transcripts(room, text, cache=None, model=None, language="aut
             if (first, last) in seen:
                 continue
             seen.add((first, last))
-            if len(matches) == 200:
+            if per_asset is not None and len(seen) > per_asset:
+                break
+            if max_matches is not None and len(matches) == max_matches:
                 return dict(indexed=len(assets), matches=matches, truncated=True)
             start, end = words[first]["start"], words[last]["end"]
             before, after = max(0, first - 3), min(len(words), last + 5)
@@ -3978,8 +3982,75 @@ def search_project_transcripts(room, text, cache=None, model=None, language="aut
                 excerpt += "…"
             location = transcript_timeline_location(clips, float(asset["duration"]), start, end, fps)
             matches.append(dict(asset=identifier, name=asset["name"], path=source.as_posix() if source else None,
-                                video=asset["kind"] == "video", start=start, excerpt=excerpt, **location))
+                                video=asset["kind"] == "video", start=start, end=end, excerpt=excerpt, **location))
     return dict(indexed=len(assets), matches=matches, truncated=False)
+
+
+def search_library(room, queries, scene_model, ffmpeg, cache, transcript_model, language):
+    if not isinstance(queries, dict):
+        raise ValueError("Give shows and/or said as text")
+    shows, said = (queries.get(field, "") for field in ("shows", "said"))
+    if not all(isinstance(query, str) and len(query) <= 512 for query in (shows, said)):
+        raise ValueError("Use a short query for shows or said")
+    shows, said = shows.strip(), said.strip()
+    if not (shows or said):
+        raise ValueError("Give shows and/or said")
+
+    speech = {}
+    picture = {}
+    indexed = {}
+    notes = []
+    visual_truncated = False
+    if said:
+        spoken = search_project_transcripts(room, said, cache, transcript_model, language,
+                                             max_matches=None, per_asset=10)
+        indexed["speech"] = spoken["indexed"]
+        for match in spoken["matches"]:
+            result = {key: match[key] for key in ("start", "end", "frame", "clip") if key in match}
+            result["words"] = match["excerpt"]
+            speech.setdefault(match["asset"].lower(), []).append(result)
+        if not spoken["indexed"]:
+            notes.append("No speech transcripts are available yet.")
+    if shows and scene_model is None:
+        notes.append("Configure picture search in Editroom to search the images as well as file names.")
+    if shows and scene_model is not None:
+        indexed["pictures"] = 0
+        if not said or speech:
+            visual = search_project_scenes(room, shows, scene_model, ffmpeg,
+                                           asset_ids=speech.keys() if said else None)
+            indexed["pictures"] = visual["indexed"]
+            visual_truncated = visual["truncated"]
+            for match in visual["matches"]:
+                picture.setdefault(match["asset"].lower(), []).append(
+                    {"time": round(match["start"], 3), "score": round(match["score"], 4)})
+
+    words = [word for word in transcript_tokens(shows) if word not in {"a", "an", "the", "of", "in", "on", "at", "with"}]
+    found = []
+    for asset in read_room(room)["project"]["assets"]:
+        identifier = asset["id"].lower()
+        if said and identifier not in speech:
+            continue
+        frames = picture.get(identifier)
+        name = " ".join(transcript_tokens(asset["name"]))
+        name_match = bool(words) and all(word in name for word in words)
+        if shows and not (frames or name_match):
+            continue
+        hit = {"asset_id": asset["id"], "name": asset["name"]}
+        if frames:
+            hit["shows"] = frames
+        if shows and name_match:
+            hit["name_match"] = True
+        if said:
+            hit["said"] = speech[identifier]
+        found.append(hit)
+    if shows:
+        found.sort(key=lambda hit: (-max((frame["score"] for frame in hit.get("shows", [])), default=0),
+                                    not hit.get("name_match"), hit["name"].casefold()))
+    result = dict(found=found[:100], indexed=indexed,
+                  times="Seconds in each source file.", truncated=visual_truncated or len(found) > 100)
+    if notes:
+        result["note"] = " ".join(notes)
+    return result
 
 
 def attach_transcript_copy(room, destination, selected_clip, path):
@@ -6109,6 +6180,7 @@ def main():
     parser.add_argument("--source-times", type=float, nargs="+", metavar="SECONDS", help="Sample these original-file times")
     parser.add_argument("--analyze-media", metavar="ASSET", help="Analyze its best moments or music beats")
     parser.add_argument("--moment-length", type=float, metavar="SECONDS", help="Window length for --analyze-media")
+    parser.add_argument("--search-library", metavar="JSON", help="Search library items by picture content or speech")
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
     parser.add_argument("--index-scenes", action="store_true", help="Cache image embeddings without searching")
     parser.add_argument("--scene-index-active", type=Path, metavar="FILE",
@@ -6252,8 +6324,8 @@ def main():
         parser.error("Supply --transcript-cache and --transcript-cache-model together")
     if (args.index_transcripts and not using_transcript_cache
             or using_transcript_cache and not (args.index_transcripts or args.find_transcript is not None
-                                               or args.get_transcript is not None)):
-        parser.error("The transcript cache needs --index-transcripts or --find-transcript")
+                                               or args.get_transcript is not None or args.search_library is not None)):
+        parser.error("The transcript cache needs transcript indexing or a media search")
     if args.transcript_index_active is not None and not (args.index_transcripts or args.get_transcript is not None):
         parser.error("--transcript-index-active needs --index-transcripts or --get-transcript")
     if args.transcript_words and args.get_transcript is None:
@@ -6384,12 +6456,14 @@ def main():
         parser.error("--source-frame-count and --source-times need --look-at-media")
     if args.moment_length is not None and args.analyze_media is None:
         parser.error("--moment-length needs --analyze-media")
-    if (args.find_scene is not None or args.index_scenes) != (args.scene_model is not None):
-        parser.error("Supply --scene-model with --find-scene or --index-scenes")
+    scene_required = args.find_scene is not None or args.index_scenes
+    if (scene_required and args.scene_model is None
+            or args.scene_model is not None and not (scene_required or args.search_library is not None)):
+        parser.error("Supply --scene-model with --find-scene, --index-scenes, or a picture search")
     if args.scene_index_active is not None and not args.index_scenes:
         parser.error("--scene-index-active needs --index-scenes")
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
-                     args.find_scene is not None, args.preview_magic_plan is not None,
+                     args.find_scene is not None, args.search_library is not None, args.preview_magic_plan is not None,
                      args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes,
                      args.analyze_media is not None, args.suggest_library_cut is not None,
                      args.get_transcript is not None, args.look_at_media is not None))
@@ -6446,6 +6520,11 @@ def main():
             return 0
         if args.index_scenes:
             print(json.dumps(index_project_scenes(room, args.scene_model.resolve(), args.ffmpeg, args.scene_index_active)))
+            return 0
+        if args.search_library is not None:
+            result = search_library(room, json.loads(args.search_library), args.scene_model, args.ffmpeg,
+                                    args.transcript_cache, args.transcript_cache_model, args.transcript_language or "auto")
+            print(json.dumps(result))
             return 0
         if args.find_scene is not None:
             print(json.dumps(search_project_scenes(room, args.find_scene, args.scene_model.resolve(), args.ffmpeg)))
