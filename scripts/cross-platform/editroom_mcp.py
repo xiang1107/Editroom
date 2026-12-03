@@ -84,6 +84,16 @@ TOOLS = (
          {"steps": PLAN}, ("steps",), read_only=True),
     tool("apply_edit_plan", "Apply the edits as one undoable change to the specified open revision.",
          {"steps": PLAN, "revision": REVISION}, ("steps", "revision")),
+    tool("export", "Queue an MP4 or WAV export. The file is saved beside the project or in the last export folder.",
+         {"name": {"type": "string", "maxLength": 120}, "format": {"enum": ["video", "audio"]},
+          "shape": {"enum": ["original", "vertical", "square", "portrait"]},
+          "height": {"type": "integer", "minimum": 144, "maximum": 4320},
+          "codec": {"enum": ["h264", "hevc"]}, "quality": {"enum": ["high", "web"]},
+          "include_audio": FLAG, "range_only": FLAG, "wait": FLAG,
+          "loudness": {"type": "number", "minimum": -40, "maximum": -5},
+          "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
+          "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
+    tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
     tool("set_in_out", "Set or clear the edit range used for loop playback and range exports.",
          {"in": SECONDS, "out": SECONDS, "clear": FLAG, "revision": REVISION}),
     tool("save_project", "Save the working edits to the open project file. Fails if the file changed on disk.",
@@ -126,7 +136,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action in ("auto_edit", "get_transcript", "import_media", "look_at_media", "search_media"):
+        if action in ("auto_edit", "export", "get_transcript", "import_media", "look_at_media", "search_media"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:

@@ -71,6 +71,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -483,25 +484,7 @@ public:
     void exportTo(const QString &filename, bool rangeOnly = false) {
         if (closing_ || !frames_ || room_.isEmpty() || load_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || filename.isEmpty()) return;
-        exporting_ = QFileInfo(filename).absoluteFilePath();
-        statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(exporting_).fileName()));
-        QStringList arguments{room_};
-        if (exporting_.endsWith(".fcpxml", Qt::CaseInsensitive)) {
-            arguments << "--export-fcpxml" << exporting_ << ("--project-title=" + QFileInfo(document_).completeBaseName());
-        } else {
-            arguments << "--render" << exporting_ << "--melt" << melt_ << "--ffmpeg" << ffmpeg_
-                      << "--ffprobe" << ffprobe_;
-            if (exporting_.endsWith(".mp4", Qt::CaseInsensitive) && (exportShape_ != "original" || exportSize_))
-                arguments << "--video-framing" << exportShape_ << QString::number(exportSize_)
-                          << QString::number(exportCenter_.x()) << QString::number(exportCenter_.y());
-            if (const auto *target = loudnessTargets_->checkedAction(); target && target->data().isValid())
-                arguments << "--loudness-target" << target->data().toString();
-        }
-        if (rangeOnly) {
-            arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
-        }
-        run(exportJob_, arguments);
-        updateActions();
+        enqueueExport(filename, rangeOnly, {}, false);
     }
 
 protected:
@@ -2076,6 +2059,165 @@ private:
         reply({{"result", result}});
     }
 
+    QJsonObject enqueueExport(const QString &filename, bool rangeOnly, const QStringList &settings,
+                             bool fromMcp, const LocalMcpEndpoint::Reply &waitReply = {}) {
+        const auto output = QFileInfo(filename).absoluteFilePath();
+        QStringList arguments{room_};
+        if (output.endsWith(".fcpxml", Qt::CaseInsensitive)) {
+            arguments << "--export-fcpxml" << output << ("--project-title=" + QFileInfo(document_).completeBaseName());
+        } else {
+            arguments << "--render" << output << "--melt" << melt_ << "--ffmpeg" << ffmpeg_
+                      << "--ffprobe" << ffprobe_;
+            if (fromMcp) {
+                arguments << settings << "--export-report";
+            } else {
+                if (output.endsWith(".mp4", Qt::CaseInsensitive) && (exportShape_ != "original" || exportSize_))
+                    arguments << "--video-framing" << exportShape_ << QString::number(exportSize_)
+                              << QString::number(exportCenter_.x()) << QString::number(exportCenter_.y());
+                if (const auto *target = loudnessTargets_->checkedAction(); target && target->data().isValid())
+                    arguments << "--loudness-target" << target->data().toString();
+            }
+            if (rangeOnly)
+                arguments << "--export-range" << QString::number(rangeStart()) << QString::number(rangeEnd());
+        }
+        const auto id = QString::number(++exportSerial_);
+        const bool idle = exportJob_.state() == QProcess::NotRunning && exportQueue_.empty() && !activeExport_;
+        const QJsonObject accepted{{"id", id}, {"file", output}, {"revision", mcpRevision()},
+                                   {"status", idle ? "running" : "waiting"}};
+        exportQueue_.push_back({accepted, arguments, fromMcp, waitReply});
+        if (waitReply) {
+            QTimer::singleShot(240000, this, [this, id] {
+                if (activeExport_ && activeExport_->report.value("id").toString() == id) {
+                    if (const auto reply = std::exchange(activeExport_->waitReply, {})) reply({{"result", activeExport_->report}});
+                    return;
+                }
+                for (auto &entry : exportQueue_) {
+                    if (entry.report.value("id").toString() != id) continue;
+                    if (const auto reply = std::exchange(entry.waitReply, {})) reply({{"result", entry.report}});
+                    break;
+                }
+            });
+        }
+        startNextExport();
+        return accepted;
+    }
+
+    void startNextExport() {
+        if (exportJob_.state() != QProcess::NotRunning || activeExport_ || exportQueue_.empty()) return;
+        activeExport_ = std::move(exportQueue_.front());
+        exportQueue_.pop_front();
+        activeExport_->report.insert("status", "running");
+        const auto filename = activeExport_->report.value("file").toString();
+        statusBar()->showMessage(tr("Exporting %1...").arg(QFileInfo(filename).fileName()));
+        run(exportJob_, activeExport_->arguments);
+        updateActions();
+    }
+
+    QJsonArray exportStatuses() const {
+        QJsonArray items;
+        if (activeExport_) items.append(activeExport_->report);
+        for (const auto &entry : exportQueue_) items.append(entry.report);
+        for (const auto &entry : exportHistory_) items.append(entry);
+        return items;
+    }
+
+    QString unusedExportPath(const QString &title, const QString &extension) const {
+        auto name = title.trimmed();
+        name.replace(QRegularExpression(R"([<>:"/\\|?*\x00-\x1f])"), "-");
+        name.remove(QRegularExpression("[. ]+$"));
+        if (name.isEmpty()) name = QStringLiteral("Editroom");
+        const QRegularExpression reserved(R"(^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$))",
+                                          QRegularExpression::CaseInsensitiveOption);
+        if (reserved.match(name).hasMatch()) name.prepend('_');
+        const auto last = QSettings().value("export/folder").toString();
+        const QDir folder(!last.isEmpty() && QFileInfo(last).isDir() ? last : QFileInfo(document_).absolutePath());
+        const auto inUse = [&](const QJsonObject &entry, const QString &file) {
+            return entry.value("file").toString().compare(file,
+#ifdef Q_OS_WIN
+                     Qt::CaseInsensitive
+#else
+                     Qt::CaseSensitive
+#endif
+                   ) == 0;
+        };
+        auto file = folder.filePath(name + extension);
+        int index = 1;
+        for (;;) {
+            const QFileInfo info(file);
+            const bool reservedByJob = (activeExport_ && inUse(activeExport_->report, file))
+                || std::any_of(exportQueue_.begin(), exportQueue_.end(),
+                               [&](const QueuedExport &entry) { return inUse(entry.report, file); });
+            if (!info.exists() && !info.isSymLink() && !reservedByJob) return file;
+            file = folder.filePath(QString("%1 %2%3").arg(name).arg(++index).arg(extension));
+        }
+    }
+
+    void exportMcp(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (!frames_) {
+            reply({{"error", tr("The timeline is empty.")}});
+            return;
+        }
+        const auto setting = [&](const QString &key, const QString &initial) {
+            const auto value = arguments.value(key);
+            return value.isUndefined() ? initial : value.toString();
+        };
+        const auto format = setting("format", "video");
+        const auto shape = setting("shape", "original");
+        const auto codec = setting("codec", "h264");
+        const auto quality = setting("quality", "high");
+        if ((format != "video" && format != "audio")
+            || !QStringList{"original", "vertical", "square", "portrait"}.contains(shape)
+            || (codec != "h264" && codec != "hevc") || (quality != "high" && quality != "web")) {
+            reply({{"error", tr("Choose a supported format, picture shape, codec and export quality.")}});
+            return;
+        }
+        const auto valid = [](const QJsonValue &value, double min, double max) {
+            return value.isUndefined() || (value.isDouble() && std::isfinite(value.toDouble())
+                && value.toDouble() >= min && value.toDouble() <= max);
+        };
+        const auto height = arguments.value("height");
+        const auto x = arguments.value("reframe_x");
+        const auto y = arguments.value("reframe_y");
+        const auto loudness = arguments.value("loudness");
+        const auto audio = arguments.value("include_audio");
+        const auto range = arguments.value("range_only");
+        const auto wait = arguments.value("wait");
+        const auto name = arguments.value("name");
+        if (!valid(height, 144, 4320) || (height.isDouble() && height.toInt(-1) < 0)
+            || !valid(x, 0, 1) || !valid(y, 0, 1) || !valid(loudness, -40, -5)
+            || (!audio.isUndefined() && !audio.isBool()) || (!range.isUndefined() && !range.isBool())
+            || (!wait.isUndefined() && !wait.isBool())
+            || (!name.isUndefined() && (!name.isString() || name.toString().size() > 120))) {
+            reply({{"error", tr("Check the export height, crop center, loudness and file name.")}});
+            return;
+        }
+        if (range.toBool() && !hasRange()) {
+            reply({{"error", tr("Set an in/out range before exporting it.")}});
+            return;
+        }
+        const auto &tracks = timeline_->tracks();
+        const bool video = format == "video";
+        if (!video && !std::any_of(tracks.begin(), tracks.end(),
+                                   [](const TimelineTrack &track) { return !track.video && !track.clips.empty(); })) {
+            reply({{"error", tr("The timeline has no audio clips.")}});
+            return;
+        }
+        QStringList settings;
+        if (video) {
+            settings << "--video-codec" << codec << "--export-quality" << quality;
+            if (shape != "original" || !height.isUndefined())
+                settings << "--video-framing" << shape << QString::number(height.toInt())
+                         << QString::number(x.toDouble(0.5), 'g', 12) << QString::number(y.toDouble(0.5), 'g', 12);
+            if (!audio.toBool(true)) settings << "--no-export-audio";
+        }
+        if (!loudness.isUndefined())
+            settings << ("--loudness-target=" + QString::number(loudness.toDouble(), 'g', 12));
+        const auto filename = unusedExportPath(name.toString().trimmed().isEmpty() ?
+            QFileInfo(document_).completeBaseName() : name.toString(), video ? ".mp4" : ".wav");
+        const auto result = enqueueExport(filename, range.toBool(), settings, true, wait.toBool() ? reply : LocalMcpEndpoint::Reply{});
+        if (!wait.toBool()) reply({{"result", result}});
+    }
+
     void runMcpTool(const QString &tool, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (closing_ || !openButton_->isEnabled() || QApplication::activeModalWidget()) {
             reply({{"error", tr("Editroom is busy with another edit or dialog.")}});
@@ -2138,6 +2280,10 @@ private:
             }
         } else if (tool == "preview_edit_plan" || tool == "apply_edit_plan") {
             mcpPlan(arguments, tool == "apply_edit_plan", reply);
+        } else if (tool == "export") {
+            exportMcp(arguments, reply);
+        } else if (tool == "export_status") {
+            reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
         } else if (tool == "set_in_out") {
             setMcpRange(arguments, reply);
         } else if (tool == "save_project") {
@@ -4229,7 +4375,9 @@ private:
                                                        + (rangeOnly ? "-range" : "") + extension);
         auto filename = QFileDialog::getSaveFileName(this, tr("Export"), suggested, filter,
                                                      nullptr, QFileDialog::DontConfirmOverwrite);
-        if (!filename.isEmpty() && !filename.endsWith(extension, Qt::CaseInsensitive)) filename += extension;
+        if (filename.isEmpty()) return;
+        if (!filename.endsWith(extension, Qt::CaseInsensitive)) filename += extension;
+        QSettings().setValue("export/folder", QFileInfo(filename).absolutePath());
         exportTo(filename, rangeOnly);
     }
 
@@ -4607,21 +4755,37 @@ private:
     void finishExport(bool ok) {
         if (measuringLoudness_) {
             finishMeasurement(ok);
+            startNextExport();
             return;
         }
-        if (!closing_) {
-            statusBar()->showMessage(ok ? tr("Exported %1").arg(QDir::toNativeSeparators(exporting_))
-                                        : tr("Export failed"), 6000);
-            if (!ok) {
-                const auto details = backendError(exportJob_);
-                operationFinished();
-                QMessageBox::warning(this, tr("Could not export"), details);
-                return;
-            }
+        if (!activeExport_) {
+            operationFinished();
+            return;
         }
+        auto job = std::move(*activeExport_);
+        activeExport_.reset();
+        if (ok && job.fromMcp) {
+            const auto details = QJsonDocument::fromJson(exportJob_.readAllStandardOutput()).object();
+            for (auto field = details.constBegin(); field != details.constEnd(); ++field)
+                job.report.insert(field.key(), field.value());
+        }
+        job.report.insert("status", ok ? "done" : "failed");
+        const auto error = ok ? QString{} : backendError(exportJob_);
+        if (!ok) job.report.insert("error", error);
+        exportHistory_.prepend(job.report);
+        if (exportHistory_.size() > 32) exportHistory_.removeLast();
+        if (job.waitReply) {
+            if (ok) job.waitReply({{"result", job.report}});
+            else job.waitReply({{"error", error}});
+        }
+        if (!closing_) {
+            statusBar()->showMessage(ok ? tr("Exported %1").arg(QDir::toNativeSeparators(job.report.value("file").toString()))
+                                        : tr("Export failed"), 6000);
+        }
+        startNextExport();
         operationFinished();
+        if (!closing_ && !ok && !job.fromMcp) QMessageBox::warning(this, tr("Could not export"), error);
     }
-
 
     void updateStereoMeter() {
         const auto index = player_.position() / meterIntervalMs_;
@@ -4855,7 +5019,7 @@ private:
 
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
-            || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning
+            || exportJob_.state() != QProcess::NotRunning || !exportQueue_.empty() || playbackJob_.state() != QProcess::NotRunning
             || mcpPreviewJob_.state() != QProcess::NotRunning || mediaIndexJob_.state() != QProcess::NotRunning
             || folderScanJob_.state() != QProcess::NotRunning || mcpAnalysisJob_.state() != QProcess::NotRunning;
     }
@@ -4963,7 +5127,7 @@ private:
         addVideoTrack_->setEnabled(saveAsAction_->isEnabled());
         addAudioTrack_->setEnabled(saveAsAction_->isEnabled());
         exportButton_->setEnabled(openButton_->isEnabled() && frames_ > 0
-                                 && exportJob_.state() == QProcess::NotRunning);
+                                 && exportJob_.state() == QProcess::NotRunning && exportQueue_.empty());
         rangeButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
         clearRange_->setEnabled(in_ >= 0 || out_ >= 0);
         rangeVideo_->setEnabled(hasRange());
@@ -4996,7 +5160,16 @@ private:
     QString opening_;
     QTemporaryDir workspace_;
     quint64 revisionNumber_ = 0;
-    QString exporting_;
+    struct QueuedExport {
+        QJsonObject report;
+        QStringList arguments;
+        bool fromMcp;
+        LocalMcpEndpoint::Reply waitReply;
+    };
+    quint64 exportSerial_ = 0;
+    std::optional<QueuedExport> activeExport_;
+    std::deque<QueuedExport> exportQueue_;
+    QJsonArray exportHistory_;
     QString exportShape_ = "original";
     int exportSize_ = 0;
     QPointF exportCenter_{0.5, 0.5};
