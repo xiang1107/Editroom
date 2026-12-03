@@ -257,6 +257,7 @@ struct ProjectView {
     QString focusClip;
     QJsonArray addedClips;
     QJsonArray importedMedia;
+    QJsonObject markerChange;
     bool unchangedImport = false;
     int folderCount = 0;
     int skippedImport = 0;
@@ -282,6 +283,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     ProjectView project;
     project.frames = root.value("frames").toInt();
     project.importedMedia = root.value("importedMedia").toArray();
+    project.markerChange = root.value("markerChange").toObject();
     project.width = root.value("width").toInt();
     project.height = root.value("height").toInt();
     project.frameRate = root.value("fps").toString();
@@ -2017,6 +2019,21 @@ private:
         reply({{"result", QJsonObject{{"asset_id", id}, {"notes", bounded}, {"revision", mcpRevision()}}}});
     }
 
+    void editMcpMarkers(const QJsonObject &arguments, bool deleting, const LocalMcpEndpoint::Reply &reply) {
+        auto settings = arguments;
+        const auto revision = settings.take("revision");
+        if (!revision.isUndefined() && revision.toString() != mcpRevision()) {
+            reply({{"error", tr("The project changed. Inspect the current revision before editing markers.")}});
+            return;
+        }
+        const auto json = QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact));
+        mcpLoadReply_ = reply;
+        if (!applyTimelineEdit({deleting ? "--delete-markers" : "--set-marker", json})) {
+            mcpLoadReply_ = {};
+            reply({{"error", tr("Could not start editing timeline markers.")}});
+        }
+    }
+
     void setMcpRange(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         const auto start = arguments.value("in");
         const auto end = arguments.value("out");
@@ -2284,6 +2301,8 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "set_marker" || tool == "delete_markers") {
+            editMcpMarkers(arguments, tool == "delete_markers", reply);
         } else if (tool == "set_in_out") {
             setMcpRange(arguments, reply);
         } else if (tool == "save_project") {
@@ -4625,6 +4644,8 @@ private:
         if (agentReply) {
             auto result = mcpPosition();
             if (!project.addedClips.isEmpty()) result.insert("added", project.addedClips);
+            for (auto field = project.markerChange.constBegin(); field != project.markerChange.constEnd(); ++field)
+                result.insert(field.key(), field.value());
             if (loadMode_ == LoadMode::Import || loadMode_ == LoadMode::RefreshMedia) {
                 result.insert("imported", project.importedMedia);
                 result.insert("failed", project.skippedImport);

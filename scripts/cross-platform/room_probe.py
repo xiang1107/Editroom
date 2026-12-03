@@ -1789,6 +1789,65 @@ def marker_copy(room, destination, *, add=None, edit=None, remove=None):
     return write_project_copy(saved, room, destination)
 
 
+def timeline_marker_request(room, destination, request, delete=False):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    markers = project.get("markers") or []
+    if not isinstance(request, dict):
+        raise ValueError("Give marker settings as an object")
+    if delete:
+        all_markers = request.get("all", False)
+        identifiers = request.get("marker_ids", [])
+        if type(all_markers) is not bool or not isinstance(identifiers, list):
+            raise ValueError("Give marker_ids or all: true")
+        if not all_markers and (not identifiers or not all(isinstance(value, str) and value.strip() for value in identifiers)):
+            raise ValueError("Give one or more marker IDs")
+        wanted = {value.lower() for value in identifiers if isinstance(value, str)}
+        remaining = [] if all_markers else [marker for marker in markers if marker["id"].lower() not in wanted]
+        if len(remaining) == len(markers):
+            raise ValueError("No matching markers are in the project")
+        changes = {"removed": len(markers) - len(remaining), "remaining": len(remaining)}
+        markers = remaining
+    else:
+        identifier = request.get("marker_id")
+        label = request.get("name")
+        tint = request.get("color")
+        time = request.get("time")
+        if ("marker_id" in request and (not isinstance(identifier, str) or not identifier.strip())
+                or "name" in request and not isinstance(label, str)
+                or "color" in request and tint not in MARKER_TINTS):
+            raise ValueError("Choose a marker ID, name and color")
+        if "time" in request:
+            if type(time) not in (int, float) or not math.isfinite(time) or time < 0:
+                raise ValueError("Choose a nonnegative marker time")
+            timeline = load_timeline(room, saved)
+            fps = Fraction(timeline["fps"])
+            position = frame(time, fps)
+            if position > timeline["frames"]:
+                raise ValueError("Place the marker within the timeline")
+            time = float(position / fps)
+        if identifier is not None:
+            marker = next((item for item in markers if item["id"].lower() == identifier.lower()), None)
+            if marker is None:
+                raise ValueError("The marker is no longer in the project")
+        else:
+            if time is None:
+                raise ValueError("Give a time for the new marker")
+            marker = dict(id=new_id(), time=time, name=f"Marker {len(markers) + 1}", tint="yellow")
+            markers.append(marker)
+        for key, value in (("time", time), ("name", label), ("tint", tint)):
+            if value is not None:
+                marker[key] = value
+        changes = dict(id=marker["id"], time=marker["time"], name=marker.get("name", ""), color=marker.get("tint", "yellow"))
+
+    if markers:
+        project["markers"] = markers
+    else:
+        project.pop("markers", None)
+    return dict(write_project_copy(saved, room, destination), markerChange=changes)
+
+
 def align_music_cuts(project, track_id, reference, beats, fps):
     track = next((entry for entry in project["videoTracks"] if entry["id"].lower() == track_id.lower()), None)
     if track is None or track.get("locked") or track.get("hidden"):
@@ -6319,6 +6378,8 @@ def main():
                        help="Change a marker's frame, name or color")
     edits.add_argument("--remove-marker", metavar="MARKER", help="Remove one marker")
     edits.add_argument("--clear-markers", action="store_true", help="Remove all markers")
+    edits.add_argument("--set-marker", metavar="JSON", help="Add or update a named, timed timeline marker")
+    edits.add_argument("--delete-markers", metavar="JSON", help="Remove specified markers as one edit")
     edits.add_argument("--paste-clips", nargs=4, metavar=("FRAME", "SOURCE_ROOM", "CLIP", "SAME_OR_OTHER"),
                        help="Paste a clip and its links from the source project snapshot")
     edits.add_argument("--reverse-clip", action="store_true", help="Reverse the selected clip and its unlocked links")
@@ -6424,7 +6485,8 @@ def main():
         operation = "source-color"
     if args.sequence_color is not None:
         operation = "sequence-color"
-    if args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers:
+    if (args.add_marker is not None or args.edit_marker or args.remove_marker or args.clear_markers
+            or args.set_marker is not None or args.delete_markers is not None):
         operation = "marker"
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
         operation = "music-beats"
@@ -6689,6 +6751,10 @@ def main():
             timeline = magic_plan_copy(room, args.apply_magic_plan.resolve(), args.save_copy.resolve())
         elif operation == "source-color":
             timeline = source_color_copy(room, args.save_copy.resolve(), args.selected_clip, args.source_color)
+        elif args.set_marker is not None or args.delete_markers is not None:
+            deleting = args.delete_markers is not None
+            request = json.loads(args.delete_markers if deleting else args.set_marker)
+            timeline = timeline_marker_request(room, args.save_copy.resolve(), request, delete=deleting)
         elif operation == "marker":
             timeline = marker_copy(room, args.save_copy.resolve(), add=args.add_marker,
                                    edit=args.edit_marker, remove=args.remove_marker)
