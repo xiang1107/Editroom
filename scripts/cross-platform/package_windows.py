@@ -91,6 +91,12 @@ def verify(bundle, directory):
     test_scripts = directory / "test scripts"
     copy(HERE / "smoke_test.py", test_scripts / "smoke_test.py")
     copy(bin_dir / "room_probe.py", test_scripts / "room_probe.py")
+    render_probe = HERE / "windows_render_probe.py"
+    if render_probe.is_file():
+        print("Checking packaged render entry points", flush=True)
+        copy(render_probe, test_scripts / render_probe.name)
+        subprocess.run([str(bin_dir / "python.exe"), "-B", str(test_scripts / render_probe.name),
+                        str(bin_dir), str(directory)], cwd=directory, env=environment, check=True, timeout=100)
     subprocess.run([str(bin_dir / "python.exe"), "-s", "-B", str(test_scripts / "smoke_test.py"),
                     str(directory / "media tests"),
                     "--melt", str(bin_dir / "melt.exe"), "--ffmpeg", str(bin_dir / "ffmpeg.exe"),
