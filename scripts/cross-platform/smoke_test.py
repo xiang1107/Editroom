@@ -3494,6 +3494,68 @@ def verify_import(room, tool, probe, melt):
     verify_pixel(15, pixel)
 
 
+def verify_linked_folder_import(room, ffprobe):
+    fixture = room.parent / "media & clips"
+    project_dir = room.with_name("portable linked library")
+    project_dir.mkdir()
+    original = project_dir / "original.room"
+    original.write_bytes(room.with_name("new project.room").read_bytes())
+    sources = project_dir / "media folder"
+    subfolder = sources / "nested"
+    subfolder.mkdir(parents=True)
+    (subfolder / "visible.wav").write_bytes((fixture / "high.wav").read_bytes())
+    video = sources / "video.mp4"
+    video.write_bytes((fixture / "red with audio.mp4").read_bytes())
+    (sources / ".hidden.wav").write_bytes((fixture / "low.wav").read_bytes())
+    omitted = subfolder / "user omitted.wav"
+    omitted.write_bytes((fixture / "low.wav").read_bytes())
+    (sources / "corrupt.mp4").write_bytes(b"not media")
+    (sources / "notes.txt").write_text("not media", encoding="utf-8")
+    bundle = sources / "Other app.photoslibrary"
+    bundle.mkdir()
+    (bundle / "unlisted.wav").write_bytes((fixture / "low.wav").read_bytes())
+    saved = json.loads(original.read_text(encoding="utf-8"))
+    saved["project"]["hiddenMedia"] = [str(omitted)]
+    original.write_text(json.dumps(saved), encoding="utf-8")
+    before = original.read_bytes()
+
+    output = project_dir / "linked.room"
+    command = [sys.executable, str(PROBE), str(original), "--ffprobe", ffprobe]
+    linked = json.loads(subprocess.check_output([*command, "--link-media-folder", str(sources),
+                                                 "--save-copy", str(output)]))
+    project = json.loads(output.read_text(encoding="utf-8"))["project"]
+    require(linked["folderCount"] == 1 and linked["frames"] == 0 and linked["skippedImport"] == 1
+            and len(project["assets"]) == 2 and project["folders"][0]["relativePath"] == "media folder",
+            "Linking changed the timeline or indexed skipped files")
+    require({asset["name"] for asset in project["assets"]} == {"video", "visible"}
+            and original.read_bytes() == before, "The linked library included a hidden file or touched the original")
+    current = project_dir / "placed.room"
+    chosen = next(asset for asset in project["assets"] if asset["kind"] == "video")
+    subprocess.run([sys.executable, str(PROBE), str(output), "--place-source",
+                    json.dumps({"asset_id": chosen["id"], "duration": 1}),
+                    "--save-copy", str(current)], check=True, stdout=subprocess.DEVNULL)
+
+    relocated = project_dir.with_name("relocated linked library")
+    project_dir.rename(relocated)
+    live = relocated / "media folder"
+    (live / "video.mp4").unlink()
+    (live / "nested" / "visible.wav").unlink()
+    (live / "nested" / "newly added.wav").write_bytes((fixture / "high.wav").read_bytes())
+    finish = relocated / "refreshed.room"
+    report = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(relocated / "placed.room"),
+        "--ffprobe", ffprobe, "--refresh-media-folders", "--save-copy", str(finish)]))
+    current_project = json.loads(finish.read_text(encoding="utf-8"))["project"]
+    require({asset["name"] for asset in current_project["assets"]} == {"video", "newly added"}
+            and all(clip["assetID"] == chosen["id"] for clip in current_project["clips"])
+            and len(report["offlineClips"]) == 2 and report["frames"] == 30,
+            "Refreshing did not preserve used offline clips or update the moved folder")
+    repeated = relocated / "no folder changes.room"
+    no_changes = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(finish), "--ffprobe", ffprobe,
+            "--refresh-media-folders", "--save-copy", str(repeated)]))
+    require(no_changes["unchangedImport"] and current_project["folders"][0]["relativePath"] == "media folder",
+            "An unchanged folder produced a new library result")
+
+
 def verify_library_import(room, ffprobe):
     source = room.with_name("new project.room")
     before = source.read_bytes()
@@ -4453,6 +4515,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_linked_folder_import(room, probe)
+            print("PASS: recursive linked library refresh, hidden files, relocation and used offline sources")
             verify_library_import(room, probe)
             print("PASS: library-only import, repeated files and rollback of invalid imports")
             verify_source_range_placement(room, tool, melt)

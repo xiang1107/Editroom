@@ -8,6 +8,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 import json
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -1537,6 +1538,7 @@ def load_timeline(room, saved=None):
     return dict(width=width, height=height, fps=str(fps), hdr=hdr, frames=length, tracks=active_tracks, markers=markers,
                 composite=composite, captions=captions, captionSegments=segments, captionTexts=caption_texts,
                 displayTracks=list(display_tracks.values()), mediaAssets=list(library.values()),
+                folderCount=len(project.get("folders") or ()),
                 offlineClips=offline_clips, **points)
 
 
@@ -4041,10 +4043,7 @@ def place_media_copy(room, destination, placement):
     return dict(result, focusFrame=first, focusClip=clips[0]["id"], addedClips=added)
 
 
-def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False, library_only=False):
-    validate_copy_path(destination)
-    saved = read_room(room)
-    project = saved["project"]
+def collect_imported_assets(room, project, files, ffprobe, *, library_only=False, skip_unreadable=False):
     ffprobe = find_tool(ffprobe)
     known_assets = {}
     for asset in project["assets"]:
@@ -4052,21 +4051,104 @@ def append_media_copy(room, destination, files, ffprobe, *, match_first_video=Fa
         if location is not None:
             known_assets.setdefault(location, asset)
 
-    imported = []
+    imported, unreadable = [], []
     for source in files:
         source = source.resolve()
-        if not source.is_file():
-            raise ValueError(f"Media file does not exist: {source}")
-        asset = known_assets.get(source)
-        if library_only and asset is not None:
+        try:
+            if not source.is_file():
+                raise ValueError(f"Media file does not exist: {source}")
+            asset = known_assets.get(source)
+            if library_only and asset is not None:
+                continue
+            metadata = probe_source(ffprobe, source)
+        except (OSError, ValueError):
+            if not skip_unreadable:
+                raise
+            unreadable.append(source)
             continue
-        metadata = probe_source(ffprobe, source)
         if asset is None:
             asset = known_assets[source] = metadata
             project["assets"].append(asset)
         if (asset["kind"], asset["hasAudio"]) != (metadata["kind"], metadata["hasAudio"]):
             raise ValueError(f"Media streams have changed since the project imported: {source}")
         imported.append((source, asset, metadata))
+    return imported, unreadable
+
+
+FOLDER_MEDIA_EXTENSIONS = {".mkv", ".webm", ".avi", ".flv", ".wmv", ".mts", ".m2ts", ".ts", ".mxf", ".ogv",
+                           ".ogg", ".opus", ".flac", ".3gp", ".mpg", ".mpeg", ".vob", ".f4v", ".m4a", ".aiff",
+                           ".heic", ".heif", ".tif", ".tiff"}
+FOLDER_PACKAGE_EXTENSIONS = {".app", ".photoslibrary", ".photolibrary", ".fcpbundle", ".imovielibrary"}
+
+
+def folder_media_paths(root, hidden):
+    def available(entry):
+        if entry.name.startswith(".") or entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+            return False
+        try:
+            attributes = getattr(entry.stat(), "st_file_attributes", 0)
+        except OSError:
+            return False
+        return not attributes & stat.FILE_ATTRIBUTE_HIDDEN and not any(entry.is_relative_to(path) for path in hidden)
+
+    for directory, subfolders, files in os.walk(root):
+        parent = Path(directory)
+        subfolders[:] = sorted((name for name in subfolders
+                                if Path(name).suffix.lower() not in FOLDER_PACKAGE_EXTENSIONS
+                                and available(parent / name)), key=str.casefold)
+        for name in sorted(files, key=str.casefold):
+            source = parent / name
+            media_type = mimetypes.guess_type(name, strict=False)[0] or ""
+            supported = (source.suffix.lower() in FOLDER_MEDIA_EXTENSIONS
+                         or media_type.startswith(("audio/", "video/", "image/")))
+            if supported and available(source) and source.is_file():
+                yield source
+
+
+def linked_folder_import_copy(room, destination, selected_folders, ffprobe):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    rebase_media(project, room.parent, room.parent)
+    folders = list(project.get("folders") or ())
+    before = tuple(folders)
+    for selected in selected_folders:
+        folder = selected.resolve()
+        if not folder.is_dir():
+            raise ValueError(f"Could not find the media folder: {selected}")
+        if any(folder.is_relative_to(Path(entry["path"])) for entry in folders):
+            continue
+        folders = [entry for entry in folders if not Path(entry["path"]).is_relative_to(folder)]
+        folders.append(dict(id=new_id(), path=str(folder)))
+    if folders:
+        project["folders"] = folders
+
+    roots = [Path(entry["path"]) for entry in folders if Path(entry["path"]).is_dir()]
+    hidden = [Path(value) for value in project.get("hiddenMedia") or ()]
+    used = {(clip.get("assetID") or "").lower() for clip in project["clips"]}
+    used.update((clip.get("reversedFrom", {}).get("assetID") or "").lower()
+                for clip in project["clips"] if clip.get("reversedFrom"))
+    missing = [asset for asset in project["assets"] if asset["id"].lower() not in used
+               and media_location(asset, room.parent) is None
+               and any(Path(asset["path"]).is_relative_to(root) for root in roots)]
+    if missing:
+        missing_ids = {asset["id"] for asset in missing}
+        project["assets"] = [asset for asset in project["assets"] if asset["id"] not in missing_ids]
+
+    files = (file for root in roots for file in folder_media_paths(root, hidden))
+    imported, unreadable = collect_imported_assets(room, project, files, ffprobe, library_only=True,
+                                                  skip_unreadable=True)
+    result = write_project_copy(saved, room, destination)
+    return dict(result, unchangedImport=not (tuple(folders) != before or imported or missing),
+                skippedImport=len(unreadable))
+
+
+
+def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False, library_only=False):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    imported, _unreadable = collect_imported_assets(room, project, files, ffprobe, library_only=library_only)
 
     if library_only:
         return dict(write_project_copy(saved, room, destination), unchangedImport=not imported)
@@ -5647,6 +5729,9 @@ def main():
     parser.add_argument("--report-document-hash", action="store_true", help=argparse.SUPPRESS)
     edits.add_argument("--relink-media", nargs=2, metavar=("ASSET", "FILE"),
                        help="Relink an existing media asset to a local file")
+    edits.add_argument("--link-media-folder", type=Path, action="append", metavar="DIRECTORY",
+                       help="Link a recursive media folder and add its sources to the library")
+    edits.add_argument("--refresh-media-folders", action="store_true", help="Refresh linked library folders")
     edits.add_argument("--import-media", type=Path, action="append", metavar="FILE",
                        help="Add a media file to the library without placing a timeline clip")
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
@@ -5817,7 +5902,7 @@ def main():
         operation = "marker"
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
         operation = "music-beats"
-    if args.append_media or args.import_media:
+    if args.append_media or args.import_media or args.link_media_folder or args.refresh_media_folders:
         operation = "append"
     if args.track_setting or args.track_duck or args.add_track or args.remove_track:
         operation = "track"
@@ -5949,6 +6034,8 @@ def main():
                                        report_hash=args.report_document_hash or args.replace_project is not None)
         elif args.workspace_copy is not None:
             timeline = working_copy(room, args.workspace_copy.resolve())
+        elif args.link_media_folder or args.refresh_media_folders:
+            timeline = linked_folder_import_copy(room, args.save_copy.resolve(), args.link_media_folder or (), args.ffprobe)
         elif args.append_media or args.import_media:
             timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media or args.import_media,
                                          args.ffprobe, match_first_video=args.match_first_video,

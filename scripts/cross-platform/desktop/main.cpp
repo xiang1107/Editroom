@@ -248,6 +248,8 @@ struct ProjectView {
     QString focusClip;
     QJsonArray addedClips;
     bool unchangedImport = false;
+    int folderCount = 0;
+    int skippedImport = 0;
     QJsonObject sequenceSuggestion;
     std::optional<bool> captionsVisible;
     QJsonObject captionStyle;
@@ -283,6 +285,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.focusClip = root.value("focusClip").toString();
     project.addedClips = root.value("addedClips").toArray();
     project.unchangedImport = root.value("unchangedImport").toBool();
+    project.folderCount = root.value("folderCount").toInt();
+    project.skippedImport = root.value("skippedImport").toInt();
     project.sequenceSuggestion = root.value("sequenceSuggestion").toObject();
     if (root.value("captions").isObject()) {
         const auto captions = root.value("captions").toObject();
@@ -363,7 +367,7 @@ QString backendError(QProcess &process) {
     return lines.constLast();
 }
 
-enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Relink, Undo, Redo };
+enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Relink, RefreshMedia, Undo, Redo };
 enum MediaItemRole { FirstFrameRole = Qt::UserRole, AssetIdRole, AssetPathRole, AssetOfflineRole,
                      AssetKindRole, AssetDurationRole };
 
@@ -826,6 +830,12 @@ private:
         importLibraryAction_ = mediaMenu->addAction(tr("Import files to library..."), this,
                                                     [this] { chooseImport(true); });
         importLibraryAction_->setObjectName("importToLibrary");
+        linkFolderAction_ = mediaMenu->addAction(tr("Link media folder..."), this, [this] { chooseLinkedFolder(); });
+        linkFolderAction_->setObjectName("linkMediaFolder");
+        refreshFoldersAction_ = mediaMenu->addAction(tr("Refresh linked folders"), this, [this] {
+            importLinkedFolders({"--refresh-media-folders"});
+        });
+        refreshFoldersAction_->setObjectName("refreshMediaFolders");
         placeSourceAction_ = mediaMenu->addAction(tr("Place source range..."), this,
                                                   [this] {
             if (const auto *item = mediaList_->currentItem())
@@ -1174,6 +1184,7 @@ private:
         if (files.isEmpty()) return;
         pendingImport_ = files;
         libraryImport_ = libraryOnly;
+        folderImport_ = false;
         if (!startImport(false)) pendingImport_.clear();
     }
 
@@ -1186,6 +1197,25 @@ private:
         for (const auto &file : pendingImport_) arguments << (libraryImport_ ? "--import-media" : "--append-media") << file;
         loadProject(LoadMode::Import, target, libraryImport_ ? position_ : frames_, arguments);
         return true;
+    }
+
+    void chooseLinkedFolder() {
+        if (!importButton_->isEnabled()) return;
+        const auto folder = QFileDialog::getExistingDirectory(this, tr("Link media folder"),
+                                                               QFileInfo(document_).absolutePath());
+        if (!folder.isEmpty()) importLinkedFolders({"--link-media-folder", folder});
+    }
+
+    void importLinkedFolders(const QStringList &options) {
+        if (!importButton_->isEnabled()) return;
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) return;
+        pendingImport_.clear();
+        folderImport_ = true;
+        statusBar()->showMessage(tr("Scanning linked media folders..."));
+        QStringList arguments{room_, "--save-copy", target, "--ffprobe", ffprobe_};
+        arguments << options;
+        loadProject(LoadMode::Import, target, position_, arguments);
     }
 
     bool offerSequenceMatch(const QJsonObject &suggestion) {
@@ -3630,6 +3660,7 @@ private:
         }
         case LoadMode::Save:
         case LoadMode::SaveAs:
+        case LoadMode::RefreshMedia:
             return previous_;
         }
         return {};
@@ -3644,6 +3675,7 @@ private:
         case LoadMode::Edit: return tr("Could not save project edit");
         case LoadMode::Import: return tr("Could not import media");
         case LoadMode::Relink: return tr("Could not relink media");
+        case LoadMode::RefreshMedia: return tr("Could not refresh media");
         case LoadMode::Undo: return tr("Could not undo edit");
         case LoadMode::Redo: return tr("Could not redo edit");
         }
@@ -3657,7 +3689,8 @@ private:
         case LoadMode::Save:
         case LoadMode::SaveAs: return tr("Saved %1").arg(name);
         case LoadMode::Edit: return tr("Edit applied");
-        case LoadMode::Import: return tr("Media imported");
+        case LoadMode::Import: return folderImport_ ? tr("Linked media folders refreshed") : tr("Media imported");
+        case LoadMode::RefreshMedia: return tr("Linked media folders refreshed");
         case LoadMode::Relink: return tr("Media relinked");
         case LoadMode::Undo: return tr("Undid edit");
         case LoadMode::Redo: return tr("Redid edit");
@@ -3707,9 +3740,13 @@ private:
             if (project.unchangedImport) {
                 pendingImport_.clear();
                 QFile::remove(opening_);
-                statusBar()->showMessage(tr("These files are already in the media library."), 4000);
-                operationFinished();
-                return;
+                if (folderImport_) {
+                    loadMode_ = LoadMode::RefreshMedia;
+                } else {
+                    statusBar()->showMessage(tr("These files are already in the media library."), 4000);
+                    operationFinished();
+                    return;
+                }
             }
             if (!project.sequenceSuggestion.isEmpty() && offerSequenceMatch(project.sequenceSuggestion)) {
                 const auto unused = opening_;
@@ -3724,8 +3761,9 @@ private:
         if (opening) ++documentSerial_;
         const auto revision = applyRevision(project);
         room_ = revision.filename;
-        ++mcpRevisionNumber_;
+        if (loadMode_ != LoadMode::RefreshMedia) ++mcpRevisionNumber_;
         frames_ = project.frames;
+        folderCount_ = project.folderCount;
         captionsVisible_ = project.captionsVisible;
         captionStyle_ = project.captionStyle;
         captionCues_ = project.captionCues;
@@ -3778,7 +3816,9 @@ private:
             preview_->showFrame({}, tr("The timeline is empty"));
         }
         const auto name = QFileInfo(document_).fileName();
-        statusBar()->showMessage(projectStatus(name), 4000);
+        if (project.skippedImport)
+            statusBar()->showMessage(tr("Skipped %n unreadable media file(s).", nullptr, project.skippedImport), 5000);
+        else statusBar()->showMessage(projectStatus(name), 4000);
         operationFinished();
         if (agentReply) {
             auto result = mcpPosition();
@@ -4180,6 +4220,8 @@ private:
         playButton_->setText(playingVideo_ ? tr("Pause") : playbackWanted_ ? tr("Cancel") : tr("Play"));
         importButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         importLibraryAction_->setEnabled(importButton_->isEnabled());
+        linkFolderAction_->setEnabled(importButton_->isEnabled());
+        refreshFoldersAction_->setEnabled(importButton_->isEnabled() && folderCount_ > 0);
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
@@ -4277,6 +4319,7 @@ private:
     QString pendingDocument_;
     QStringList pendingImport_;
     bool libraryImport_ = false;
+    bool folderImport_ = false;
     QString opening_;
     QTemporaryDir workspace_;
     quint64 revisionNumber_ = 0;
@@ -4322,6 +4365,7 @@ private:
     int openingFrame_ = 0;
     int position_ = 0;
     int frames_ = 0;
+    int folderCount_ = 0;
     double fps_ = 0;
     QSize frameSize_;
     QString frameRate_;
@@ -4366,6 +4410,8 @@ private:
     QAction *findSceneAction_;
     QAction *placeSourceAction_;
     QAction *importLibraryAction_;
+    QAction *linkFolderAction_;
+    QAction *refreshFoldersAction_;
     QAction *describeEditAction_;
     QAction *magicPlanAction_;
     QAction *enableMcpAction_;
