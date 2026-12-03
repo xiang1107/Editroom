@@ -2330,6 +2330,9 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "set_speed_ramp") {
+            const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+            applyMcpClipEdit({"--set-speed-ramp", json}, arguments, reply);
         } else if (tool == "set_grade") {
             applyMcpJsonEdit("--set-grades", arguments, reply);
         } else if (tool == "reverse_clip") {

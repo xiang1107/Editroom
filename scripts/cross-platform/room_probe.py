@@ -2439,7 +2439,38 @@ def speed_ramp_copy(room, destination, selected_clip, value):
     return retime_copy(room, destination, selected_clip, {"ramp": effect})
 
 
-def retime_copy(room, destination, selected_clip, settings):
+def source_ramp_settings(clip, request):
+    remove = request.get("remove", False)
+    if type(remove) is not bool:
+        raise ValueError("Choose whether to remove the ramp")
+    if remove:
+        return {"ramp": None}, None
+    names = ("speed", "from", "to", "ease", "around")
+    if any(type(request[key]) not in (int, float) or not math.isfinite(request[key])
+           for key in names if key in request):
+        raise ValueError("Ramp speeds, positions and ease must be finite numbers")
+    if "speed" not in request or not ({"from", "to"} & request.keys()):
+        raise ValueError("Give a speed and at least one source time, or remove the ramp")
+    first = float(clip["sourceStart"])
+    last = float(clip_source_after(clip, Fraction(str(clip["duration"]))))
+    length = max(1e-6, last - first)
+    ease = max(0.04, request.get("ease", 0.4))
+    start = min(last, max(first, request.get("from", first)))
+    end = min(last, max(start, request.get("to", last)))
+    in_start, in_end = 0.0, 0.0
+    out_start, out_end = 1.0, 1.0
+    if start > first + 0.001:
+        in_start, in_end = (max(first, start - ease) - first) / length, (start - first) / length
+    if end < last - 0.001:
+        out_start, out_end = (end - first) / length, (min(last, end + ease) - first) / length
+    if in_end - in_start < 0.001 and out_end - out_start < 0.001:
+        raise ValueError(f"Choose a ramp inside the clip's source span ({first:.2f} to {last:.2f} seconds)")
+    around = min(100, max(0.05, request.get("around", 1)))
+    speed = min(100, max(0.05, request["speed"]))
+    return {"speed": speed, "ramp": {"startSpeed": around, "endSpeed": around}}, (in_start, in_end, out_start, out_end)
+
+
+def retime_copy(room, destination, selected_clip, settings=None, *, ramp_request=None):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -2448,6 +2479,9 @@ def retime_copy(room, destination, selected_clip, settings):
     edit_ids = {clip["id"] for clip in group if plays_source(clip)}
     if selected["id"] not in edit_ids:
         raise ValueError("Select a moving video or audio clip")
+    points = None
+    if ramp_request is not None:
+        settings, points = source_ramp_settings(selected, ramp_request)
     fps = Fraction(load_timeline(room, saved)["fps"])
     affected = {clip["trackID"].lower() for clip in group if clip["id"] in edit_ids}
     for track in affected:
@@ -2459,14 +2493,17 @@ def retime_copy(room, destination, selected_clip, settings):
             if clip["id"] in edit_ids:
                 start += offset
                 updates = dict(settings)
-                if updates.get("ramp") is not None:
+                source = Fraction(str(clip["sourceStart"]))
+                last = clip_source_after(clip, duration)
+                if points is not None:
+                    marks = (float(source) + point * float(last - source) for point in points)
+                    updates["ramp"] = dict(updates["ramp"], **dict(zip(SpeedRamp.fields, marks)))
+                elif updates.get("ramp") is not None:
                     shift = float(clip["sourceStart"]) - float(selected["sourceStart"])
                     updates["ramp"] = dict(updates["ramp"])
                     for key in SpeedRamp.fields:
                         updates["ramp"][key] = float(updates["ramp"][key]) + shift
                 if any(clip.get(key) != value for key, value in updates.items()):
-                    source = Fraction(str(clip["sourceStart"]))
-                    last = clip_source_after(clip, duration)
                     clip.update(updates)
                     speed = playback_rate(clip.get("speed"))
                     ramp = clip_ramp(clip, speed)
@@ -2482,7 +2519,8 @@ def retime_copy(room, destination, selected_clip, settings):
             start = max(start, previous_end)
             clip["start"] = float(start)
             previous_end = start + duration
-    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"])
+    return dict(write_project_copy(saved, room, destination), focusClip=selected["id"],
+                editResult={"clips": [clip for clip in group if clip["id"] in edit_ids]})
 
 
 def reverse_copy(room, destination, selected_clip):
@@ -6425,6 +6463,7 @@ def main():
     edits.add_argument("--caption-style", metavar="JSON", help="Change the caption track style")
     edits.add_argument("--captions-visible", choices=("true", "false"), help="Set caption track visibility")
     edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
+    edits.add_argument("--set-speed-ramp", metavar="JSON", help="Set ramp speeds and transitions by source time")
     edits.add_argument("--clip-drop-shadow", metavar="JSON", help="Set a visual clip shadow")
     edits.add_argument("--clip-mask", metavar="JSON", help="Set a rounded or rotated clip mask")
     edits.add_argument("--clip-green-screen", metavar="JSON", help="Set green or blue screen keying on a clip")
@@ -6611,7 +6650,7 @@ def main():
         operation = "caption-style"
     if args.captions_visible is not None:
         operation = "captions-visible"
-    if args.speed_ramp is not None:
+    if args.speed_ramp is not None or args.set_speed_ramp is not None:
         operation = "speed-ramp"
     if args.clip_drop_shadow is not None:
         operation = "clip-drop-shadow"
@@ -6873,6 +6912,11 @@ def main():
             timeline = reverse_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif operation == "speed":
             timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed)
+        elif args.set_speed_ramp is not None:
+            request = json.loads(args.set_speed_ramp)
+            if not isinstance(request, dict):
+                raise ValueError("Give ramp settings as an object")
+            timeline = retime_copy(room, args.save_copy.resolve(), args.selected_clip, ramp_request=request)
         elif operation == "speed-ramp":
             timeline = speed_ramp_copy(room, args.save_copy.resolve(), args.selected_clip, args.speed_ramp)
         elif operation == "attach-transcript":

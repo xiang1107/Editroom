@@ -1849,6 +1849,13 @@ def verify_speed_ramp(room, invocation, tool, melt=None):
     require(all(clip["ramp"] == values and clip["duration"] == clips[0]["duration"] for clip in clips)
             and 48 <= plan["frames"] <= 61 and plan["focusClip"] == picture["id"],
             "Applying the ramp failed to retime linked audio and video together")
+    _, timed_plan, timed = edit(original, "ramp-source-seconds", "--set-speed-ramp",
+                               json.dumps({"from": 0.55, "to": 1.05, "speed": 2, "around": 1, "ease": 0.2}))
+    points = {"inFrom": 0.35, "inTo": 0.55, "outFrom": 1.05, "outTo": 1.25, "startSpeed": 1, "endSpeed": 1}
+    require(timed_plan["editResult"]["clips"] == timed and all(clip["speed"] == 2 and
+            all(abs(clip["ramp"][key] - value) < 1e-9 for key, value in points.items()) for clip in timed),
+            "Source-time ramp did not compute the requested marks for linked clips")
+
     split, _, pieces = edit(ramped, "ramp-split", "--split-frame", "23")
     right = [clip for clip in pieces if clip["start"] > 0]
     require(len(right) == 2 and all(0.3 < clip["sourceStart"] < 0.5 and clip["ramp"] == values for clip in right)
