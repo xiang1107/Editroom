@@ -94,6 +94,8 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("duplicate_clip", "Copy a clip and its linked clips after the selection or at an explicit timeline time.",
+         {"clip_id": CLIP, "start": SECONDS, "revision": REVISION}, ("clip_id",)),
     tool("detach_audio", "Unlink a video and its sound so they can be edited separately.",
          {"clip_id": CLIP, "revision": REVISION}, ("clip_id",)),
     tool("reverse_clip", "Toggle playback direction for a source clip and its linked sound.",

@@ -2529,17 +2529,23 @@ def freeze_copy(room, destination, selected_clip, position, seconds):
     return dict(write_project_copy(saved, room, destination), focusClip=frozen["id"], focusFrame=position)
 
 
-def duplicate_copy(room, destination, selected_clip):
+def duplicate_copy(room, destination, selected_clip, start=None):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
     originals = selected_group(project, selected_clip)
     first = min(Fraction(str(clip["start"])) for clip in originals)
     last = max(Fraction(str(clip["start"])) + Fraction(str(clip["duration"])) for clip in originals)
-    copies = placed_clips(originals, last - first)
+    at = last
+    if start is not None:
+        if not math.isfinite(start) or start < 0:
+            raise ValueError("Choose a nonnegative time for the copy")
+        fps = Fraction(str(project["fps"])).limit_denominator(1001)
+        at = frame(start, fps) / fps
+    copies = placed_clips(originals, at - first)
     focus = next(copy["id"] for clip, copy in zip(originals, copies) if clip["id"].lower() == selected_clip.lower())
     overwrite_clips(project, copies)
-    return dict(write_project_copy(saved, room, destination), focusClip=focus)
+    return dict(write_project_copy(saved, room, destination), focusClip=focus, editResult={"clips": copies})
 
 
 def clipboard_tracks(project, source, clips, same_project):
@@ -6415,6 +6421,7 @@ def main():
     edits.add_argument("--freeze-frame", nargs=2, metavar=("FRAME", "SECONDS"),
                        help="Insert a hold from a selected video at the playhead")
     edits.add_argument("--duplicate", action="store_true", help="Duplicate the selection directly after it")
+    edits.add_argument("--duplicate-at", type=float, metavar="SECONDS", help="Duplicate the selection at a timeline time")
     edits.add_argument("--close-all-gaps", action="store_true",
                        help="Close the gaps between clips on the selected clip's track or on all unlocked tracks")
     edits.add_argument("--close-gap", nargs=2, metavar=("TRACK", "FRAME"),
@@ -6491,7 +6498,7 @@ def main():
         operation = "close-gap"
     if args.close_all_gaps:
         operation = "close-all-gaps"
-    if args.duplicate:
+    if args.duplicate or args.duplicate_at is not None:
         operation = "duplicate"
     if args.freeze_frame:
         operation = "freeze"
@@ -6821,8 +6828,8 @@ def main():
         elif args.freeze_frame:
             position, seconds = args.freeze_frame
             timeline = freeze_copy(room, args.save_copy.resolve(), args.selected_clip, int(position), seconds)
-        elif args.duplicate:
-            timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip)
+        elif operation == "duplicate":
+            timeline = duplicate_copy(room, args.save_copy.resolve(), args.selected_clip, args.duplicate_at)
         elif args.close_all_gaps:
             timeline = close_all_gaps_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif args.close_gap:

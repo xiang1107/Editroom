@@ -2321,6 +2321,15 @@ private:
             applyMcpClipEdit({"--reverse-clip"}, arguments, reply);
         } else if (tool == "detach_audio") {
             applyMcpClipEdit({"--detach-audio"}, arguments, reply);
+        } else if (tool == "duplicate_clip") {
+            const auto start = arguments.value("start");
+            if (start.isUndefined()) {
+                applyMcpClipEdit({"--duplicate"}, arguments, reply);
+            } else if (start.isDouble() && std::isfinite(start.toDouble()) && start.toDouble() >= 0) {
+                applyMcpClipEdit({"--duplicate-at", QString::number(start.toDouble(), 'g', 16)}, arguments, reply);
+            } else {
+                reply({{"error", tr("Choose a nonnegative timeline time for the copy.")}});
+            }
         } else if (tool == "add_track") {
             const auto kind = arguments.value("kind").toString();
             if (kind != "video" && kind != "audio") {

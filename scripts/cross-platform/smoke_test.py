@@ -3340,6 +3340,18 @@ def verify_duplicate(room, invocation, tool, melt=None):
                                                            start=source["start"] + 1.5),
                 "Duplicating changed source trims, track, relative timing or clip settings")
 
+    later = room.with_name("duplicate at a timeline time.room")
+    result = json.loads(subprocess.check_output(
+        [*invocation, "--duplicate-at", "3.25", "--selected-clip", originals[1]["id"], "--save-copy", str(later)]))
+    clips = json.loads(later.read_text(encoding="utf-8"))["project"]["clips"]
+    copies = result["editResult"]["clips"]
+    earliest = min(clip["start"] for clip in originals[1:3])
+    require(clips[:4] == originals and clips[4:] == copies and len(copies) == 2
+            and all(abs((copy["start"] - 98 / FPS) - (original["start"] - earliest)) < 1e-9
+                    for copy, original in zip(copies, originals[1:3]))
+            and copies[0]["linkID"] == copies[1]["linkID"] != originals[1]["linkID"],
+            "A copy placed at a supplied time changed the original group or did not snap to a frame")
+
     overwrite = room.with_name("duplicate-overwrite-source.room")
     group_end = dict(originals[3], start=1.8, duration=0.2, linkID=originals[1]["linkID"])
     short_video = dict(originals[1], start=0.5, duration=0.5)
