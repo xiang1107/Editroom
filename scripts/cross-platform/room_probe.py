@@ -4508,6 +4508,51 @@ def write_captions(path, segments, width, height, fps):
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
+def hexadecimal_color(value):
+    if not isinstance(value, str):
+        raise ValueError("Choose a hexadecimal color such as #1A1A1A")
+    text = value.strip().removeprefix("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", text):
+        raise ValueError("Use a hexadecimal color such as #1A1A1A")
+    if len(text) == 6:
+        text += "ff"
+    return {key: int(text[index:index + 2], 16) / 255 for key, index in zip("rgba", (0, 2, 4, 6))}
+
+
+def insert_solid_copy(room, destination, placement):
+    validate_copy_path(destination)
+    if not isinstance(placement, dict):
+        raise ValueError("Give solid placement settings")
+    start, duration = placement.get("start", 0), placement.get("duration", 3)
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in (start, duration)):
+        raise ValueError("Choose a nonnegative start and duration")
+    color = hexadecimal_color(placement.get("color", "#000000"))
+    saved = read_room(room)
+    project = saved["project"]
+    fps = Fraction(load_timeline(room, saved)["fps"])
+    position = frame(start, fps)
+    length = max(1, frame(duration, fps))
+    if position + length > 2_147_483_647:
+        raise ValueError("The solid must fit within the timeline")
+    if "track" in placement:
+        track = placement["track"]
+        if not isinstance(track, str) or not track.strip():
+            raise ValueError("Choose a video track")
+        track_id = media_placement_track(project, "video", track.strip())
+    else:
+        track_id, available = visual_spot(project, position, length, fps)
+        if available != position:
+            track = new_track("video")
+            project["videoTracks"].append(track)
+            track_id = track["id"]
+    clip = make_clip("solid", track_id, float(position / fps), float(length / fps))
+    clip["color"] = color
+    overwrite_clips(project, [clip])
+    project["settingsLocked"] = True
+    return dict(write_project_copy(saved, room, destination), focusFrame=position, focusClip=clip["id"],
+                editResult={"clips": [clip]})
+
+
 def add_solid_copy(room, destination, position, length_seconds, color_text):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -4516,8 +4561,7 @@ def add_solid_copy(room, destination, position, length_seconds, color_text):
         raise ValueError("Place the playhead within the timeline")
     if not re.fullmatch(r"#[0-9a-fA-F]{8}", color_text):
         raise ValueError("Solid color must use #RRGGBBAA")
-    color = {key: int(color_text[index:index + 2], 16) / 255
-             for key, index in zip("rgba", (1, 3, 5, 7))}
+    color = hexadecimal_color(color_text)
     fps = Fraction(timeline["fps"])
     length = frame(length_seconds, fps)
     if length < 1:
@@ -6586,6 +6630,7 @@ def main():
     edits.add_argument("--insert-title", nargs=3, metavar=("FRAME", "SECONDS", "STYLE_JSON"),
                        help="Insert a title at or after a timeline frame")
     edits.add_argument("--update-title", metavar="STYLE_JSON", help="Update the selected title")
+    edits.add_argument("--insert-solid", metavar="JSON", help="Place a solid color at an exact timeline time")
     edits.add_argument("--add-solid", nargs=3, metavar=("FRAME", "SECONDS", "RGBA"),
                        help="Insert a solid color clip at or after a timeline frame")
     edits.add_argument("--transcribe-clip", type=Path, metavar="MODEL", help="Transcribe selected audio with Whisper")
@@ -6768,7 +6813,7 @@ def main():
         operation = "track"
     if args.relink_media:
         operation = "relink"
-    if args.add_solid:
+    if args.add_solid or args.insert_solid is not None:
         operation = "add-solid"
     if args.place_source is not None:
         operation = "place-source"
@@ -6946,6 +6991,8 @@ def main():
             timeline = title_copy(room, args.save_copy.resolve(), style, position=int(position), seconds=seconds)
         elif args.update_title is not None:
             timeline = title_copy(room, args.save_copy.resolve(), args.update_title, selected_clip=args.selected_clip)
+        elif args.insert_solid is not None:
+            timeline = insert_solid_copy(room, args.save_copy.resolve(), json.loads(args.insert_solid))
         elif args.add_solid:
             position, seconds, color = args.add_solid
             timeline = add_solid_copy(room, args.save_copy.resolve(), int(position), seconds, color)

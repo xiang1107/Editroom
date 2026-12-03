@@ -4257,6 +4257,15 @@ def verify_solids(room, tool, melt=None):
             and solid["start"] == 2 and solid["duration"] == 0.5, "Solid did not use the earliest free track")
     require(solid["kind"] == "solid" and solid["color"] == dict(r=0, g=1, b=0, a=128 / 255)
             and "assetID" not in solid, "Solid created an asset or lost its color")
+    exact = room.with_name("solid at an exact time.room")
+    result = json.loads(subprocess.check_output(
+        [*args, str(room), "--insert-solid", '{"start":1.2,"duration":0.5,"color":"ff5511"}', "--save-copy", str(exact)]))
+    placed = result["editResult"]["clips"][0]
+    require(placed["start"] == 1.2 and placed["duration"] == 0.5 and result["focusFrame"] == 36
+            and len([track for track in result["displayTracks"] if track["kind"] == "video"]) == 3,
+            "Precise placement moved when the existing tracks were full")
+    require(placed["color"] == dict(r=1, g=85 / 255, b=17 / 255, a=1),
+            "Solid did not decode its RGB color")
     require(room.read_bytes() == before, "Inserting a solid changed the source project")
 
     split = room.with_name("split-solid.room")

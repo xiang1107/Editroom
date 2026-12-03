@@ -94,6 +94,8 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("add_solid", "Place a solid color on a video track. Automatically finds space at the requested time.",
+         {"color": TEXT, "start": SECONDS, "duration": SECONDS, "track": TEXT, "revision": REVISION}),
     tool("set_captions", "Create captions from a clip’s sound, style or correct captions, or remove them.",
          {"clip_ids": {"type": "array", "items": CLIP}, "remove": FLAG, "hidden": FLAG, "highlight": FLAG,
           "size": {"type": "number", "minimum": 28, "maximum": 140},

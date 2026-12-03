@@ -2345,6 +2345,8 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "add_solid") {
+            applyMcpJsonEdit("--insert-solid", arguments, reply);
         } else if (tool == "set_captions") {
             setMcpCaptions(arguments, reply);
         } else if (tool == "set_audio") {
