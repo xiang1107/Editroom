@@ -12,7 +12,13 @@ Because it's open source, you can download the Xcode project and add, remove, or
 
 ## Installation
 
+### macOS
+
 Download the latest release from [GitHub Releases](https://github.com/robbietilton/Editroom/releases/latest), open the DMG and drag Editroom to Applications. Editroom checks for updates itself (Editroom › Check for Updates…).
+
+### Windows and Linux
+
+Build the Qt desktop app on Windows x64 or Ubuntu 24.04 x64. The [cross-platform guide](scripts/cross-platform/README.md) covers native dependencies, project compatibility, and how to build and install the Windows ZIP or Ubuntu DEB.
 
 ## Features
 
