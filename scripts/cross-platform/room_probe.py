@@ -2,6 +2,7 @@
 
 import argparse
 from array import array
+from base64 import b64encode
 from bisect import bisect_left, bisect_right
 import colorsys
 from hashlib import sha256
@@ -3670,6 +3671,57 @@ def best_picture_moments(samples, duration, length):
     return moments
 
 
+def inspect_library_source(room, identifier, count, requested, ffmpeg):
+    project = read_room(room)["project"]
+    asset = next((item for item in project["assets"] if item["id"].lower() == identifier.lower()), None)
+    if asset is None:
+        raise ValueError("The selected source is no longer in the library")
+    if asset["kind"] == "audio":
+        raise ValueError("Choose a video or still image to view its pictures")
+    source = media_location(asset, room.parent)
+    if source is None:
+        raise ValueError("Locate the source media before inspecting it")
+    duration = max(0, float(asset["duration"]))
+    rate = media_number(asset.get("fps")) or Fraction(30)
+    latest = max(0, duration - float(1 / rate))
+    still = asset["kind"] == "image"
+    if still:
+        times = [0]
+    elif requested is not None:
+        if not 1 <= len(requested) <= 12 or any(not math.isfinite(at) or at < 0 for at in requested):
+            raise ValueError("Choose one to twelve non-negative source times")
+        times = [min(at, latest) for at in requested]
+    else:
+        if not 1 <= count <= 12:
+            raise ValueError("Choose one to twelve source frames")
+        times = [min(latest, (index + 0.5) * duration / count) for index in range(count)]
+
+    ffmpeg = find_tool(ffmpeg)
+    maximum = "'min(iw,640)':'min(ih,640)'" if still else "320:180"
+    pixel_format = "rgba" if still else "rgb24"
+    filters = f"scale={maximum}:force_original_aspect_ratio=decrease,setsar=1,format={pixel_format},showinfo"
+    frames, decoded = [], {}
+    for at in times:
+        if at not in decoded:
+            args = [ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin", "-copyts", "-start_at_zero",
+                    "-ss", f"{math.floor(at * 1_000_000) / 1_000_000:.6f}", "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filters,
+                    "-frames:v", "1", "-fps_mode", "passthrough", "-threads", "1", "-c:v", "png",
+                    "-f", "image2pipe", "pipe:1"]
+            try:
+                result = subprocess.run(args, capture_output=True, timeout=25)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError(f"Timed out decoding a source frame from {source.name}") from error
+            if result.returncode or not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError(f"Could not decode a source frame from {source.name}: {process_details(result)}")
+            stamp = re.search(rb"\bn:\s*0\s+pts:\s*-?\d+\s+pts_time:([-\d.eE+]+)", result.stderr)
+            if stamp is None:
+                raise ValueError(f"Could not recover the source time from {source.name}")
+            decoded[at] = dict(time=round(max(0, float(stamp.group(1))), 3),
+                               image=b64encode(result.stdout).decode("ascii"))
+        frames.append(decoded[at])
+    return dict(asset_id=asset["id"], name=asset["name"], duration=round(duration, 3), still=still, frames=frames)
+
+
 def analyze_library_media(room, identifier, moment_length, ffmpeg):
     if not math.isfinite(moment_length) or moment_length <= 0:
         raise ValueError("Choose a positive moment length")
@@ -6012,6 +6064,9 @@ def main():
     parser.add_argument("--suggest-library-cut", type=Path, help="Suggest a rough cut from the project library")
     parser.add_argument("--generate-magic-plan", type=Path, help="Suggest edits using an installed local Ollama model")
     parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
+    parser.add_argument("--look-at-media", metavar="ASSET", help="Sample timed pictures from a library source")
+    parser.add_argument("--source-frame-count", type=int, metavar="COUNT", help="Number of source pictures to sample")
+    parser.add_argument("--source-times", type=float, nargs="+", metavar="SECONDS", help="Sample these original-file times")
     parser.add_argument("--analyze-media", metavar="ASSET", help="Analyze its best moments or music beats")
     parser.add_argument("--moment-length", type=float, metavar="SECONDS", help="Window length for --analyze-media")
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
@@ -6282,6 +6337,8 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
+    if (args.source_frame_count is not None or args.source_times is not None) and args.look_at_media is None:
+        parser.error("--source-frame-count and --source-times need --look-at-media")
     if args.moment_length is not None and args.analyze_media is None:
         parser.error("--moment-length needs --analyze-media")
     if (args.find_scene is not None or args.index_scenes) != (args.scene_model is not None):
@@ -6292,7 +6349,7 @@ def main():
                      args.find_scene is not None, args.preview_magic_plan is not None,
                      args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes,
                      args.analyze_media is not None, args.suggest_library_cut is not None,
-                     args.get_transcript is not None))
+                     args.get_transcript is not None, args.look_at_media is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -6335,6 +6392,10 @@ def main():
             return 0
         if args.preview_magic_plan is not None:
             print(json.dumps(magic_plan_copy(room, args.preview_magic_plan.resolve())))
+            return 0
+        if args.look_at_media is not None:
+            count = 6 if args.source_frame_count is None else args.source_frame_count
+            print(json.dumps(inspect_library_source(room, args.look_at_media, count, args.source_times, args.ffmpeg)))
             return 0
         if args.analyze_media is not None:
             length = 2 if args.moment_length is None else args.moment_length

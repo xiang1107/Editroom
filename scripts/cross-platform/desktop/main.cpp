@@ -1754,21 +1754,54 @@ private:
                              "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_});
     }
 
-    void replyMcpFrame(const QString &filename, const LocalMcpEndpoint::Reply &reply) {
-        QImage image(filename, "PNG");
-        if (image.isNull()) {
-            reply({{"error", tr("Could not read the rendered timeline frame.")}});
+    void lookAtMcpMedia(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already analyzing media.")}});
             return;
         }
-        if (std::max(image.width(), image.height()) > 640)
-            image = image.scaled(640, 640, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        const auto asset = arguments.value("asset_id").toString();
+        const auto count = arguments.value("frames");
+        const auto requested = arguments.value("times");
+        const auto samples = count.toDouble(6);
+        if (asset.isEmpty() || (!count.isUndefined() && (!count.isDouble() || samples != std::floor(samples)))
+            || samples < 1 || samples > 12 || (!requested.isUndefined() && !requested.isArray())) {
+            reply({{"error", tr("Choose a library item and one to twelve source pictures.")}});
+            return;
+        }
+        QStringList options{room_, "--look-at-media", asset, "--source-frame-count", QString::number(static_cast<int>(samples)),
+                            "--ffmpeg", ffmpeg_};
+        if (!requested.isUndefined()) {
+            const auto times = requested.toArray();
+            if (times.isEmpty() || times.size() > 12) {
+                reply({{"error", tr("Choose one to twelve source times.")}});
+                return;
+            }
+            options << "--source-times";
+            for (const auto &time : times) {
+                if (!time.isDouble() || !std::isfinite(time.toDouble()) || time.toDouble() < 0) {
+                    reply({{"error", tr("Source times must be non-negative numbers.")}});
+                    return;
+                }
+                options << QString::number(time.toDouble(), 'g', 12);
+            }
+        }
+        mcpSourceSheet_ = true;
+        mcpAnalysisRevision_ = mcpRevision();
+        mcpAnalysisReply_ = reply;
+        run(mcpAnalysisJob_, options);
+    }
+
+    void replyMcpImage(const QImage &image, QJsonObject result, const LocalMcpEndpoint::Reply &reply) {
+        if (image.isNull()) {
+            reply({{"error", tr("Could not read the rendered image.")}});
+            return;
+        }
         QByteArray png;
         QBuffer buffer(&png);
         if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
-            reply({{"error", tr("Could not encode the timeline frame.")}});
+            reply({{"error", tr("Could not encode the rendered image.")}});
             return;
         }
-        auto result = mcpFrameInfo_;
         result.insert("revision", mcpAnalysisRevision_);
         result.insert("width", image.width());
         result.insert("height", image.height());
@@ -1776,9 +1809,69 @@ private:
         reply({{"result", result}});
     }
 
+    void replyMcpSourceSheet(QJsonObject source, const LocalMcpEndpoint::Reply &reply) {
+        const auto frames = source.take("frames").toArray();
+        if (frames.isEmpty() || frames.size() > 12) {
+            reply({{"error", tr("Could not read the source pictures.")}});
+            return;
+        }
+        const auto frameImage = [](const QJsonObject &frame) {
+            return QImage::fromData(QByteArray::fromBase64(frame.value("image").toString().toLatin1()), "PNG");
+        };
+        if (source.value("still").toBool()) {
+            source.insert("times", QJsonArray{0});
+            replyMcpImage(frameImage(frames.at(0).toObject()), source, reply);
+            return;
+        }
+        constexpr int tileWidth = 320;
+        constexpr int tileHeight = 180;
+        constexpr int labelHeight = 26;
+        const int count = frames.size();
+        const int columns = std::min(count, 3);
+        const int rows = (count + columns - 1) / columns;
+        QImage sheet(columns * tileWidth, rows * (tileHeight + labelHeight), QImage::Format_RGB32);
+        sheet.fill(QColor(24, 27, 32));
+        QJsonArray times;
+        QPainter painter(&sheet);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.setPen(Qt::white);
+        QFont labelFont = painter.font();
+        labelFont.setPixelSize(16);
+        painter.setFont(labelFont);
+        for (int index = 0; index < count; ++index) {
+            const auto frame = frames.at(index).toObject();
+            const auto image = frameImage(frame);
+            if (image.isNull() || !frame.value("time").isDouble()) {
+                reply({{"error", tr("Could not decode a source picture.")}});
+                return;
+            }
+            const int x = index % columns * tileWidth;
+            const int y = index / columns * (tileHeight + labelHeight);
+            const auto size = image.size().scaled(tileWidth, tileHeight, Qt::KeepAspectRatio);
+            painter.drawImage(QRect(x + (tileWidth - size.width()) / 2, y + (tileHeight - size.height()) / 2,
+                                    size.width(), size.height()), image);
+            const auto at = frame.value("time").toDouble();
+            times.append(at);
+            painter.drawText(QRect(x + 8, y + tileHeight, tileWidth - 16, labelHeight),
+                             Qt::AlignVCenter | Qt::AlignLeft, tr("%1 s").arg(at, 0, 'f', 3));
+        }
+        painter.end();
+        source.insert("times", times);
+        source.insert("columns", columns);
+        replyMcpImage(sheet, source, reply);
+    }
+
+    void replyMcpFrame(const QString &filename, const LocalMcpEndpoint::Reply &reply) {
+        QImage image(filename, "PNG");
+        if (std::max(image.width(), image.height()) > 640)
+            image = image.scaled(640, 640, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        replyMcpImage(image, mcpFrameInfo_, reply);
+    }
+
     void finishMcpAnalysis(bool ok) {
         const auto reply = std::exchange(mcpAnalysisReply_, {});
         const auto cutPreview = std::exchange(mcpCutPreview_, {});
+        const auto sheet = std::exchange(mcpSourceSheet_, false);
         mcpCutOptions_.reset();
         mcpTranscriptActive_.reset();
         if (const auto frame = std::move(mcpFrameFiles_)) {
@@ -1788,7 +1881,9 @@ private:
             return;
         }
         auto result = QJsonDocument::fromJson(mcpAnalysisJob_.readAllStandardOutput()).object();
-        if (ok && !result.isEmpty()) {
+        if (ok && !result.isEmpty() && sheet) {
+            replyMcpSourceSheet(result, reply);
+        } else if (ok && !result.isEmpty()) {
             result.insert("revision", mcpAnalysisRevision_);
             if (!cutPreview || *cutPreview) {
                 reply({{"result", result}});
@@ -1830,6 +1925,8 @@ private:
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
+        } else if (tool == "look_at_media") {
+            lookAtMcpMedia(arguments, reply);
         } else if (tool == "get_frame") {
             readMcpFrame(arguments, reply);
         } else if (tool == "get_transcript") {
@@ -4789,6 +4886,7 @@ private:
     std::unique_ptr<QTemporaryFile> mcpTranscriptActive_;
     std::unique_ptr<QTemporaryDir> mcpFrameFiles_;
     QJsonObject mcpFrameInfo_;
+    bool mcpSourceSheet_ = false;
     LocalMcpEndpoint::Reply mcpAnalysisReply_;
     QString mcpAnalysisRevision_;
     LocalMcpEndpoint::Reply mcpPreviewReply_;

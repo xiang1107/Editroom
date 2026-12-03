@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from base64 import b64decode
 from fractions import Fraction
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -3526,6 +3527,29 @@ def verify_import(room, tool, probe, melt):
     verify_pixel(15, pixel)
 
 
+def verify_source_pictures(room):
+    before = room.read_bytes()
+    assets = json.loads(before)["project"]["assets"]
+    video = next(item for item in assets if item["name"] == "green then blue.mp4")
+    command = [sys.executable, str(PROBE), str(room)]
+    sampled = json.loads(subprocess.check_output([*command, "--look-at-media", video["id"].lower(),
+        "--source-times", "0.1", "0.72"], timeout=30))
+    frames = sampled["frames"]
+    require(sampled["asset_id"] == video["id"] and not sampled["still"]
+            and [picture["time"] for picture in frames] == [0.1, 0.733],
+            "Source sampling did not preserve the original decoded picture times")
+    for picture in frames:
+        image = b64decode(picture["image"], validate=True)
+        require(image.startswith(b"\x89PNG\r\n\x1a\n"), "A source picture was not a PNG")
+    typical = json.loads(subprocess.check_output([*command, "--look-at-media", video["id"],
+                                                 "--source-frame-count", "3"], timeout=30))
+    require(len(typical["frames"]) == 3 and typical["frames"][0]["time"] < typical["frames"][2]["time"],
+            "The requested number of preview frames was not sampled across the source")
+    audio = next(item for item in assets if item["kind"] == "audio")
+    invalid = subprocess.run([*command, "--look-at-media", audio["id"]], capture_output=True, timeout=30)
+    require(invalid.returncode and room.read_bytes() == before, "Source pictures accepted audio or changed the project")
+
+
 def verify_source_analysis(room, tool, probe):
     media = room.with_name("source-quality.mp4")
     ffmpeg(tool, "-f", "lavfi", "-i", "color=c=black:s=192x108:r=24:d=1",
@@ -4644,6 +4668,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_source_pictures(room)
+            print("PASS: timed original-source pictures, image transport and audio rejection")
             analyzed = verify_source_analysis(room, tool, probe)
             print("PASS: picture quality windows and music tempo analysis without timeline edits")
             verify_library_cut(room, analyzed, melt)

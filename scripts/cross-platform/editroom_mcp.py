@@ -55,6 +55,10 @@ REVISION = {"type": "string", "description": "Revision received from get_project
 TOOLS = (
     tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
     tool("list_media", "List source media in the open project.", read_only=True),
+    tool("look_at_media", "View a still or a contact sheet of a library video, with each picture labeled in source seconds.",
+         {"asset_id": ADD_CLIP_FIELDS["asset_id"], "frames": {"type": "integer", "minimum": 1, "maximum": 12},
+          "times": {"type": "array", "minItems": 1, "maxItems": 12,
+                    "items": {"type": "number", "minimum": 0}}}, ("asset_id",), read_only=True),
     tool("get_frame", "Render a PNG of the current timeline at the playhead or a time in seconds.",
          {"time": SECONDS}, read_only=True),
     tool("get_transcript", "Read timed speech, sentences and pauses in a source. Uses the configured local Whisper model if needed.",
@@ -112,7 +116,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action in ("auto_edit", "get_transcript"):
+        if action in ("auto_edit", "get_transcript", "look_at_media"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:
@@ -172,10 +176,10 @@ def handle_request(request, ask_desktop):
                 raise ValueError("The tool arguments do not match its schema")
             desktop = ask_desktop(action, arguments)
             content = []
-            if action == "get_frame":
+            if action in ("get_frame", "look_at_media"):
                 image = desktop.pop("image", None)
                 if not isinstance(image, str) or not image:
-                    raise ValueError("Editroom did not return the timeline image")
+                    raise ValueError("Editroom did not return the requested image")
                 content.append(dict(type="image", mimeType="image/png", data=image))
             content.append(dict(type="text", text=json.dumps(desktop, ensure_ascii=False)))
             result = dict(content=content, structuredContent=desktop)
