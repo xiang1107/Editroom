@@ -1278,7 +1278,7 @@ def load_timeline(room, saved=None):
         location = media_location(asset, room.parent)
         library[asset_id] = dict(id=asset["id"], name=asset["name"], kind=asset["kind"],
                                  path=location.as_posix() if location is not None else asset["path"],
-                                 offline=location is None, firstFrame=None)
+                                 offline=location is None, firstFrame=None, duration=asset.get("duration", 0))
     offline_clips = []
     tracks = {}
     display_tracks = {}
@@ -3946,6 +3946,101 @@ def relink_media_copy(room, destination, asset_id, replacement, ffprobe):
     return write_project_copy(saved, room, destination)
 
 
+def make_asset_clips(asset, track, start, duration, audio_track=None, source_start=0):
+    clips = [dict(make_clip(asset["kind"], track, start, duration), assetID=asset["id"], sourceStart=source_start)]
+    if audio_track is not None:
+        audio = dict(make_clip("audio", audio_track, start, duration), assetID=asset["id"], sourceStart=source_start)
+        clips[0]["linkID"] = audio["linkID"] = new_id()
+        clips.append(audio)
+    return clips
+
+
+def media_placement_track(project, kind, requested):
+    if requested is None:
+        return append_track(project, kind)
+    if isinstance(requested, str):
+        tracks = project[kind + "Tracks"]
+        numbered = next((track for index, track in enumerate(tracks, 1)
+                         if requested.upper() == f"{kind[0].upper()}{index}"
+                         or requested.lower() == track["id"].lower()), None)
+        if numbered is not None:
+            if numbered.get("locked"):
+                raise ValueError("The destination track is locked")
+            return numbered["id"]
+    raise ValueError(f"Choose a {kind} track for this media")
+
+
+def companion_audio_track(project, first, length, fps):
+    solo = any(track.get("solo") for track in project["audioTracks"])
+    clips = {}
+    for clip in project["clips"]:
+        if clip["kind"] == "audio":
+            clips.setdefault(clip["trackID"].lower(), []).append(clip_frames(clip, fps))
+    for track in project["audioTracks"]:
+        identifier = track["id"]
+        if track.get("locked") or track.get("muted") or track.get("duckUnder") or (solo and not track.get("solo")):
+            continue
+        if all(end <= first or start >= first + length for start, end in clips.get(identifier.lower(), ())):
+            return identifier
+    track = new_track("audio")
+    track["solo"] = solo
+    project["audioTracks"].append(track)
+    return track["id"]
+
+
+def place_media_copy(room, destination, placement):
+    validate_copy_path(destination)
+    if not isinstance(placement, dict) or placement.keys() - {"asset_id", "start", "source_start", "duration", "track"}:
+        raise ValueError("Choose media and its source range")
+    asset_id = placement.get("asset_id")
+    if not isinstance(asset_id, str) or not asset_id:
+        raise ValueError("Choose a library item")
+    for key in ("start", "source_start", "duration"):
+        if key in placement:
+            value = placement[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be a finite, non-negative time")
+
+    saved = read_room(room)
+    project = saved["project"]
+    timeline = load_timeline(room, saved)
+    fps = Fraction(timeline["fps"])
+    asset = next((item for item in project["assets"] if item["id"].lower() == asset_id.lower()), None)
+    if asset is None or asset["kind"] not in ("audio", "video", "image"):
+        raise ValueError("The selected source is no longer in the library")
+    track = media_placement_track(project, "audio" if asset["kind"] == "audio" else "video", placement.get("track"))
+    if "start" in placement:
+        first = frame(placement["start"], fps)
+    else:
+        first = max((clip_frames(item, fps)[1] for item in project["clips"]
+                     if item["trackID"].lower() == track.lower()), default=0)
+
+    if asset["kind"] == "image":
+        source = 0
+        length = frame(placement.get("duration", 5), fps)
+    else:
+        source = frame(placement.get("source_start", 0), fps)
+        remaining = int(Fraction(str(asset["duration"])) * fps + Fraction(1, 1_000_000)) - source
+        if remaining < 1:
+            raise ValueError("The source in point is past the end of the media")
+        length = min(frame(placement["duration"], fps), remaining) if "duration" in placement else remaining
+    if length < 1 or first + length > 2_147_483_647:
+        raise ValueError("The placement must fit within the timeline and last at least one frame")
+
+    audio = None
+    if asset["kind"] == "video" and asset.get("hasAudio"):
+        audio = companion_audio_track(project, first, length, fps)
+    clips = make_asset_clips(asset, track, float(first / fps), float(length / fps), audio, float(source / fps))
+    overwrite_clips(project, clips)
+    project["settingsLocked"] = True
+    result = write_project_copy(saved, room, destination)
+    labels = {item["id"]: f"{kind[0].upper()}{index}" for kind in ("video", "audio")
+              for index, item in enumerate(project[kind + "Tracks"], 1)}
+    added = [dict(id=clip["id"], track=labels[clip["trackID"]], start=clip["start"],
+                  end=clip["start"] + clip["duration"]) for clip in clips]
+    return dict(result, focusFrame=first, focusClip=clips[0]["id"], addedClips=added)
+
+
 def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -3998,14 +4093,9 @@ def append_media_copy(room, destination, files, ffprobe, *, match_first_video=Fa
         if length < 1:
             raise ValueError(f"Media is shorter than one project frame: {source}")
         start_time, clip_duration = float(start / fps), float(length / fps)
-        kinds = (asset["kind"], "audio") if asset["kind"] == "video" and asset["hasAudio"] else (asset["kind"],)
-        clips = [dict(make_clip(kind, append_track(project, "video" if kind == "image" else kind),
-                                start_time, clip_duration),
-                      assetID=asset["id"])
-                 for kind in kinds]
-        if len(clips) == 2:
-            clips[0]["linkID"] = clips[1]["linkID"] = new_id()
-        project["clips"].extend(clips)
+        track = append_track(project, "audio" if asset["kind"] == "audio" else "video")
+        audio = append_track(project, "audio") if asset["kind"] == "video" and asset["hasAudio"] else None
+        project["clips"].extend(make_asset_clips(asset, track, start_time, clip_duration, audio))
         start += length
 
     result = dict(write_project_copy(saved, room, destination), focusFrame=first_frame)
@@ -4064,6 +4154,7 @@ def save_project_as(room, destination, in_frame=None, out_frame=None, *,
 
 
 MAGIC_PLAN_FIELDS = {
+    "add_clip": (("asset_id",), ("start", "track", "source_start", "duration")),
     "split_clip": (("clip_id", "at"), ()),
     "trim_clip": (("clip_id",), ("start", "end")),
     "move_clip": (("clip_id", "start"), ("track",)),
@@ -4101,8 +4192,17 @@ def magic_prompt_context(project, playhead, selection):
         rows.append([alias, track, locked, clip["kind"], round(clip["start"], 3),
                      round(clip["start"] + clip["duration"], 3), asset[:100], clip["id"].lower() == selection])
     markers = sorted(project.get("markers") or (), key=lambda marker: abs(marker["time"] - playhead))
+    media_ids = {}
+    media = []
+    for index, asset in enumerate(project["assets"][:60], 1):
+        alias = f"m{index}"
+        media_ids[alias] = asset["id"]
+        media.append([alias, (asset.get("name") or "")[:100], asset["kind"], round(asset.get("duration", 0), 3)])
     context = {
         "playhead": playhead,
+        "mediaColumns": ["id", "name", "kind", "duration"],
+        "media": media,
+        "omittedMedia": len(project["assets"]) - len(media),
         "duration": round(max((clip["start"] + clip["duration"] for clip in ordered), default=0), 3),
         "sequence": {key: project[key] for key in ("width", "height", "fps")},
         "clipColumns": ["id", "track", "locked", "kind", "start", "end", "media", "selected"],
@@ -4111,14 +4211,15 @@ def magic_prompt_context(project, playhead, selection):
         "tracks": list(tracks.values()),
         "markers": [[round(marker["time"], 3), (marker.get("name") or "")[:100]] for marker in markers[:25]],
     }
-    return context, clip_ids, {alias: key for key, (alias, _) in tracks.items()}
+    return context, clip_ids, {alias: key for key, (alias, _) in tracks.items()}, media_ids
 
 
 def magic_model_reply(model, port, context, request):
     instructions = (
         "Turn the request into an Editroom timeline edit plan. Output one JSON object with steps and message. "
         "Use only listed tools and fields. Each step is an object with a tool field and its arguments. "
-        "Use the listed clip IDs (c1, c2, …) and track IDs (V1, A1, …), and timeline seconds for time fields. "
+        "Use the listed clip IDs (c1, c2, …), media IDs (m1, m2, …) and track IDs (V1, A1, …). "
+        "Use timeline seconds for time fields, except source_start, which is measured from the start of the file. "
         "Resolve 'here' with playhead and 'selected clip' with the selected column. Never target a locked track. "
         "When the request cannot be done with the tools or the available project context, return an empty steps "
         "array and explain why in message. Do not use file paths or invent clip IDs. "
@@ -4179,7 +4280,7 @@ def generate_magic_plan(room, options_file):
         raise ValueError("Invalid playhead time")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid local Ollama port")
-    context, clip_ids, track_ids = magic_prompt_context(read_room(room)["project"], playhead, options.get("selection"))
+    context, clip_ids, track_ids, media_ids = magic_prompt_context(read_room(room)["project"], playhead, options.get("selection"))
     result = magic_model_reply(model, port, context, request.strip())
     steps = result.get("steps") if isinstance(result, dict) else None
     if not isinstance(steps, list) or len(steps) > 100 or not all(isinstance(step, dict) for step in steps):
@@ -4194,10 +4295,12 @@ def generate_magic_plan(room, options_file):
                 step["clip_id"] = clip_ids[step["clip_id"]]
             if "clip_ids" in step and isinstance(step["clip_ids"], list):
                 step["clip_ids"] = [clip_ids[alias] for alias in step["clip_ids"]]
+            if "asset_id" in step:
+                step["asset_id"] = media_ids[step["asset_id"]]
             if "track" in step:
                 step["track"] = track_ids[step["track"]]
     except (KeyError, TypeError) as error:
-        raise ValueError("Ollama referred to a clip or track outside the available timeline") from error
+        raise ValueError("Ollama referred to a clip, track, or media item outside the available timeline") from error
     plan = {"steps": steps}
     try:
         payload = json.dumps(plan, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -4251,7 +4354,9 @@ def run_magic_step(perform, project, step):
         return frame(numeric(key, default), fps)
 
     clip = text("clip_id") if "clip_id" in step else None
-    if name == "split_clip":
+    if name == "add_clip":
+        perform(place_media_copy, {key: value for key, value in step.items() if key != "tool"})
+    elif name == "split_clip":
         perform(edit_copy, position("at"), clip)
     elif name == "trim_clip":
         if "start" not in step and "end" not in step:
@@ -5542,6 +5647,7 @@ def main():
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
+    edits.add_argument("--place-source", metavar="SETTINGS_JSON", help="Place a library item or range on the timeline")
     edits.add_argument("--move-to", type=int, metavar="FRAME", help="Move the selected clip's start to this frame")
     edits.add_argument("--insert-title", nargs=3, metavar=("FRAME", "SECONDS", "STYLE_JSON"),
                        help="Insert a title at or after a timeline frame")
@@ -5712,6 +5818,8 @@ def main():
         operation = "relink"
     if args.add_solid:
         operation = "add-solid"
+    if args.place_source is not None:
+        operation = "place-source"
     if args.insert_title:
         operation = "insert-title"
     if args.update_title is not None:
@@ -5784,7 +5892,7 @@ def main():
         parser.error("--workspace-copy is only available when opening or creating a project")
     if (operation is None) != (args.save_copy is None) or (args.save_copy and args.render):
         parser.error("An edit requires --save-copy and cannot be combined with --render")
-    if args.selected_clip is not None and operation in (None, "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
+    if args.selected_clip is not None and operation in (None, "place-source", "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
     if args.match_first_video and operation != "append":
         parser.error("--match-first-video requires --append-media")
@@ -5909,6 +6017,8 @@ def main():
         elif operation == "video-fades":
             timeline = clip_fades_copy(room, args.save_copy.resolve(), args.selected_clip, args.video_fades,
                                        kind="video")
+        elif operation == "place-source":
+            timeline = place_media_copy(room, args.save_copy.resolve(), json.loads(args.place_source))
         elif operation == "move":
             timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
         elif args.sequence:

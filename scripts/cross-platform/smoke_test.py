@@ -3494,6 +3494,61 @@ def verify_import(room, tool, probe, melt):
     verify_pixel(15, pixel)
 
 
+def verify_source_range_placement(room, tool, melt):
+    source = room.with_name("imported project.room")
+    before = source.read_bytes()
+    saved = json.loads(before)
+    project = saved["project"]
+    video = next(asset for asset in project["assets"] if asset["kind"] == "video")
+    first_audio = project["clips"][1]
+    request = {"asset_id": video["id"].lower(), "start": 0.5, "source_start": 0.25, "duration": 0.75, "track": "V1"}
+    output = room.with_name("placed source range.room")
+    command = [sys.executable, str(PROBE), str(source)]
+    timeline = json.loads(subprocess.check_output(
+        [*command, "--place-source", json.dumps(request), "--save-copy", str(output)]))
+    placed = json.loads(output.read_text(encoding="utf-8"))["project"]
+    inserted = next(clip for clip in placed["clips"] if clip["id"] == timeline["focusClip"])
+    linked = next(clip for clip in placed["clips"] if clip["kind"] == "audio" and clip.get("linkID") == inserted["linkID"])
+    require(timeline["focusFrame"] == 15 and inserted["trackID"] == project["videoTracks"][0]["id"]
+            and linked["trackID"] == project["audioTracks"][1]["id"],
+            "Source placement ignored the requested track or overwrote sound when an audio track was free")
+    require(all(clip["assetID"] == video["id"] and clip["start"] == 0.5
+                and clip["sourceStart"] == 8 / 30 and clip["duration"] == 23 / 30
+                for clip in (inserted, linked)), "The placed clips do not share the source range")
+    require(first_audio in placed["clips"] and placed["assets"] == project["assets"],
+            "Placing a source changed an untouched clip or duplicated the library entry")
+    still = output.with_suffix(".png")
+    subprocess.run([sys.executable, str(PROBE), str(output), "--melt", melt, "--render", str(still), "--frame", "17"],
+                   check=True)
+    pixel = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                   "-f", "rawvideo", "-threads", "1", "-")
+    verify_pixel(17, pixel)
+
+    plan = room.with_name("place source plan.json")
+    plan.write_text(json.dumps({"steps": [{"tool": "add_clip", "asset_id": video["id"],
+                                           "track": "V2", "duration": 0.5}]}), encoding="utf-8")
+    added = room.with_name("placed from plan.room")
+    subprocess.run([*command, "--apply-magic-plan", str(plan), "--save-copy", str(added)], check=True)
+    planned = json.loads(added.read_text(encoding="utf-8"))["project"]
+    require(any(clip.get("assetID") == video["id"] and clip["trackID"] == project["videoTracks"][1]["id"]
+                and clip["start"] == 0 and clip["duration"] == 0.5 for clip in planned["clips"]),
+            "A plan without a timeline start did not append to the chosen track")
+
+    locked = room.with_name("locked source placement.room")
+    project["videoTracks"][0]["locked"] = True
+    locked.write_text(json.dumps(saved), encoding="utf-8")
+    rejected = room.with_name("rejected source placement.room")
+    for original, options, error in (
+            (locked, request, b"locked"),
+            (source, dict(request, track="A1"), b"video track"),
+            (source, dict(request, source_start=video["duration"]), b"past the end")):
+        process = subprocess.run([sys.executable, str(PROBE), str(original), "--place-source", json.dumps(options),
+                                  "--save-copy", str(rejected)], capture_output=True)
+        require(process.returncode and error in process.stderr and not rejected.exists(),
+                "Invalid source placement left a partial edit")
+    require(source.read_bytes() == before, "Source placement modified the original project")
+
+
 def verify_move(room, invocation, tool, melt=None):
     before = room.read_bytes()
     saved = json.loads(before)
@@ -4364,6 +4419,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_source_range_placement(room, tool, melt)
+            print("PASS: library source range, protected audio, rendered placement and transactional rejection")
             verify_first_video_profile(room, tool, probe, melt)
             print("PASS: first-video sequence offer, keep and match choices, and audio before video")
             verify_playback_preview(room, tool, probe, melt)

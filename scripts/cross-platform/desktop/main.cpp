@@ -64,6 +64,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -222,6 +223,8 @@ struct MediaEntry {
     QString path;
     int firstFrame;
     bool offline;
+    QString kind;
+    double duration;
 };
 
 struct CaptionCue {
@@ -243,6 +246,7 @@ struct ProjectView {
     int focusFrame = -1;
     QString documentHash;
     QString focusClip;
+    QJsonArray addedClips;
     QJsonObject sequenceSuggestion;
     std::optional<bool> captionsVisible;
     QJsonObject captionStyle;
@@ -276,6 +280,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.documentHash = root.value("documentHash").toString();
     project.focusFrame = root.value("focusFrame").toInt(-1);
     project.focusClip = root.value("focusClip").toString();
+    project.addedClips = root.value("addedClips").toArray();
     project.sequenceSuggestion = root.value("sequenceSuggestion").toObject();
     if (root.value("captions").isObject()) {
         const auto captions = root.value("captions").toObject();
@@ -291,7 +296,8 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
         const auto asset = value.toObject();
         project.media.push_back({asset.value("id").toString(), asset.value("name").toString(),
                                  asset.value("path").toString(), asset.value("firstFrame").toInt(-1),
-                                 asset.value("offline").toBool()});
+                                 asset.value("offline").toBool(), asset.value("kind").toString(),
+                                 asset.value("duration").toDouble()});
     }
     const auto tracks = root.value("displayTracks").toArray();
     for (const auto &value : tracks) {
@@ -356,7 +362,8 @@ QString backendError(QProcess &process) {
 }
 
 enum class LoadMode { Open, New, Save, SaveAs, Edit, Import, Relink, Undo, Redo };
-enum MediaItemRole { FirstFrameRole = Qt::UserRole, AssetIdRole, AssetPathRole, AssetOfflineRole };
+enum MediaItemRole { FirstFrameRole = Qt::UserRole, AssetIdRole, AssetPathRole, AssetOfflineRole,
+                     AssetKindRole, AssetDurationRole };
 
 struct PlaybackSpan {
     int start;
@@ -814,6 +821,13 @@ private:
         copyMcpEndpointAction_->setEnabled(false);
 
         auto *mediaMenu = menuBar()->addMenu(tr("&Media"));
+        placeSourceAction_ = mediaMenu->addAction(tr("Place source range..."), this,
+                                                  [this] {
+            if (const auto *item = mediaList_->currentItem())
+                placeSource(item->data(AssetIdRole).toString(), item->data(AssetKindRole).toString(),
+                            item->data(AssetDurationRole).toDouble());
+        });
+        placeSourceAction_->setObjectName("placeSourceRange");
         findSceneAction_ = mediaMenu->addAction(tr("Find by picture content..."), this,
                                               [this] { findMedia(true); });
         findSceneAction_->setObjectName("findScenes");
@@ -971,15 +985,23 @@ private:
                 if (frame >= 0) seek(frame);
             }
         });
+        connect(mediaList_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *item) {
+            placeSourceAction_->setEnabled(openButton_->isEnabled() && item);
+        });
         mediaList_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(mediaList_, &QListWidget::customContextMenuRequested, this, [this](const QPoint &point) {
             auto *item = mediaList_->itemAt(point);
             if (!item || !openButton_->isEnabled()) return;
             const auto id = item->data(AssetIdRole).toString();
             const auto path = item->data(AssetPathRole).toString();
+            const auto kind = item->data(AssetKindRole).toString();
+            const auto duration = item->data(AssetDurationRole).toDouble();
             QMenu menu(this);
+            auto *place = menu.addAction(tr("Place source range..."));
             auto *relink = menu.addAction(tr("Relink media..."));
-            if (menu.exec(mediaList_->viewport()->mapToGlobal(point)) == relink) chooseRelink(id, path);
+            const auto *selected = menu.exec(mediaList_->viewport()->mapToGlobal(point));
+            if (selected == place) placeSource(id, kind, duration);
+            else if (selected == relink) chooseRelink(id, path);
         });
         panels->addWidget(media);
 
@@ -1192,6 +1214,64 @@ private:
         const QStringList arguments{room_, "--relink-media", assetId, filename,
                                     "--ffprobe", ffprobe_, "--save-copy", target};
         loadProject(LoadMode::Relink, target, position_, arguments);
+    }
+
+    void placeSource(const QString &id, const QString &kind, double sourceDuration) {
+        if (id.isEmpty() || !openButton_->isEnabled() || fps_ <= 0) return;
+        const bool still = kind == "image";
+        const bool sound = kind == "audio";
+        const auto step = 1 / fps_;
+        const auto seconds = std::floor(sourceDuration * fps_ + 0.000001) / fps_;
+        const auto maximumTime = std::numeric_limits<int>::max() / fps_;
+        if (!still && seconds < step) {
+            QMessageBox::warning(this, tr("Place source range"), tr("The source is shorter than one timeline frame."));
+            return;
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Place source range"));
+        auto *form = new QFormLayout(&dialog);
+        auto time = [&](const QString &name, double minimum, double maximum, double value) {
+            auto *field = new QDoubleSpinBox;
+            field->setObjectName(name);
+            field->setDecimals(6);
+            field->setSingleStep(step);
+            field->setRange(minimum, maximum);
+            field->setValue(value);
+            field->setSuffix(tr(" s"));
+            return field;
+        };
+        auto *onTimeline = time("sourcePlacementTimeline", 0, maximumTime, std::max(0, position_) / fps_);
+        form->addRow(tr("Timeline start"), onTimeline);
+        QDoubleSpinBox *source = nullptr;
+        if (!still) {
+            source = time("sourcePlacementIn", 0, std::max(0.0, seconds - step), 0);
+            form->addRow(tr("Source in point"), source);
+        }
+        auto *length = time("sourcePlacementDuration", step, still ? maximumTime : seconds, still ? 5 : seconds);
+        form->addRow(tr("Duration"), length);
+        if (source) {
+            connect(source, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog,
+                    [=](double in) { length->setMaximum(std::max(step, seconds - in)); });
+        }
+        auto *track = new QComboBox;
+        track->setObjectName("sourcePlacementTrack");
+        track->addItem(tr("Automatic"), QString{});
+        for (const auto &candidate : timeline_->tracks()) {
+            if (!candidate.locked && candidate.video != sound)
+                track->addItem(QString(sound ? "A%1" : "V%1").arg(candidate.number), candidate.id);
+        }
+        form->addRow(tr("Destination track"), track);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+        QJsonObject options{{"asset_id", id}, {"start", onTimeline->value()},
+                            {"duration", length->value()}};
+        if (source) options.insert("source_start", source->value());
+        if (track->currentIndex() > 0) options.insert("track", track->currentData().toString());
+        const auto json = QString::fromUtf8(QJsonDocument(options).toJson(QJsonDocument::Compact));
+        applyTimelineEdit({"--place-source", json});
     }
 
     const TimelineClip *selectedSourceClip() const {
@@ -1461,6 +1541,19 @@ private:
             if (tool == "get_project") result.insert("project", project);
             else result.insert("media", project.value("assets"));
             reply({{"result", result}});
+        } else if (tool == "add_clip") {
+            auto options = arguments;
+            const auto revision = options.take("revision");
+            if (!revision.isUndefined() && revision.toString() != mcpRevision()) {
+                reply({{"error", tr("The project changed. Inspect the current revision before adding a clip.")}});
+                return;
+            }
+            mcpLoadReply_ = reply;
+            const auto json = QString::fromUtf8(QJsonDocument(options).toJson(QJsonDocument::Compact));
+            if (!applyTimelineEdit({"--place-source", json})) {
+                mcpLoadReply_ = {};
+                reply({{"error", tr("Could not start placing the source range.")}});
+            }
         } else if (tool == "preview_edit_plan" || tool == "apply_edit_plan") {
             mcpPlan(arguments, tool == "apply_edit_plan", reply);
         } else if (tool == "history") {
@@ -3639,6 +3732,8 @@ private:
             item->setData(AssetIdRole, asset.id);
             item->setData(AssetPathRole, asset.path);
             item->setData(AssetOfflineRole, asset.offline);
+            item->setData(AssetKindRole, asset.kind);
+            item->setData(AssetDurationRole, asset.duration);
         }
         if (opening || loadMode_ == LoadMode::Relink) {
             mediaIndexFile_.reset();
@@ -3671,7 +3766,11 @@ private:
         const auto name = QFileInfo(document_).fileName();
         statusBar()->showMessage(projectStatus(name), 4000);
         operationFinished();
-        if (agentReply) agentReply({{"result", mcpPosition()}});
+        if (agentReply) {
+            auto result = mcpPosition();
+            if (!project.addedClips.isEmpty()) result.insert("added", project.addedClips);
+            agentReply({{"result", result}});
+        }
         if (resume && frames_ && !closing_) beginPlayback();
     }
 
@@ -4079,6 +4178,7 @@ private:
         transcribeAction_->setEnabled(attachTranscriptAction_->isEnabled() && !source->offline);
         findTranscriptAction_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
         findSceneAction_->setEnabled(findTranscriptAction_->isEnabled());
+        placeSourceAction_->setEnabled(openButton_->isEnabled() && mediaList_->currentItem());
         magicPlanAction_->setEnabled(findTranscriptAction_->isEnabled());
         describeEditAction_->setEnabled(magicPlanAction_->isEnabled());
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
@@ -4248,6 +4348,7 @@ private:
     QAction *transcribeAction_;
     QAction *findTranscriptAction_;
     QAction *findSceneAction_;
+    QAction *placeSourceAction_;
     QAction *describeEditAction_;
     QAction *magicPlanAction_;
     QAction *enableMcpAction_;

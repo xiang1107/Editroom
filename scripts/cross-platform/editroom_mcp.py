@@ -29,9 +29,14 @@ CLIP = {"type": "string", "description": "Clip ID from get_project."}
 SECONDS = {"type": "number", "minimum": 0, "description": "Timeline time or duration in seconds."}
 TEXT = {"type": "string", "minLength": 1}
 FLAG = {"type": "boolean"}
+ADD_CLIP_FIELDS = {"asset_id": {"type": "string", "description": "ID from list_media."},
+                   "start": SECONDS, "track": TEXT,
+                   "source_start": {"type": "number", "minimum": 0, "description": "Seconds from the source start."},
+                   "duration": SECONDS}
 PLAN = {
     "type": "array", "minItems": 1, "maxItems": 100,
     "items": {"oneOf": [
+        plan_step("add_clip", ADD_CLIP_FIELDS, ("start", "track", "source_start", "duration")),
         plan_step("split_clip", {"clip_id": CLIP, "at": SECONDS}),
         plan_step("trim_clip", {"clip_id": CLIP, "start": SECONDS, "end": SECONDS}, ("start", "end")),
         plan_step("move_clip", {"clip_id": CLIP, "start": SECONDS, "track": TEXT}, ("track",)),
@@ -50,6 +55,8 @@ REVISION = {"type": "string", "description": "Revision received from get_project
 TOOLS = (
     tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
     tool("list_media", "List source media in the open project.", read_only=True),
+    tool("add_clip", "Place a library source range with linked audio. Track names are V1, A1, and so on. Returns the added clips.",
+         {**ADD_CLIP_FIELDS, "revision": REVISION}, ("asset_id",)),
     tool("preview_edit_plan", "Validate and describe a list of editing steps without applying them.",
          {"steps": PLAN}, ("steps",), read_only=True),
     tool("apply_edit_plan", "Apply the edits as one undoable change to the specified open revision.",

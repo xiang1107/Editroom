@@ -119,6 +119,8 @@ Use **Edit → Set speed ramp** to set the starting and ending speeds and the fo
 
 Select an audio clip or a video with linked audio and use **Captions → Transcribe selected clip** to generate timed captions on this computer. Install the [whisper.cpp command-line tool](https://github.com/ggml-org/whisper.cpp/tree/v1.8.2) and select its executable and a [GGML Whisper model](https://huggingface.co/ggerganov/whisper.cpp/tree/main) the first time. Choose `auto` to detect the spoken language, or enter a code such as `en` or `zh`. Choose a multilingual model for languages besides English. Editroom transcribes the original audio file, so words retain their source timestamps through later cuts. The project keeps the transcript when it is reopened or moved.
 
+Select an item in **Media** and choose **Media → Place source range** to use it again without reimporting it. Set the timeline start, source in point, duration and destination track. Placement replaces only the covered range on the destination track. A video carries linked sound onto a free audio track, or creates one if needed. Undo removes the whole placement.
+
 Use **Captions → Background transcription** to index the project’s audio and video sources using the same Whisper command, model and language. Editroom starts indexing when idle after a project opens or media is added or relinked. The transcripts stay in the local cache for search. To add visible captions to a sequence, use **Transcribe selected clip**.
 
 Use **Captions → Find in transcripts** or **Ctrl+F** to look up spoken words across the project. Results show surrounding words and source time. Play an occurrence from its source or jump to it when it is used on the timeline. Search ignores case and accents, and accepts a partial final word.
@@ -187,7 +189,7 @@ Use **Magic → Open edit plan** to review and apply a JSON plan against the cur
 {"steps":[{"tool":"add_marker","at":0.5},{"tool":"add_title","text":"Opening","start":1,"duration":2}]}
 ```
 
-Plans can use `split_clip`, `trim_clip`, `move_clip`, `set_speed`, `delete_clips`, `set_transition`, `add_marker`, `add_title` and `set_sequence`. Run `room_probe.py PROJECT --preview-magic-plan PLAN` to check a plan from the command line.
+Plans can use `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `set_speed`, `delete_clips`, `set_transition`, `add_marker`, `add_title` and `set_sequence`. Run `room_probe.py PROJECT --preview-magic-plan PLAN` to check a plan from the command line.
 
 Use **Magic → Enable local MCP** to let a local MCP client inspect and edit the open project. Use **Copy MCP endpoint path** in the same menu to get its connection file. Set up a local stdio server in your client with this configuration, substituting the actual script and endpoint paths.
 
@@ -197,7 +199,7 @@ Use **Magic → Enable local MCP** to let a local MCP client inspect and edit th
 
 For a source build, the bridge script is next to the executable. A DEB installation puts it in `/usr/libexec/editroom/`. For the Windows ZIP, use the full path to `bin\python.exe` as the command and `bin\editroom_mcp.py` as the script.
 
-The client can read the open project and media, preview an edit plan, apply a plan to the current revision, undo or redo, and control playback. Plan edits stay in the open project until you use **File → Save** and can be undone as a single edit. Disable **Enable local MCP** to disconnect the client. The connection listens on loopback and is off at startup.
+The client can read the open project and media, place a library source range, preview an edit plan, apply a plan to the current revision, undo or redo, and control playback. Plan edits stay in the open project until you use **File → Save** and can be undone as a single edit. Disable **Enable local MCP** to disconnect the client. The connection listens on loopback and is off at startup.
 
 Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.
 
