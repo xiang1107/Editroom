@@ -2251,9 +2251,22 @@ private:
         if (!wait.toBool()) reply({{"result", result}});
     }
 
+    QList<QPair<QString, QString>> builtInLooks() const {
+        return {{tr("Warm film"), "Warm film"}, {tr("Golden hour"), "Golden hour"},
+                {tr("Film print"), "Film print"}, {tr("Teal and orange"), "Teal and orange"},
+                {tr("Pastel"), "Pastel"}, {tr("Bleach bypass"), "Bleach bypass"},
+                {tr("Mono"), "Mono"}, {tr("Cool night"), "Cool night"}};
+    }
+
     void runMcpTool(const QString &tool, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (closing_ || !openButton_->isEnabled() || QApplication::activeModalWidget()) {
             reply({{"error", tr("Editroom is busy with another edit or dialog.")}});
+            return;
+        }
+        if (tool == "list_looks") {
+            QJsonArray looks;
+            for (const auto &look : builtInLooks()) looks.append(look.second);
+            reply({{"result", QJsonObject{{"looks", looks}}}});
             return;
         }
         if (room_.isEmpty()) {
@@ -3302,14 +3315,7 @@ private:
         auto *look = new QComboBox;
         look->setObjectName("gradeLook");
         look->addItem(tr("None"), QString{});
-        look->addItem(tr("Warm film"), "Warm film");
-        look->addItem(tr("Golden hour"), "Golden hour");
-        look->addItem(tr("Film print"), "Film print");
-        look->addItem(tr("Teal and orange"), "Teal and orange");
-        look->addItem(tr("Pastel"), "Pastel");
-        look->addItem(tr("Bleach bypass"), "Bleach bypass");
-        look->addItem(tr("Mono"), "Mono");
-        look->addItem(tr("Cool night"), "Cool night");
+        for (const auto &preset : builtInLooks()) look->addItem(preset.first, preset.second);
         const auto activeLook = existing.value("look").toString();
         if (!activeLook.isEmpty() && look->findData(activeLook) < 0)
             look->addItem(QFileInfo(activeLook).completeBaseName(), activeLook);
