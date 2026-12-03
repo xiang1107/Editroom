@@ -5819,11 +5819,7 @@ def run_magic_step(perform, project, step):
     elif name == "split_clip":
         perform(edit_copy, position("at"), clip)
     elif name == "trim_clip":
-        if "start" not in step and "end" not in step:
-            raise ValueError("Choose the start or end edge to trim")
-        for key, operation in (("start", "trim-head"), ("end", "trim-tail")):
-            if key in step:
-                perform(edit_copy, position(key), clip, operation)
+        perform(trim_group_copy, clip, {key: step[key] for key in ("start", "end") if key in step})
     elif name == "move_clip":
         destination_track = None
         if "track" in step:

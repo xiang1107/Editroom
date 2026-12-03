@@ -343,6 +343,18 @@ def verify_magic_plan(room):
             and room.read_bytes() == original,
             "Batch delete did not remove each linked clip once or changed a locked clip")
 
+    plan.write_text(json.dumps({"steps": [{"tool": "trim_clip", "clip_id": linked["id"],
+                                          "start": 0.8, "end": 1.7}]}), encoding="utf-8")
+    trimmed = room.with_name("linked trim plan.room")
+    result = json.loads(subprocess.check_output(
+        [*invocation, "--apply-magic-plan", str(plan), "--save-copy", str(trimmed)], encoding="utf-8"))
+    pair = result["editResult"]["clips"]
+    require({item["id"] for item in pair} == linked_ids
+            and all(item["start"] == 0.8 and item["duration"] == 0.9 and item["sourceStart"] == 0.3
+                    for item in pair)
+            and room.read_bytes() == original,
+            "The edit plan did not extend the video in-point and make the linked audio share both boundaries")
+
 
 def verify_background_scene_index(room):
     seen = set()
