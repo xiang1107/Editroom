@@ -55,6 +55,8 @@ REVISION = {"type": "string", "description": "Revision received from get_project
 TOOLS = (
     tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
     tool("list_media", "List source media in the open project.", read_only=True),
+    tool("get_frame", "Render a PNG of the current timeline at the playhead or a time in seconds.",
+         {"time": SECONDS}, read_only=True),
     tool("get_transcript", "Read timed speech, sentences and pauses in a source. Uses the configured local Whisper model if needed.",
          {"asset_id": ADD_CLIP_FIELDS["asset_id"], "words": FLAG}, ("asset_id",), read_only=True),
     tool("analyze_media", "Rate visual moments by detail, exposure, color and steadiness, or measure music beats.",
@@ -169,8 +171,14 @@ def handle_request(request, ask_desktop):
             if arguments.keys() - schema["properties"].keys() or set(schema["required"]) - arguments.keys():
                 raise ValueError("The tool arguments do not match its schema")
             desktop = ask_desktop(action, arguments)
-            result = dict(content=[dict(type="text", text=json.dumps(desktop, ensure_ascii=False))],
-                          structuredContent=desktop)
+            content = []
+            if action == "get_frame":
+                image = desktop.pop("image", None)
+                if not isinstance(image, str) or not image:
+                    raise ValueError("Editroom did not return the timeline image")
+                content.append(dict(type="image", mimeType="image/png", data=image))
+            content.append(dict(type="text", text=json.dumps(desktop, ensure_ascii=False)))
+            result = dict(content=content, structuredContent=desktop)
         except (OSError, ValueError) as error:
             result = dict(content=[dict(type="text", text=str(error))], isError=True)
     else:

@@ -3,6 +3,7 @@
 
 #include <QActionGroup>
 #include <QApplication>
+#include <QBuffer>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QAudioDevice>
 #include <QAudioOutput>
@@ -26,6 +27,7 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QInputDialog>
+#include <QImage>
 #include <QKeySequenceEdit>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -1722,11 +1724,69 @@ private:
         run(mcpAnalysisJob_, options);
     }
 
+    void readMcpFrame(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already analyzing media.")}});
+            return;
+        }
+        if (frames_ < 1 || fps_ <= 0) {
+            reply({{"error", tr("The timeline is empty.")}});
+            return;
+        }
+        const auto time = arguments.value("time");
+        if (!time.isUndefined() && (!time.isDouble() || !std::isfinite(time.toDouble()) || time.toDouble() < 0)) {
+            reply({{"error", tr("Choose a non-negative timeline time.")}});
+            return;
+        }
+        const int number = time.isUndefined()
+            ? std::clamp(position_, 0, frames_ - 1)
+            : qRound(std::min(time.toDouble() * fps_, static_cast<double>(frames_ - 1)));
+        mcpFrameFiles_ = std::make_unique<QTemporaryDir>(workspace_.filePath("mcp-frame-XXXXXX"));
+        if (!mcpFrameFiles_->isValid()) {
+            mcpFrameFiles_.reset();
+            reply({{"error", tr("Could not prepare the timeline frame.")}});
+            return;
+        }
+        mcpFrameInfo_ = {{"frame", number}, {"time", number / fps_}};
+        mcpAnalysisRevision_ = mcpRevision();
+        mcpAnalysisReply_ = reply;
+        run(mcpAnalysisJob_, {room_, "--render", mcpFrameFiles_->filePath("frame.png"), "--frame", QString::number(number),
+                             "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_});
+    }
+
+    void replyMcpFrame(const QString &filename, const LocalMcpEndpoint::Reply &reply) {
+        QImage image(filename, "PNG");
+        if (image.isNull()) {
+            reply({{"error", tr("Could not read the rendered timeline frame.")}});
+            return;
+        }
+        if (std::max(image.width(), image.height()) > 640)
+            image = image.scaled(640, 640, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QByteArray png;
+        QBuffer buffer(&png);
+        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+            reply({{"error", tr("Could not encode the timeline frame.")}});
+            return;
+        }
+        auto result = mcpFrameInfo_;
+        result.insert("revision", mcpAnalysisRevision_);
+        result.insert("width", image.width());
+        result.insert("height", image.height());
+        result.insert("image", QString::fromLatin1(png.toBase64()));
+        reply({{"result", result}});
+    }
+
     void finishMcpAnalysis(bool ok) {
         const auto reply = std::exchange(mcpAnalysisReply_, {});
         const auto cutPreview = std::exchange(mcpCutPreview_, {});
         mcpCutOptions_.reset();
         mcpTranscriptActive_.reset();
+        if (const auto frame = std::move(mcpFrameFiles_)) {
+            if (ok) replyMcpFrame(frame->filePath("frame.png"), reply);
+            else reply({{"error", backendError(mcpAnalysisJob_)}});
+            if (closing_) operationFinished();
+            return;
+        }
         auto result = QJsonDocument::fromJson(mcpAnalysisJob_.readAllStandardOutput()).object();
         if (ok && !result.isEmpty()) {
             result.insert("revision", mcpAnalysisRevision_);
@@ -1770,6 +1830,8 @@ private:
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
+        } else if (tool == "get_frame") {
+            readMcpFrame(arguments, reply);
         } else if (tool == "get_transcript") {
             getMcpTranscript(arguments, reply);
         } else if (tool == "analyze_media") {
@@ -4725,6 +4787,8 @@ private:
     std::optional<bool> mcpCutPreview_;
     std::unique_ptr<QTemporaryFile> mcpCutOptions_;
     std::unique_ptr<QTemporaryFile> mcpTranscriptActive_;
+    std::unique_ptr<QTemporaryDir> mcpFrameFiles_;
+    QJsonObject mcpFrameInfo_;
     LocalMcpEndpoint::Reply mcpAnalysisReply_;
     QString mcpAnalysisRevision_;
     LocalMcpEndpoint::Reply mcpPreviewReply_;
