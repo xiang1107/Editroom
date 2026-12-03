@@ -18,12 +18,15 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QCommandLineParser>
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFontComboBox>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QInputDialog>
@@ -48,6 +51,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpressionValidator>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
@@ -59,6 +63,7 @@
 #include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
+#include <QTextBoundaryFinder>
 #include <QTimer>
 #include <QUrl>
 #include <QVideoWidget>
@@ -1810,6 +1815,10 @@ private:
     }
 
     void replyMcpSourceSheet(QJsonObject source, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisRevision_ == mcpRevision()) {
+            const auto note = readMediaNote(mcpMediaPath(source.value("asset_id").toString()));
+            if (!note.isEmpty()) source.insert("notes", note);
+        }
         const auto frames = source.take("frames").toArray();
         if (frames.isEmpty() || frames.size() > 12) {
             reply({{"error", tr("Could not read the source pictures.")}});
@@ -1899,6 +1908,80 @@ private:
         if (closing_) operationFinished();
     }
 
+    QString mcpMediaPath(const QString &assetId) const {
+        for (int index = 0; index < mediaList_->count(); ++index) {
+            const auto *item = mediaList_->item(index);
+            if (item->data(AssetIdRole).toString().compare(assetId, Qt::CaseInsensitive) == 0)
+                return item->data(AssetPathRole).toString();
+        }
+        return {};
+    }
+
+    QString mediaNoteFile(const QString &source) const {
+        if (source.isEmpty()) return {};
+        const QFileInfo file(source);
+        const auto canonical = file.canonicalFilePath();
+        if (canonical.isEmpty() || !file.isFile()) return {};
+        const auto data = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        if (data.isEmpty()) return {};
+        const QJsonArray version{canonical, QString::number(file.size()),
+                                 QString::number(file.lastModified().toMSecsSinceEpoch())};
+        const auto key = QCryptographicHash::hash(QJsonDocument(version).toJson(QJsonDocument::Compact),
+                                                   QCryptographicHash::Sha256).toHex();
+        return QDir(data).filePath("media-notes/" + QString::fromLatin1(key) + ".txt");
+    }
+
+    QString readMediaNote(const QString &source) const {
+        const auto filename = mediaNoteFile(source);
+        if (filename.isEmpty()) return {};
+        QFile note(filename);
+        if (!note.open(QIODevice::ReadOnly)) return {};
+        return QString::fromUtf8(note.readAll());
+    }
+
+    QJsonArray mediaWithNotes(const QJsonArray &assets) const {
+        QHash<QString, QString> paths;
+        for (int index = 0; index < mediaList_->count(); ++index) {
+            const auto *item = mediaList_->item(index);
+            paths.insert(item->data(AssetIdRole).toString().toLower(), item->data(AssetPathRole).toString());
+        }
+        QJsonArray media;
+        for (const auto &entry : assets) {
+            auto asset = entry.toObject();
+            const auto note = readMediaNote(paths.value(asset.value("id").toString().toLower()));
+            if (!note.isEmpty()) asset.insert("notes", note);
+            media.append(asset);
+        }
+        return media;
+    }
+
+    void saveMcpMediaNote(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto id = arguments.value("asset_id").toString();
+        const auto text = arguments.value("notes").toString().trimmed();
+        if (id.isEmpty() || text.isEmpty()) {
+            reply({{"error", tr("Choose a library item and enter notes about the source.")}});
+            return;
+        }
+        const auto filename = mediaNoteFile(mcpMediaPath(id));
+        if (filename.isEmpty()) {
+            reply({{"error", tr("Choose a library item with a reachable source file.")}});
+            return;
+        }
+        QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme, text);
+        int limit = 0;
+        for (int count = 0; count < 800 && limit < text.size(); ++count)
+            limit = boundaries.toNextBoundary();
+        const auto bounded = text.left(limit);
+        const auto utf8 = bounded.toUtf8();
+        QSaveFile file(filename);
+        if (!QDir().mkpath(QFileInfo(filename).absolutePath()) || !file.open(QIODevice::WriteOnly)
+            || file.write(utf8) != utf8.size() || !file.commit()) {
+            reply({{"error", tr("Could not save the note on this computer.")}});
+            return;
+        }
+        reply({{"result", QJsonObject{{"asset_id", id}, {"notes", bounded}, {"revision", mcpRevision()}}}});
+    }
+
     void runMcpTool(const QString &tool, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (closing_ || !openButton_->isEnabled() || QApplication::activeModalWidget()) {
             reply({{"error", tr("Editroom is busy with another edit or dialog.")}});
@@ -1921,10 +2004,12 @@ private:
             }
             auto result = mcpPosition();
             if (tool == "get_project") result.insert("project", project);
-            else result.insert("media", project.value("assets"));
+            else result.insert("media", mediaWithNotes(project.value("assets").toArray()));
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
+        } else if (tool == "note_media") {
+            saveMcpMediaNote(arguments, reply);
         } else if (tool == "look_at_media") {
             lookAtMcpMedia(arguments, reply);
         } else if (tool == "get_frame") {

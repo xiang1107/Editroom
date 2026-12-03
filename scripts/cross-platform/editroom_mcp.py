@@ -54,7 +54,9 @@ PLAN = {
 REVISION = {"type": "string", "description": "Revision received from get_project or preview_edit_plan."}
 TOOLS = (
     tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
-    tool("list_media", "List source media in the open project.", read_only=True),
+    tool("list_media", "List source media in the open project and any saved source notes.", read_only=True),
+    tool("note_media", "Save or replace a local note about a library source. Include source times when useful.",
+         {"asset_id": ADD_CLIP_FIELDS["asset_id"], "notes": TEXT}, ("asset_id", "notes")),
     tool("look_at_media", "View a still or a contact sheet of a library video, with each picture labeled in source seconds.",
          {"asset_id": ADD_CLIP_FIELDS["asset_id"], "frames": {"type": "integer", "minimum": 1, "maximum": 12},
           "times": {"type": "array", "minItems": 1, "maxItems": 12,
