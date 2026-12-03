@@ -2890,15 +2890,15 @@ def placed_clips(clips, offset):
     return copies
 
 
-def speed_copy(room, destination, selected_clip, rate):
-    return retime_copy(room, destination, selected_clip, {"speed": float(playback_rate(rate))})
+def speed_copy(room, destination, selected_clip, rate, *, sticky=False):
+    return retime_copy(room, destination, selected_clip, {"speed": float(playback_rate(rate))}, sticky=sticky)
 
 
-def speed_ramp_copy(room, destination, selected_clip, value):
+def speed_ramp_copy(room, destination, selected_clip, value, *, sticky=False):
     effect = json.loads(value)
     if effect is not None:
         SpeedRamp(effect, 1)
-    return retime_copy(room, destination, selected_clip, {"ramp": effect})
+    return retime_copy(room, destination, selected_clip, {"ramp": effect}, sticky=sticky)
 
 
 def source_ramp_settings(clip, request):
@@ -2932,7 +2932,7 @@ def source_ramp_settings(clip, request):
     return {"speed": speed, "ramp": {"startSpeed": around, "endSpeed": around}}, (in_start, in_end, out_start, out_end)
 
 
-def retime_copy(room, destination, selected_clip, settings=None, *, ramp_request=None):
+def retime_copy(room, destination, selected_clip, settings=None, *, ramp_request=None, sticky=False):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -2946,11 +2946,14 @@ def retime_copy(room, destination, selected_clip, settings=None, *, ramp_request
         settings, points = source_ramp_settings(selected, ramp_request)
     fps = Fraction(load_timeline(room, saved)["fps"])
     affected = {clip["trackID"].lower() for clip in group if clip["id"] in edit_ids}
+    edited = {}
     for track in affected:
         ordered = sorted((clip for clip in project["clips"] if clip["trackID"].lower() == track),
                          key=lambda clip: clip["start"])
         offset, previous_end = 0, 0
         for clip in ordered:
+            if sticky:
+                clip = dict(clip)
             start, duration = (Fraction(str(clip[key])) for key in ("start", "duration"))
             if clip["id"] in edit_ids:
                 start += offset
@@ -2981,8 +2984,15 @@ def retime_copy(room, destination, selected_clip, settings=None, *, ramp_request
             start = max(start, previous_end)
             clip["start"] = float(start)
             previous_end = start + duration
+            if clip["id"] in edit_ids:
+                edited[clip["id"]] = clip
+    if sticky:
+        changed = carry_sticky_edges(project, edited, fps)
+        if changed is None:
+            raise ValueError("A neighboring or locked clip blocks the speed change")
+        project["clips"] = [changed.get(clip["id"], clip) for clip in project["clips"]]
     return dict(write_project_copy(saved, room, destination), focusClip=selected["id"],
-                editResult={"clips": [clip for clip in group if clip["id"] in edit_ids]})
+                editResult={"clips": [edited[clip["id"]] for clip in group if clip["id"] in edit_ids]})
 
 
 def reverse_copy(room, destination, selected_clip):
@@ -7301,7 +7311,7 @@ def main():
     edits.add_argument("--drag-trim", nargs=2, metavar=("EDGE", "FRAMES"),
                        help="Move a linked clip edge by a relative number of frames")
     parser.add_argument("--sticky-edges", action="store_true",
-                        help="Carry adjacent clips when dragging a clip edge")
+                        help="Carry adjacent clips when trimming or changing speed")
     edits.add_argument("--trim-head", type=int, metavar="FRAME", help="Trim the selected clip start")
     edits.add_argument("--trim-tail", type=int, metavar="FRAME", help="Trim the selected clip end")
     edits.add_argument("--place-source", metavar="SETTINGS_JSON", help="Place a library item or range on the timeline")
@@ -7604,8 +7614,8 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if args.sticky_edges and not args.drag_trim:
-        parser.error("--sticky-edges requires --drag-trim")
+    if args.sticky_edges and not (args.drag_trim or args.clip_speed is not None or args.speed_ramp is not None):
+        parser.error("--sticky-edges requires --drag-trim, --clip-speed or --speed-ramp")
     if operation in ("trim-head", "trim-tail", "trim-clip", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
@@ -7809,14 +7819,16 @@ def main():
         elif args.reverse_clip:
             timeline = reverse_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif operation == "speed":
-            timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed)
+            timeline = speed_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_speed,
+                                  sticky=args.sticky_edges)
         elif args.set_speed_ramp is not None:
             request = json.loads(args.set_speed_ramp)
             if not isinstance(request, dict):
                 raise ValueError("Give ramp settings as an object")
             timeline = retime_copy(room, args.save_copy.resolve(), args.selected_clip, ramp_request=request)
         elif operation == "speed-ramp":
-            timeline = speed_ramp_copy(room, args.save_copy.resolve(), args.selected_clip, args.speed_ramp)
+            timeline = speed_ramp_copy(room, args.save_copy.resolve(), args.selected_clip, args.speed_ramp,
+                                       sticky=args.sticky_edges)
         elif operation == "attach-transcript":
             timeline = attach_transcript_copy(room, args.save_copy.resolve(), args.selected_clip,
                                               args.attach_transcript.resolve())

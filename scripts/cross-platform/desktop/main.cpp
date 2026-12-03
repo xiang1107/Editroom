@@ -3219,7 +3219,7 @@ private:
                 ramp[keys[index]] = inputs[index]->value() / (index < 4 ? 1 : 100);
             json = QString::fromUtf8(QJsonDocument(ramp).toJson(QJsonDocument::Compact));
         }
-        applyTimelineEdit({"--speed-ramp", json, "--selected-clip", id});
+        applySpeedEdit("--speed-ramp", json, id);
     }
 
     void setClipSpeed() {
@@ -3231,7 +3231,13 @@ private:
         const auto percent = QInputDialog::getDouble(this, tr("Clip speed"), tr("Playback speed (%)"),
                                                     oldPercent, 5, 10000, 2, &ok);
         if (ok && std::abs(oldPercent - percent) >= 0.005)
-            applyTimelineEdit({"--clip-speed", QString::number(percent / 100, 'g', 12), "--selected-clip", id});
+            applySpeedEdit("--clip-speed", QString::number(percent / 100, 'g', 12), id);
+    }
+
+    void applySpeedEdit(const QString &option, const QString &value, const QString &id) {
+        QStringList edit{option, value, "--selected-clip", id};
+        if (stickyEdgesAction_->isChecked()) edit << "--sticky-edges";
+        applyTimelineEdit(edit);
     }
 
     void setClipFraming() {

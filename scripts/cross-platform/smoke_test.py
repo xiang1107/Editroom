@@ -3233,6 +3233,53 @@ def verify_speed(room, invocation, tool, melt=None):
             "Slower audio did not preserve the original pitch")
 
 
+def verify_sticky_speed(room, invocation):
+    before = room.read_bytes()
+    saved = json.loads(before)
+    project = saved["project"]
+    base, video, audio, locked = project["clips"]
+    link = uid("sticky speed links")
+    follower = dict(base, id=uid("sticky speed follower"), trackID=video["trackID"],
+                    start=2, duration=0.4, linkID=link)
+    partner = dict(audio, id=uid("sticky speed partner"), start=2.1, duration=0.3, linkID=link)
+    later = dict(base, id=uid("sticky speed later"), trackID=video["trackID"], start=2.8, duration=0.2)
+    project["clips"].extend((follower, partner, later))
+    source = room.with_name("sticky speed source.room")
+    source.write_text(json.dumps(saved), encoding="utf-8")
+
+    def edit(name, *options):
+        output = room.with_name(f"sticky speed {name}.room")
+        subprocess.run([*invocation[:-1], str(source), "--selected-clip", video["id"], "--sticky-edges",
+                        *options, "--save-copy", str(output)], check=True, capture_output=True)
+        return json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+
+    edited = edit("fixed", "--clip-speed", "2")
+    require(edited[1]["duration"] == 0.5 and edited[1]["sourceStart"] == video["sourceStart"]
+            and edited[2]["speed"] == 2 and edited[2]["linkID"] == audio["linkID"]
+            and edited[4] == dict(follower, start=1.5) and edited[5] == dict(partner, start=1.6)
+            and edited[6] == later and edited[3] == locked,
+            "Sticky fixed speed left a gap, lost the linked offset, or moved a separated or locked clip")
+
+    curve = dict(inFrom=0.55, inTo=0.7, outFrom=1.2, outTo=1.4, startSpeed=2, endSpeed=2)
+    edited = edit("ramp", "--speed-ramp", json.dumps(curve))
+    cut = round((edited[1]["start"] + edited[1]["duration"]) * FPS)
+    require(edited[1]["ramp"] == curve and edited[2]["ramp"]["startSpeed"] == 2
+            and cut < round(follower["start"] * FPS)
+            and round(edited[4]["start"] * FPS) == cut and round(edited[5]["start"] * FPS) == cut + 3
+            and edited[6] == later and room.read_bytes() == before,
+            "Sticky speed ramp did not keep the following linked pair attached to the change")
+
+    locked_source = room.with_name("sticky speed locked source.room")
+    locked["linkID"] = link
+    locked_source.write_text(json.dumps(saved), encoding="utf-8")
+    output = room.with_name("sticky speed blocked.room")
+    failed = subprocess.run([*invocation[:-1], str(locked_source), "--selected-clip", video["id"],
+                             "--sticky-edges", "--clip-speed", "2", "--save-copy", str(output)],
+                            capture_output=True)
+    require(failed.returncode != 0 and b"locked clip blocks the speed change" in failed.stderr
+            and not output.exists(), "Sticky speed applied some changes despite a locked linked follower")
+
+
 def verify_freeze(room, invocation, tool, melt=None):
     before = room.read_bytes()
     original = json.loads(before)
@@ -5001,6 +5048,8 @@ def main():
         print("PASS: reversed linked sound and picture, legacy restore, split, marked export and freeze", flush=True)
         verify_speed(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: linked speed changes, source trims, pitch, split playback and marked export", flush=True)
+        verify_sticky_speed(room, invocation)
+        print("PASS: sticky fixed speed and speed ramps keep touching linked clips attached", flush=True)
         verify_freeze(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: freeze frame ripple, trimmed source, linked audio, fades and marked export", flush=True)
         verify_music_beats(room, tool, None if args.prepare_only else melt)

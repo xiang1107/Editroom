@@ -121,7 +121,7 @@ Use **Edit → Set speed ramp** to set the starting and ending speeds and the fo
 
 Drag either edge of a clip to trim it directly on the timeline. Edges on linked, unlocked clips move by the same number of frames. The drag stops at the nearest clip or the source media boundary, and one undo restores the previous edges.
 
-Enable **Edit → Sticky edges** or press **R** to move touching clips along with the trimmed edge. Trimming an attached start keeps the clip in place and changes which source frames it contains. Following clips and their linked partners move together until the edit reaches a locked or overlapping clip.
+Enable **Edit → Sticky edges** or press **R** to move touching clips along with the trimmed edge. Trimming an attached start keeps the clip in place and changes which source frames it contains. Fixed speed and speed ramps also carry touching clips and their linked partners. If a locked or stationary clip prevents a speed change, the edit reports what blocked it.
 
 Select an audio clip or a video with linked audio and use **Captions → Transcribe selected clip** to generate timed captions on this computer. Install the [whisper.cpp command-line tool](https://github.com/ggml-org/whisper.cpp/tree/v1.8.2) and select its executable and a [GGML Whisper model](https://huggingface.co/ggerganov/whisper.cpp/tree/main) the first time. Choose `auto` to detect the spoken language, or enter a code such as `en` or `zh`. Choose a multilingual model for languages besides English. Editroom transcribes the original audio file, so words retain their source timestamps through later cuts. The project keeps the transcript when it is reopened or moved.
 
