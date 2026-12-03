@@ -4172,6 +4172,16 @@ def verify_audio_fades(room, tool, melt):
         require(abs(ratio - expected) < 0.09, f"Unexpected fade ratio {ratio:.3f} at {seconds}s")
     ratio = tone_amplitude(faded, 1.7, 880) / tone_amplitude(reference, 1.7, 880)
     require(abs(ratio - 1) < 0.02, "Fade on one clip changed a different track")
+    combined = room.with_name("audio gain and fades.room")
+    command = json.dumps({"gain_db": -6, "fade_in": 0.5, "fade_out": 0.5})
+    combined_plan = json.loads(subprocess.check_output(
+        [*edit, "--set-audio", command, "--save-copy", str(combined)]))
+    require(combined_plan["editResult"]["clips"] == [dict(clip, gainDB=-6, fadeIn=0.5, fadeOut=0.5)],
+            "Combining sound level and fades changed other clip properties")
+    subprocess.run([*args, str(combined), "--render", str(combined.with_suffix(".wav")), "--melt", melt], check=True)
+    rendered = mono_samples(tool, combined.with_suffix(".wav"))
+    gain = tone_amplitude(rendered, 1.15, 440) / tone_amplitude(reference, 1.15, 440)
+    require(abs(gain - 10 ** (-6 / 20)) < 0.04, "Rendered audio did not apply the gain within the fades")
     marked = room.with_name("cropped-audio-fades.wav")
     subprocess.run([*args, str(destination), "--render", str(marked), "--export-range", "18", "57",
                     "--melt", melt], check=True)

@@ -2235,6 +2235,29 @@ def clip_fades_copy(room, destination, clip_id, fade_options, kind="audio"):
     return write_project_copy(saved, room, destination)
 
 
+def clip_audio_settings_copy(room, destination, clip_id, request):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    clip = editable_clip(saved["project"], clip_id)
+    if not isinstance(request, dict):
+        raise ValueError("Give sound level or fade settings")
+    keys = {"gain_db": "gainDB", "fade_in": "fadeIn", "fade_out": "fadeOut"}
+    changes = {}
+    for name, field in keys.items():
+        if name not in request:
+            continue
+        value = request[name]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Choose a numeric value for {name}")
+        changes[field] = edit_gain(min(12, max(-60, value))) if name == "gain_db" else value
+    if not changes:
+        raise ValueError("Give gain_db, fade_in or fade_out")
+    clip.update(changes)
+    if "fadeIn" in changes or "fadeOut" in changes:
+        limit_fades(clip)
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"], editResult={"clips": [clip]})
+
+
 def track_duck_copy(room, destination, track_id, voice_id, amount):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -6486,6 +6509,7 @@ def main():
     parser.add_argument("--voice-model", type=Path, help="UVR .onnx model for local voice separation")
     parser.add_argument("--voice-cache", type=Path, help="Directory to store generated vocal tracks")
     edits.add_argument("--clip-gain", metavar="DB", help="Change the selected audio clip's gain")
+    edits.add_argument("--set-audio", metavar="JSON", help="Apply clip gain and fades as one edit")
     edits.add_argument("--audio-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
                        help="Set both fades for the selected audio clip")
     edits.add_argument("--video-fades", nargs=4, metavar=("IN_SECONDS", "IN_CURVE", "OUT_SECONDS", "OUT_CURVE"),
@@ -6682,6 +6706,8 @@ def main():
         operation = "audio-fades"
     if args.video_fades is not None:
         operation = "video-fades"
+    if args.set_audio is not None:
+        operation = "set-audio"
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
@@ -6726,7 +6752,7 @@ def main():
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
-    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "update-title", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
@@ -6872,6 +6898,8 @@ def main():
                                             args.voice_cache, args.ffmpeg)
         elif operation == "clip-gain":
             timeline = clip_gain_copy(room, args.save_copy.resolve(), args.selected_clip, edit_gain(args.clip_gain))
+        elif operation == "set-audio":
+            timeline = clip_audio_settings_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.set_audio))
         elif operation == "audio-fades":
             timeline = clip_fades_copy(room, args.save_copy.resolve(), args.selected_clip, args.audio_fades)
         elif operation == "video-fades":
