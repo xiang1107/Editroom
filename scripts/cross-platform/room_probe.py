@@ -2348,7 +2348,8 @@ def clip_transition_copy(room, destination, clip_id, kind, seconds):
             make_transition_room(project, clip, previous, duration, fps)
     else:
         raise ValueError("Choose a supported transition")
-    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
+    return dict(write_project_copy(saved, room, destination), focusClip=clip["id"],
+                editResult={"clips": [clip]})
 
 
 def clip_framing_copy(room, destination, clip_id, values):
@@ -5446,7 +5447,7 @@ MAGIC_PLAN_FIELDS = {
     "move_clip": (("clip_id", "start"), ("track",)),
     "set_speed": (("clip_id", "speed"), ()),
     "delete_clips": (("clip_ids",), ("ripple",)),
-    "set_transition": (("clip_id", "kind"), ("duration",)),
+    "set_transition": (("clip_id",), ("kind", "duration")),
     "add_marker": (("at",), ()),
     "add_title": (("text",), ("start", "duration")),
     "set_sequence": ((), ("width", "height", "fps", "hdr")),
@@ -5822,7 +5823,7 @@ def run_magic_step(perform, project, step):
         for target in targets:
             perform(delete_copy, target, ripple=ripple)
     elif name == "set_transition":
-        perform(clip_transition_copy, clip, text("kind"), numeric("duration", 0.5))
+        perform(clip_transition_copy, clip, text("kind") if "kind" in step else "dissolve", numeric("duration", 0.5))
     elif name == "add_marker":
         perform(marker_copy, add=position("at"))
     elif name == "add_title":
