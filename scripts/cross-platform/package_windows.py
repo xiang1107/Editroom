@@ -86,8 +86,6 @@ def verify(bundle, directory):
     system = Path(os.environ["SystemRoot"]) / "System32"
     environment["PATH"] = os.pathsep.join(map(str, (bin_dir, system)))
     environment["QT_QPA_PLATFORM"] = "offscreen"
-    subprocess.run([str(bin_dir / "Editroom.exe"), "--help"], cwd=directory, env=environment,
-                   check=True, timeout=30)
     subprocess.run([str(bin_dir / "python.exe"), "-I", "-B", str(bin_dir / "editroom_mcp.py"), "--help"],
                    cwd=directory, env=environment, stdout=subprocess.DEVNULL, check=True, timeout=30)
     test_scripts = directory / "test scripts"
@@ -101,6 +99,9 @@ def verify(bundle, directory):
     subprocess.run([str(bin_dir / "python.exe"), "-I", "-B", str(bin_dir / "room_probe.py"),
                     str(directory / "media tests" / "basic.room")], cwd=directory, env=environment,
                    stdout=subprocess.DEVNULL, check=True, timeout=30)
+    subprocess.run([str(bin_dir / "Editroom.exe"), "--check-preview",
+                    str(directory / "media tests" / "basic.room")],
+                   cwd=directory, env=environment, check=True, timeout=45)
 
 
 def main():

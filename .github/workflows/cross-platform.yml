@@ -31,10 +31,10 @@ jobs:
           cmake --build build/ci-desktop
       - name: Run the timeline and media suite
         run: python3 -B scripts/cross-platform/smoke_test.py build/ci-media
-      - name: Start the Qt app
+      - name: Open a project and render a preview in the Qt app
         env:
           QT_QPA_PLATFORM: offscreen
-        run: build/ci-desktop/bin/editroom-desktop --help
+        run: timeout 45s build/ci-desktop/bin/editroom-desktop --check-preview build/ci-media/basic.room
       - name: Build and check the Ubuntu package
         env:
           QT_QPA_PLATFORM: offscreen
@@ -42,7 +42,7 @@ jobs:
           cpack --config build/ci-desktop/CPackConfig.cmake -B build/packages
           sudo apt-get install -y ./build/packages/editroom-desktop_*_amd64.deb
           desktop-file-validate /usr/share/applications/com.wonderassembly.Editroom.desktop
-          editroom-desktop --help
+          timeout 45s editroom-desktop --check-preview build/ci-media/basic.room
           python3 -B /usr/libexec/editroom/room_probe.py build/ci-media/basic.room
           python3 -I -B /usr/libexec/editroom/editroom_mcp.py --help
 
@@ -70,13 +70,13 @@ jobs:
           cmake --build build/ci-hdr-desktop --parallel
           cpack --config build/ci-hdr-desktop/CPackConfig.cmake -B build/hdr-packages
           sudo apt-get install -y --no-install-recommends ./build/hdr-packages/editroom-desktop_*_amd64.deb
-          editroom-desktop --help
           /usr/libexec/editroom/editroom-melt --version
       - name: Verify SDR effects and 10-bit HDR exports with the installed engine
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
           python3 -B scripts/cross-platform/smoke_test.py build/ci-hdr-media --melt /usr/libexec/editroom/editroom-melt
+          timeout 45s editroom-desktop --check-preview "build/ci-hdr-media/HLG sequence.room"
           python3 -I -B /usr/libexec/editroom/room_probe.py "build/ci-hdr-media/HLG sequence.room" \
             --render build/ci-hdr-media/installed-default.mp4
           ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt,color_transfer \

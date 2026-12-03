@@ -217,7 +217,7 @@ CMake prefers Qt 6 and can also build with Qt 5. Both require Qt Multimedia and 
 
 Use `delete_clips` to remove several clips and their linked items in one edit. Set `ripple` to close the resulting gaps on the affected tracks. The result reports the deleted clip IDs.
 
-The [cross-platform workflow](../../.github/workflows/cross-platform.yml) compiles and starts the Qt application and runs the same media suite on Ubuntu and a native Windows runner when the branch is pushed or reviewed.
+The [cross-platform workflow](../../.github/workflows/cross-platform.yml) runs the media suite and checks that the packaged application opens a project and displays its first preview frame on Ubuntu and on a native Windows runner. To check a package locally, run its executable with `--check-preview` and the path to a nonempty `.room` project. The app closes with a nonzero exit code if opening or rendering fails.
 
 ### Ubuntu x64
 

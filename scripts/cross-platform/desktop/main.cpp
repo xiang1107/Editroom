@@ -466,6 +466,13 @@ public:
         });
     }
 
+    void checkStartupPreview(const QString &filename) {
+        checkingStartupPreview_ = true;
+        openRoom(filename);
+    }
+
+    bool startupPreviewVerified() const { return startupPreviewVerified_; }
+
     void editTimeline(const QString &operation, int destination = -1, const QString &track = {}) {
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         const bool moving = operation == "--move-to";
@@ -1161,7 +1168,8 @@ private:
 
     QString nextWorkingCopy() {
         if (workspace_.isValid()) return workspace_.filePath(QString("revision-%1.room").arg(++revisionNumber_));
-        QMessageBox::warning(this, tr("Editroom"), tr("Could not create a folder for the working project."));
+        const auto error = tr("Could not create a folder for the working project.");
+        if (!finishStartupPreviewCheck(error)) QMessageBox::warning(this, tr("Editroom"), error);
         return {};
     }
 
@@ -4680,7 +4688,7 @@ private:
             afterSave_ = {};
             if (loadMode_ == LoadMode::Import) pendingImport_.clear();
             if (agentReply) agentReply({{"error", details}});
-            else QMessageBox::warning(this, projectErrorTitle(), details);
+            else if (!finishStartupPreviewCheck(details)) QMessageBox::warning(this, projectErrorTitle(), details);
             operationFinished();
             if (resume && frames_ && !closing_) beginPlayback();
             return;
@@ -4789,6 +4797,7 @@ private:
             previewState_->clear();
             positionLabel_->clear();
             preview_->showFrame({}, tr("The timeline is empty"));
+            finishStartupPreviewCheck(tr("The timeline is empty."));
         }
         const auto name = QFileInfo(document_).fileName();
         if (project.skippedImport)
@@ -4836,11 +4845,21 @@ private:
 
     QString previewFile() const { return previewDir_.filePath("preview.png"); }
 
+    bool finishStartupPreviewCheck(const QString &error = {}) {
+        if (!std::exchange(checkingStartupPreview_, false)) return false;
+        startupPreviewVerified_ = error.isEmpty();
+        if (!startupPreviewVerified_) qCritical("%s", qPrintable(error));
+        QTimer::singleShot(0, this, [this] { close(); });
+        return true;
+    }
+
     void renderFrame() {
         if (closing_ || playbackWanted_ || !frames_ || previewJob_.state() != QProcess::NotRunning) return;
         if (!previewDir_.isValid()) {
             previewState_->clear();
-            preview_->showFrame({}, tr("Could not create a temporary directory for previews."));
+            const auto error = tr("Could not create a temporary directory for previews.");
+            preview_->showFrame({}, error);
+            finishStartupPreviewCheck(error);
             return;
         }
         QFile::remove(previewFile());
@@ -4856,10 +4875,14 @@ private:
                 QPixmap pixmap;
                 QFile frame(previewFile());
                 if (ok && frame.open(QIODevice::ReadOnly)) pixmap.loadFromData(frame.readAll(), "PNG");
-                if (!pixmap.isNull())
+                if (!pixmap.isNull()) {
                     preview_->showFrame(pixmap);
-                else
-                    preview_->showFrame({}, ok ? tr("Could not decode the preview image.") : backendError(previewJob_));
+                    finishStartupPreviewCheck();
+                } else {
+                    const auto error = ok ? tr("Could not decode the preview image.") : backendError(previewJob_);
+                    preview_->showFrame({}, error);
+                    finishStartupPreviewCheck(error);
+                }
             } else if (!seekTimer_.isActive()) {
                 seekTimer_.start();
             }
@@ -5322,6 +5345,8 @@ private:
     QString melt_;
     QString ffprobe_;
     QString ffmpeg_;
+    bool checkingStartupPreview_ = false;
+    bool startupPreviewVerified_ = false;
     QString room_;
     QString document_;
     QString documentHash_;
@@ -5574,6 +5599,7 @@ int main(int argc, char **argv) {
     parser.setApplicationDescription("Editroom cross-platform media prototype");
     parser.addHelpOption();
     parser.addPositionalArgument("project", "An Editroom .room project to open.", "[project]");
+    parser.addOption({"check-preview", "Open a nonempty project, render its first preview frame, and exit."});
     parser.addOption({"python", "Python executable for the media backend.", "path", python});
     auto melt = bundledProgram("melt.exe");
 #ifdef EDITROOM_INSTALLED_MELT
@@ -5588,8 +5614,16 @@ int main(int argc, char **argv) {
     parser.addOption({"ffmpeg", "FFmpeg executable for measurement.", "path", ffmpeg.isEmpty() ? QString("ffmpeg") : ffmpeg});
     parser.process(app);
 
+    const auto projects = parser.positionalArguments();
+    const bool checkPreview = parser.isSet("check-preview");
+    if (checkPreview && projects.size() != 1) {
+        qCritical("--check-preview requires one .room project.");
+        return 2;
+    }
     EditorWindow window(parser.value("python"), parser.value("melt"), parser.value("ffprobe"), parser.value("ffmpeg"));
     window.show();
-    if (!parser.positionalArguments().isEmpty()) window.openRoom(parser.positionalArguments().constFirst());
-    return app.exec();
+    if (checkPreview) window.checkStartupPreview(projects.constFirst());
+    else if (!projects.isEmpty()) window.openRoom(projects.constFirst());
+    const int exitCode = app.exec();
+    return checkPreview && !window.startupPreviewVerified() && exitCode == 0 ? 1 : exitCode;
 }
