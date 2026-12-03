@@ -2413,7 +2413,8 @@ private:
         } else if (tool == "set_transform") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
             applyMcpClipEdit({"--set-transform", json}, arguments, reply);
-        } else if (tool == "split_clip" || tool == "set_speed" || tool == "set_sequence" || tool == "set_transition") {
+        } else if (tool == "split_clip" || tool == "set_speed" || tool == "set_sequence"
+                   || tool == "set_transition" || tool == "add_title") {
             applyMcpPlanStep(tool, arguments, reply);
         } else if (tool == "trim_clip") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));

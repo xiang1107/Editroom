@@ -3610,9 +3610,9 @@ def solid_color(color):
     return "0x" + "".join(f"{round(value * 255):02x}" for value in channels)
 
 
-def visual_spot(project, start_frame, length, fps):
+def visual_spot(project, start_frame, length, fps, *, above_primary=False):
     best = None
-    for track in project["videoTracks"]:
+    for track in project["videoTracks"][int(above_primary):]:
         if track.get("locked") or track.get("hidden"):
             continue
         intervals = []
@@ -3657,7 +3657,8 @@ def title_style(style):
     return style
 
 
-def title_copy(room, destination, data, *, position=None, seconds=None, selected_clip=None):
+def title_copy(room, destination, data, *, position=None, seconds=None, selected_clip=None,
+               overlay=False, requested_track=None):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -3670,18 +3671,32 @@ def title_copy(room, destination, data, *, position=None, seconds=None, selected
         return write_project_copy(saved, room, destination)
 
     timeline = load_timeline(room, saved)
-    if not 0 <= position <= timeline["frames"]:
+    if position < 0 or (not overlay and position > timeline["frames"]):
         raise ValueError("Place the playhead within the timeline")
     fps = Fraction(timeline["fps"])
     length = frame(seconds, fps)
-    if length < 1:
-        raise ValueError("A title must last at least one frame")
-    track, start = visual_spot(project, position, length, fps)
+    if length < 1 or position + length > 2_147_483_647:
+        raise ValueError("The title must occupy at least one frame and fit within the timeline")
+    if requested_track is not None:
+        track = media_placement_track(project, "video", requested_track)
+        start = position
+    else:
+        track, start = visual_spot(project, position, length, fps, above_primary=overlay)
+        if overlay and start != position:
+            overlay_track = new_track("video")
+            project["videoTracks"].append(overlay_track)
+            track, start = overlay_track["id"], position
     clip = make_clip("text", track, float(start / fps), float(length / fps))
     clip["text"] = title_style(dict(clip["text"], **style))
-    project["clips"].append(clip)
+    if requested_track is None:
+        project["clips"].append(clip)
+    else:
+        overwrite_clips(project, [clip])
     project["settingsLocked"] = True
-    return dict(write_project_copy(saved, room, destination), focusFrame=start)
+    track_number = next(index for index, item in enumerate(project["videoTracks"], 1) if item["id"] == track)
+    added = dict(id=clip["id"], track=f"V{track_number}", start=clip["start"], end=float((start + length) / fps))
+    return dict(write_project_copy(saved, room, destination), focusFrame=start, focusClip=clip["id"],
+                editResult={"added": added, "clips": [clip]})
 
 
 def title_style_request_copy(room, destination, clip_id, request):
@@ -5449,7 +5464,7 @@ MAGIC_PLAN_FIELDS = {
     "delete_clips": (("clip_ids",), ("ripple",)),
     "set_transition": (("clip_id",), ("kind", "duration")),
     "add_marker": (("at",), ()),
-    "add_title": (("text",), ("start", "duration")),
+    "add_title": (("text",), ("start", "duration", "track")),
     "set_sequence": ((), ("width", "height", "fps", "hdr")),
 }
 
@@ -5827,8 +5842,9 @@ def run_magic_step(perform, project, step):
     elif name == "add_marker":
         perform(marker_copy, add=position("at"))
     elif name == "add_title":
-        perform(title_copy, json.dumps({"string": text("text")}), position=position("start", 0),
-                seconds=numeric("duration", 3))
+        perform(title_copy, json.dumps({"string": text("text").strip()}), position=position("start", 0),
+                seconds=max(0.2, numeric("duration", 3)), overlay=True,
+                requested_track=text("track").strip() if "track" in step else None)
     elif name == "set_sequence":
         if len(step) == 1:
             raise ValueError("Choose the sequence settings to change")
