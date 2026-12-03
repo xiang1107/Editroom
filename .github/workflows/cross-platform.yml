@@ -124,3 +124,10 @@ jobs:
             --prefix "$(cygpath -w /ucrt64)" \
             --desktop build/ci-desktop/bin/editroom-desktop.exe \
             --output build/packages/Editroom-Windows-x64.zip
+      - name: Retain the verified Windows ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: Editroom-Windows-x64
+          path: build/packages/Editroom-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
