@@ -255,6 +255,7 @@ struct ProjectView {
     QString documentHash;
     QString focusClip;
     QJsonArray addedClips;
+    QJsonArray importedMedia;
     bool unchangedImport = false;
     int folderCount = 0;
     int skippedImport = 0;
@@ -279,6 +280,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     const auto root = QJsonDocument::fromJson(bytes).object();
     ProjectView project;
     project.frames = root.value("frames").toInt();
+    project.importedMedia = root.value("importedMedia").toArray();
     project.width = root.value("width").toInt();
     project.height = root.value("height").toInt();
     project.frameRate = root.value("fps").toString();
@@ -1908,6 +1910,34 @@ private:
         if (closing_) operationFinished();
     }
 
+    void importMcpMedia(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto paths = arguments.value("paths").toArray();
+        if (paths.isEmpty()) {
+            reply({{"error", tr("Choose files or folders to add to the media library.")}});
+            return;
+        }
+        QStringList options;
+        for (const auto &path : paths) {
+            if (!path.isString() || path.toString().trimmed().isEmpty()) {
+                reply({{"error", tr("Specify each library path as a non-empty string.")}});
+                return;
+            }
+            options << "--import-library-path" << path.toString();
+        }
+        const auto target = nextWorkingCopy();
+        if (target.isEmpty()) {
+            reply({{"error", tr("Could not start importing media.")}});
+            return;
+        }
+        pendingImport_.clear();
+        folderImport_ = true;
+        statusBar()->showMessage(tr("Importing media..."));
+        QStringList command{room_, "--save-copy", target, "--ffprobe", ffprobe_};
+        command << options;
+        mcpLoadReply_ = reply;
+        loadProject(LoadMode::Import, target, position_, command);
+    }
+
     QString mcpMediaPath(const QString &assetId) const {
         for (int index = 0; index < mediaList_->count(); ++index) {
             const auto *item = mediaList_->item(index);
@@ -2008,6 +2038,8 @@ private:
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
+        } else if (tool == "import_media") {
+            importMcpMedia(arguments, reply);
         } else if (tool == "note_media") {
             saveMcpMediaNote(arguments, reply);
         } else if (tool == "look_at_media") {
@@ -4370,6 +4402,10 @@ private:
         if (agentReply) {
             auto result = mcpPosition();
             if (!project.addedClips.isEmpty()) result.insert("added", project.addedClips);
+            if (loadMode_ == LoadMode::Import || loadMode_ == LoadMode::RefreshMedia) {
+                result.insert("imported", project.importedMedia);
+                result.insert("failed", project.skippedImport);
+            }
             agentReply({{"result", result}});
         }
         if (opening) scheduleFolderScan();

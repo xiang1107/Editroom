@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 import colorsys
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
+from itertools import chain
 import json
 import math
 import mimetypes
@@ -4338,7 +4339,8 @@ def folder_media_paths(root, hidden, active_file=None):
                 yield source
 
 
-def linked_folder_import_copy(room, destination, selected_folders, ffprobe, active_file=None):
+def linked_folder_import_copy(room, destination, selected_folders, ffprobe, active_file=None, *,
+                              selected_files=(), scan_linked=True):
     validate_copy_path(destination)
     if active_file is not None and not active_file.is_file():
         raise InterruptedError("Folder scan stopped")
@@ -4358,7 +4360,7 @@ def linked_folder_import_copy(room, destination, selected_folders, ffprobe, acti
     if folders:
         project["folders"] = folders
 
-    roots = [Path(entry["path"]) for entry in folders if Path(entry["path"]).is_dir()]
+    roots = [Path(entry["path"]) for entry in folders if Path(entry["path"]).is_dir()] if scan_linked else []
     hidden = [Path(value) for value in project.get("hiddenMedia") or ()]
     used = {(clip.get("assetID") or "").lower() for clip in project["clips"]}
     used.update((clip.get("reversedFrom", {}).get("assetID") or "").lower()
@@ -4371,14 +4373,30 @@ def linked_folder_import_copy(room, destination, selected_folders, ffprobe, acti
         project["assets"] = [asset for asset in project["assets"] if asset["id"] not in missing_ids]
 
     files = (file for root in roots for file in folder_media_paths(root, hidden, active_file))
-    imported, unreadable = collect_imported_assets(room, project, files, ffprobe, library_only=True,
-                                                  skip_unreadable=True, active_file=active_file)
+    imported, unreadable = collect_imported_assets(room, project, chain(selected_files, files), ffprobe,
+                                                  library_only=True, skip_unreadable=True, active_file=active_file)
     if active_file is not None and not active_file.is_file():
         raise InterruptedError("Folder scan stopped")
     result = write_project_copy(saved, room, destination)
     return dict(result, unchangedImport=not (tuple(folders) != before or imported or missing),
-                skippedImport=len(unreadable))
+                importedMedia=[asset for _, asset, _ in imported], skippedImport=len(unreadable))
 
+
+
+def import_library_paths_copy(room, destination, paths, ffprobe):
+    files, folders = [], []
+    for path in paths:
+        source = path.expanduser()
+        if not source.is_absolute():
+            raise ValueError(f"Use an absolute media path: {path}")
+        if source.is_file():
+            files.append(source)
+        elif source.is_dir():
+            folders.append(source)
+        else:
+            raise ValueError(f"No file or folder at {source}")
+    return linked_folder_import_copy(room, destination, folders, ffprobe, selected_files=files,
+                                     scan_linked=bool(folders))
 
 
 def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False, library_only=False):
@@ -6106,6 +6124,8 @@ def main():
     edits.add_argument("--refresh-media-folders", action="store_true", help="Refresh linked library folders")
     parser.add_argument("--folder-scan-active", type=Path, metavar="FILE",
                         help="Stop a folder scan if this file is removed")
+    edits.add_argument("--import-library-path", type=Path, action="append", metavar="PATH",
+                       help="Add a file or a linked folder to the media library without changing the timeline")
     edits.add_argument("--import-media", type=Path, action="append", metavar="FILE",
                        help="Add a media file to the library without placing a timeline clip")
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
@@ -6280,7 +6300,8 @@ def main():
         operation = "marker"
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
         operation = "music-beats"
-    if args.append_media or args.import_media or args.link_media_folder or args.refresh_media_folders:
+    if (args.append_media or args.import_media or args.link_media_folder or args.refresh_media_folders
+            or args.import_library_path):
         operation = "append"
     if args.track_setting or args.track_duck or args.add_track or args.remove_track:
         operation = "track"
@@ -6437,6 +6458,8 @@ def main():
                                        report_hash=args.report_document_hash or args.replace_project is not None)
         elif args.workspace_copy is not None:
             timeline = working_copy(room, args.workspace_copy.resolve())
+        elif args.import_library_path:
+            timeline = import_library_paths_copy(room, args.save_copy.resolve(), args.import_library_path, args.ffprobe)
         elif args.link_media_folder or args.refresh_media_folders:
             timeline = linked_folder_import_copy(room, args.save_copy.resolve(), args.link_media_folder or (),
                                                 args.ffprobe, args.folder_scan_active)

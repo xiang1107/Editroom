@@ -3741,6 +3741,38 @@ def verify_library_import(room, ffprobe):
             "A failed library import left a partial edit")
 
 
+def verify_mixed_library_import(room, ffprobe):
+    source = room.with_name("new project.room")
+    before = source.read_bytes()
+    media = room.parent / "media & clips"
+    folder = room.parent / "batch linked sources"
+    nested = folder / "Nested"
+    nested.mkdir(parents=True, exist_ok=True)
+    linked = nested / "linked clip.wav"
+    linked.write_bytes((media / "high.wav").read_bytes())
+    broken = room.with_name("broken audio.wav")
+    broken.write_text("This is not audio", encoding="utf-8")
+    video = media / "red with audio.mp4"
+    output = room.with_name("mixed library import.room")
+    command = [sys.executable, str(PROBE), str(source), "--ffprobe", ffprobe]
+    files = ["--import-library-path", str(video), "--import-library-path", str(folder),
+             "--import-library-path", str(linked), "--import-library-path", str(broken)]
+    result = json.loads(subprocess.check_output([*command, *files, "--save-copy", str(output)]))
+    original = json.loads(before)["project"]
+    saved = json.loads(output.read_text(encoding="utf-8"))["project"]
+    imported = {asset["name"] for asset in result["importedMedia"]}
+    require(imported == {video.stem, linked.stem} and result["skippedImport"] == 1,
+            "Batch import failed to report its added and unreadable files")
+    require(len(saved["assets"]) == 2 and len(saved["folders"]) == 1
+            and all(saved[key] == original[key] for key in ("clips", "videoTracks", "audioTracks", "settingsLocked")),
+            "Batch import changed the timeline or duplicated a linked source")
+    rejected = room.with_name("missing batch path.room")
+    invalid = subprocess.run([*command, *files, "--import-library-path", str(folder / "missing"),
+                              "--save-copy", str(rejected)], capture_output=True)
+    require(invalid.returncode and not rejected.exists() and source.read_bytes() == before,
+            "A missing batch path left a partial edit")
+
+
 def verify_source_range_placement(room, tool, melt):
     source = room.with_name("imported project.room")
     before = source.read_bytes()
@@ -4678,6 +4710,8 @@ def main():
             print("PASS: recursive linked library refresh, hidden files, relocation and used offline sources")
             verify_library_import(room, probe)
             print("PASS: library-only import, repeated files and rollback of invalid imports")
+            verify_mixed_library_import(room, probe)
+            print("PASS: batch import of files and linked folders, duplicates and unreadable media")
             verify_source_range_placement(room, tool, melt)
             print("PASS: library source range, protected audio, rendered placement and transactional rejection")
             verify_first_video_profile(room, tool, probe, melt)
