@@ -2413,7 +2413,7 @@ private:
         } else if (tool == "set_transform") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
             applyMcpClipEdit({"--set-transform", json}, arguments, reply);
-        } else if (tool == "split_clip" || tool == "set_speed") {
+        } else if (tool == "split_clip" || tool == "set_speed" || tool == "set_sequence") {
             applyMcpPlanStep(tool, arguments, reply);
         } else if (tool == "trim_clip") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));

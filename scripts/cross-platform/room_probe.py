@@ -5831,14 +5831,14 @@ def run_magic_step(perform, project, step):
     elif name == "set_sequence":
         if len(step) == 1:
             raise ValueError("Choose the sequence settings to change")
+        if "hdr" in step and type(step["hdr"]) is not bool:
+            raise ValueError("hdr must be true or false")
         if any(key in step for key in ("width", "height", "fps")):
             width, height = (numeric(key, project[key]) for key in ("width", "height"))
             if type(width) is not int or type(height) is not int:
                 raise ValueError("Sequence dimensions must be integers")
             perform(sequence_copy, width, height, str(numeric("fps", project["fps"])))
         if "hdr" in step:
-            if type(step["hdr"]) is not bool:
-                raise ValueError("hdr must be true or false")
             perform(sequence_color_copy, "hlg" if step["hdr"] else "sdr")
     return name
 
@@ -5884,6 +5884,10 @@ def magic_plan_copy(room, path, destination=None):
                 if key in result:
                     result[key] = [clips[clip["id"]] for clip in result[key] if clip["id"] in clips]
             published["editResult"] = result
+        elif report[-1]["tool"] == "set_sequence":
+            project = saved["project"]
+            published["editResult"] = {key: project[key] for key in ("width", "height", "fps")}
+            published["editResult"]["hdr"] = bool(project.get("hdr"))
         return published
 
 
