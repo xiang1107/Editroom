@@ -267,3 +267,5 @@ python -B scripts/cross-platform/package_windows.py --prefix "$(cygpath -w /ucrt
 ```
 
 The packager starts Qt and runs the media regression with the bundled Python, MLT and FFmpeg before writing the ZIP. Extract it and open `bin/Editroom.exe`. Keep the extracted directories together.
+
+For a Windows test build, add `--preview` and write `Editroom-Windows-x64-preview.zip`. This checks project editing, still-frame preview and SDR export before packaging. HDR export is covered by the full media regression.

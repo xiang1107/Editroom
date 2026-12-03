@@ -119,6 +119,21 @@ jobs:
         run: |
           cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build/ci-desktop
+      - name: Build and check the Windows SDR preview
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/cross-platform'
+        run: |
+          python -B scripts/cross-platform/package_windows.py --preview \
+            --prefix "$(cygpath -w /ucrt64)" \
+            --desktop build/ci-desktop/bin/editroom-desktop.exe \
+            --output build/packages/Editroom-Windows-x64-preview.zip
+      - name: Retain the Windows SDR preview ZIP
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/cross-platform'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Editroom-Windows-x64-preview
+          path: build/packages/Editroom-Windows-x64-preview.zip
+          if-no-files-found: error
+          compression-level: 0
       - name: Assemble the ZIP and run the full media suite with its runtime
         run: |
           python -B scripts/cross-platform/package_windows.py \

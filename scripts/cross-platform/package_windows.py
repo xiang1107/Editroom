@@ -81,7 +81,7 @@ def assemble(prefix, desktop, bundle):
     )
 
 
-def verify(bundle, directory):
+def verify(bundle, directory, *, preview=False):
     bin_dir = bundle / "bin"
     environment = {key: value for key, value in os.environ.items()
                    if not key.upper().startswith(("PYTHON", "QT_", "MLT_", "MSYS", "GDK_PIXBUF_", "FONTCONFIG_"))}
@@ -99,14 +99,15 @@ def verify(bundle, directory):
     subprocess.run([str(bin_dir / "python.exe"), "-s", "-B", str(test_scripts / "smoke_test.py"),
                     str(directory / "media tests"),
                     "--melt", str(bin_dir / "melt.exe"), "--ffmpeg", str(bin_dir / "ffmpeg.exe"),
-                    "--ffprobe", str(bin_dir / "ffprobe.exe")],
-                   cwd=directory, env=environment, check=True, timeout=900)
+                    "--ffprobe", str(bin_dir / "ffprobe.exe"), *(["--preview-package"] if preview else [])],
+                   cwd=directory, env=environment, check=True, timeout=120 if preview else 900)
     subprocess.run([str(bin_dir / "python.exe"), "-I", "-B", str(bin_dir / "room_probe.py"),
                     str(directory / "media tests" / "basic.room")], cwd=directory, env=environment,
                    stdout=subprocess.DEVNULL, check=True, timeout=30)
     subprocess.run([str(bin_dir / "Editroom.exe"), "--check-preview",
                     str(directory / "media tests" / "basic.room")],
-                   cwd=directory, env=environment, check=True, timeout=45)
+                   cwd=directory, env=dict(environment, QT_QPA_PLATFORM="windows"), check=True, timeout=45)
+    print("PASS: packaged desktop opened an Editroom project and displayed a preview frame", flush=True)
 
 
 def main():
@@ -114,6 +115,7 @@ def main():
     parser.add_argument("--prefix", required=True, type=Path, help="Native path of the UCRT64 prefix")
     parser.add_argument("--desktop", required=True, type=Path, help="Built editroom-desktop.exe")
     parser.add_argument("--output", required=True, type=Path, help="Destination ZIP")
+    parser.add_argument("--preview", action="store_true", help="Build a test ZIP gated on SDR editing and preview")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("Run the packager on native Windows from a UCRT64 shell")
@@ -125,7 +127,10 @@ def main():
         working = Path(temporary)
         bundle = working / "Editroom Windows"
         assemble(args.prefix.resolve(), args.desktop.resolve(), bundle)
-        verify(bundle, working)
+        if args.preview:
+            with (bundle / "README.txt").open("a", encoding="utf-8") as readme:
+                readme.write("\nTest build for SDR editing and export. HDR export is under validation.\n")
+        verify(bundle, working, preview=args.preview)
         archive = Path(shutil.make_archive(str(working / "package"), "zip", working, bundle.name))
         archive.rename(output)
     print(output)

@@ -4925,7 +4925,9 @@ def verify_playback_preview(room, tool, probe, melt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="A new directory for the fixture and exports")
-    parser.add_argument("--prepare-only", action="store_true", help="Generate and inspect without MLT")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-only", action="store_true", help="Generate and inspect without MLT")
+    mode.add_argument("--preview-package", action="store_true", help="Verify the SDR editing and export preview")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--melt", default="melt")
@@ -4962,6 +4964,9 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        if args.preview_package:
+            print("PASS: preview package project editing, frame rendering and SDR H.264/AAC export", flush=True)
+            return
         verify_framing(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: static clip framing, transparent stills, reset, seek and marked export", flush=True)
         verify_zoom(room, invocation, tool, None if args.prepare_only else melt)
