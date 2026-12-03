@@ -80,6 +80,8 @@ TOOLS = (
          {"steps": PLAN}, ("steps",), read_only=True),
     tool("apply_edit_plan", "Apply the edits as one undoable change to the specified open revision.",
          {"steps": PLAN, "revision": REVISION}, ("steps", "revision")),
+    tool("save_project", "Save the working edits to the open project file. Fails if the file changed on disk.",
+         {"revision": REVISION}),
     tool("history", "Undo or redo one change in the open project.",
          {"action": {"type": "string", "enum": ["undo", "redo"]}}, ("action",)),
     tool("playback", "Play, pause, or seek the desktop viewer.",

@@ -2033,6 +2033,18 @@ private:
             }
         } else if (tool == "preview_edit_plan" || tool == "apply_edit_plan") {
             mcpPlan(arguments, tool == "apply_edit_plan", reply);
+        } else if (tool == "save_project") {
+            if (document_.isEmpty()) {
+                reply({{"error", tr("Save the project to a file in Editroom first.")}});
+                return;
+            }
+            const auto revision = arguments.value("revision");
+            if (!revision.isUndefined() && revision.toString() != mcpRevision()) {
+                reply({{"error", tr("The project changed. Inspect the current revision before saving.")}});
+                return;
+            }
+            mcpLoadReply_ = reply;
+            saveDocument(document_);
         } else if (tool == "history") {
             const auto direction = arguments.value("action").toString();
             if ((direction == "undo" && undoAction_->isEnabled()) || (direction == "redo" && redoAction_->isEnabled())) {
@@ -4255,6 +4267,11 @@ private:
             statusBar()->showMessage(projectStatus(QFileInfo(document_).fileName()), 4000);
             auto next = std::exchange(afterSave_, {});
             operationFinished();
+            if (agentReply) {
+                auto result = mcpPosition();
+                result.insert("saved", true);
+                agentReply({{"result", result}});
+            }
             if (next) next();
             return;
         }
