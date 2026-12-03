@@ -1304,6 +1304,22 @@ def verify_grade(room, invocation, tool, melt=None):
         invalid = subprocess.run([*invocation, "--clip-grade", json.dumps(data), "--selected-clip", clip["id"],
                                   "--save-copy", str(rejected)], capture_output=True)
         require(invalid.returncode != 0 and not rejected.exists(), "An invalid color adjustment was saved")
+    cube = room.with_name("batch grade identity.cube")
+    cube.write_text("LUT_3D_SIZE 2\n" + "".join(f"{r} {g} {b}\n"
+                    for b in (0, 1) for g in (0, 1) for r in (0, 1)), encoding="utf-8")
+    batch = room.with_name("batch graded.room")
+    ids = [clip["id"] for clip in document["project"]["clips"] if clip["kind"] == "video"]
+    updates = dict(clip_ids=ids, look=str(cube), look_intensity=0.5, midtones_level=12)
+    result = json.loads(subprocess.check_output(
+        [*invocation, "--set-grades", json.dumps(updates), "--save-copy", str(batch)]))
+    require([clip["id"] for clip in result["editResult"]["clips"]] == ids
+            and all(clip["grade"]["lookIntensity"] == 0.5 and clip["grade"]["midtonesLevel"] == 12
+                    for clip in result["editResult"]["clips"]),
+            "Batch grade did not apply the LUT and color settings to both clips")
+    invalid_batch = dict(updates, clip_ids=[ids[0], audio["id"]])
+    invalid = subprocess.run([*invocation, "--set-grades", json.dumps(invalid_batch),
+                              "--save-copy", str(rejected)], capture_output=True)
+    require(invalid.returncode != 0 and not rejected.exists(), "An invalid batch saved a partially graded project")
     require(room.read_bytes() == before, "Color correction changed the original project")
 
     if melt is None:

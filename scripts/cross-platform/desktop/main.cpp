@@ -2330,6 +2330,8 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "set_grade") {
+            applyMcpJsonEdit("--set-grades", arguments, reply);
         } else if (tool == "reverse_clip") {
             applyMcpClipEdit({"--reverse-clip"}, arguments, reply);
         } else if (tool == "detach_audio") {

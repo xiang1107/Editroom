@@ -2056,6 +2056,21 @@ def paste_grade_copy(room, destination, source, source_id, destination_id):
     return dict(write_project_copy(saved, room, destination), focusClip=target["id"])
 
 
+def apply_clip_grade(clip, updates, folder):
+    previous = clip.get("grade") or {}
+    grade = dict(previous, **updates)
+    if grade.get("look") != previous.get("look"):
+        grade.pop("lookRelativePath", None)
+        look = grade.get("look")
+        if isinstance(look, str) and look and look not in BUILTIN_LOOKS:
+            location = grade_lut_location(grade, folder)
+            if location is None:
+                raise ValueError("Choose an existing .cube file")
+            read_cube(location)
+    grade_settings(grade, folder)
+    clip["grade"] = grade
+
+
 def clip_grade_copy(room, destination, clip_id, value):
     validate_copy_path(destination)
     saved = read_room(room)
@@ -2063,19 +2078,58 @@ def clip_grade_copy(room, destination, clip_id, value):
     updates = json.loads(value)
     if not isinstance(updates, dict):
         raise ValueError("Clip grade must be an object")
-    previous = clip.get("grade") or {}
-    grade = dict(previous, **updates)
-    if grade.get("look") != previous.get("look"):
-        grade.pop("lookRelativePath", None)
-        look = grade.get("look")
-        if isinstance(look, str) and look and look not in BUILTIN_LOOKS:
-            location = grade_lut_location(grade, room.parent)
-            if location is None:
-                raise ValueError("Choose an existing .cube file")
-            read_cube(location)
-    grade_settings(grade, room.parent)
-    clip["grade"] = grade
+    apply_clip_grade(clip, updates, room.parent)
     return dict(write_project_copy(saved, room, destination), focusClip=clip["id"])
+
+
+def set_grades_copy(room, destination, request):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    if not isinstance(request, dict):
+        raise ValueError("Give clip IDs and color settings")
+    ids = request.get("clip_ids", [request.get("clip_id")])
+    if not isinstance(ids, list) or not ids or not all(isinstance(clip, str) and clip.strip() for clip in ids):
+        raise ValueError("Select one or more clips to grade")
+    clips = [editable_clip(saved["project"], identifier, "video") for identifier in dict.fromkeys(s.lower() for s in ids)]
+    if any(clip["kind"] not in ("image", "video") for clip in clips):
+        raise ValueError("Color grading applies to video and photos")
+
+    numeric_keys = {"look_intensity": "lookIntensity", "exposure": "exposure", "contrast": "contrast",
+                    "saturation": "saturation", "temperature": "temperature", "tint": "tint",
+                    "shadows_level": "shadowsLevel", "midtones_level": "midtonesLevel",
+                    "highlights_level": "highlightsLevel"}
+    updates = {}
+    for name, field in numeric_keys.items():
+        if name not in request:
+            continue
+        value = request[name]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Choose a numeric value for {name}")
+        low, high = (0, 1) if field == "lookIntensity" else (-GRADE_LIMITS[field], GRADE_LIMITS[field])
+        updates[field] = max(low, min(high, value))
+    if "look" in request:
+        look = request["look"]
+        if not isinstance(look, str) or not look.strip():
+            raise ValueError("Choose a built-in look, a .cube file, or none")
+        look = look.strip()
+        if look.lower() == "none":
+            updates["look"] = None
+        else:
+            if look not in BUILTIN_LOOKS:
+                lut = Path(look).expanduser()
+                if lut.suffix.lower() != ".cube":
+                    raise ValueError(f"No built-in look called {look}")
+                look = str(lut)
+            updates["look"] = look
+    if "enabled" in request:
+        if type(request["enabled"]) is not bool:
+            raise ValueError("Choose whether the grade is enabled")
+        updates["off"] = not request["enabled"]
+    if not updates:
+        raise ValueError("Give at least one color setting")
+    for clip in clips:
+        apply_clip_grade(clip, updates, room.parent)
+    return dict(write_project_copy(saved, room, destination), focusClip=clips[0]["id"], editResult={"clips": clips})
 
 
 def clip_effect_copy(room, destination, clip_id, value, key, validate, kinds, label):
@@ -6379,6 +6433,7 @@ def main():
                        help="Paste color grade, Hue/Saturation and Levels from another clip")
     edits.add_argument("--clip-hue-saturation", metavar="JSON", help="Set Hue/Saturation on video or images")
     edits.add_argument("--clip-grade", metavar="JSON", help="Set color adjustments on a visual clip")
+    edits.add_argument("--set-grades", metavar="JSON", help="Update color settings on the listed source clips")
     edits.add_argument("--clip-transition", nargs=2, metavar=("KIND", "SECONDS"),
                        help="Set a transition into the selected clip (dipToBlack, dissolve, wipe, or none)")
     edits.add_argument("--clip-axis", nargs=2, metavar=("AXIS", "JSON"),
@@ -6570,6 +6625,8 @@ def main():
         operation = "clip-hue-saturation"
     if args.clip_grade is not None:
         operation = "clip-grade"
+    if args.set_grades is not None:
+        operation = "set-grades"
     if args.clip_transition:
         operation = "clip-transition"
     if args.clip_axis:
@@ -6736,6 +6793,8 @@ def main():
             source_path, source_clip = args.paste_grade
             timeline = paste_grade_copy(room, args.save_copy.resolve(), Path(source_path).resolve(), source_clip,
                                         args.selected_clip)
+        elif operation == "set-grades":
+            timeline = set_grades_copy(room, args.save_copy.resolve(), json.loads(args.set_grades))
         elif operation == "clip-grade":
             timeline = clip_grade_copy(room, args.save_copy.resolve(), args.selected_clip, args.clip_grade)
         elif operation == "clip-hue-saturation":
