@@ -1614,6 +1614,13 @@ private:
         run(mcpPreviewJob_, {room_, "--preview-magic-plan", filename});
     }
 
+    void applyMcpPlanStep(const QString &tool, QJsonObject arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto revision = arguments.take("revision");
+        arguments.insert("tool", tool);
+        mcpPlan({{"steps", QJsonArray{arguments}}, {"revision", revision.isUndefined() ? QJsonValue(mcpRevision()) : revision}},
+                true, reply);
+    }
+
     void finishMcpPreview(bool ok) {
         QFile::remove(std::exchange(mcpPreviewFile_, {}));
         const auto reply = std::exchange(mcpPreviewReply_, {});
@@ -2406,6 +2413,8 @@ private:
         } else if (tool == "set_transform") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
             applyMcpClipEdit({"--set-transform", json}, arguments, reply);
+        } else if (tool == "split_clip") {
+            applyMcpPlanStep(tool, arguments, reply);
         } else if (tool == "set_effects") {
             setMcpEffects(arguments, reply);
         } else if (tool == "set_title_style") {

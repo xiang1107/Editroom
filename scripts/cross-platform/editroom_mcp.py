@@ -96,6 +96,8 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("split_clip", "Split a clip and its linked clips at a timeline time. Returns the left and right pieces.",
+         {"clip_id": CLIP, "at": SECONDS, "revision": REVISION}, ("clip_id", "at")),
     tool("set_effects", "Apply, bypass or remove hue and saturation, levels, masks, chroma key, and voice isolation.",
          {"clip_id": CLIP, "revision": REVISION,
           **{key: {"type": ["object", "boolean"], "description": description} for key, description in {

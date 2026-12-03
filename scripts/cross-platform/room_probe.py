@@ -1639,8 +1639,10 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     if not targets:
         raise ValueError("No unlocked clips cross the edit frame")
 
+    original_count = len(project["clips"])
     edit_clips(project, targets, cut, fps, operation)
-    return write_project_copy(saved, room, destination)
+    result = {"left": targets, "right": project["clips"][original_count:]} if operation == "split" else {"clips": targets}
+    return dict(write_project_copy(saved, room, destination), editResult=result)
 
 
 def crosses_cut(clip, cut, fps):
@@ -5809,10 +5811,18 @@ def magic_plan_copy(room, path, destination=None):
 
         if destination is None:
             return dict(steps=report, beforeFrames=before["frames"], afterFrames=latest["frames"], fps=latest["fps"])
-        published = write_project_copy(read_room(current), current, destination)
+        saved = read_room(current)
+        published = write_project_copy(saved, current, destination)
         for key in ("focusFrame", "focusClip"):
             if key in latest:
                 published[key] = latest[key]
+        if "editResult" in latest:
+            clips = {clip["id"]: clip for clip in saved["project"]["clips"]}
+            result = dict(latest["editResult"])
+            for key in ("left", "right", "clips"):
+                if key in result:
+                    result[key] = [clips[clip["id"]] for clip in result[key] if clip["id"] in clips]
+            published["editResult"] = result
         return published
 
 

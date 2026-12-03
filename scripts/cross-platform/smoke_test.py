@@ -309,6 +309,16 @@ def verify_magic_plan(room):
                     for part in product["clips"]) and room.read_bytes() == original,
             "The plan did not apply all steps to one independent project revision")
 
+    split_plan = room.with_name("split-only plan.json")
+    split_plan.write_text(json.dumps({"steps": [dict(tool="split_clip", clip_id=clip["id"], at=1.5)]}), encoding="utf-8")
+    split_target = room.with_name("split plan report.room")
+    report = json.loads(subprocess.check_output(
+        [*invocation, "--apply-magic-plan", str(split_plan), "--save-copy", str(split_target)]))
+    sides = report["editResult"]
+    require(len(sides["left"]) == len(sides["right"]) == 1 and sides["left"][0]["id"] == clip["id"]
+            and sides["right"][0]["id"] != clip["id"] and sides["right"][0]["start"] == 1.5,
+            "Split plan did not report its committed pieces")
+
     plan.write_text(json.dumps(dict(steps=[*steps, dict(tool="set_sequence", width=319)])), encoding="utf-8")
     invalid = room.with_name("partially applied plan.room")
     failed = subprocess.run([*invocation, "--apply-magic-plan", str(plan), "--save-copy", str(invalid)],
