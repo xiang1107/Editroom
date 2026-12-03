@@ -4,9 +4,12 @@ import argparse
 from array import array
 from base64 import b64encode
 from bisect import bisect_left, bisect_right
+from contextlib import closing
+from datetime import datetime, timezone
 import colorsys
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+import ipaddress
 from itertools import chain
 import json
 import math
@@ -14,6 +17,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -22,6 +26,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from time import monotonic
 import unicodedata
+from urllib.parse import unquote, urljoin, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
@@ -3456,9 +3461,10 @@ def prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame=None, *, hdr=F
                                   if track["kind"] == "video" else track for track in timeline["tracks"]])
 
 
-def probe_source(tool, source, active_file=None):
+def probe_source(tool, source, active_file=None, *, download_audio=False):
+    allowed = ["-format_whitelist", "aac,mov,mp3,wav,aiff,caf,flac,ogg"] if download_audio else []
     try:
-        data = run_index_tool([tool, "-v", "error", "-protocol_whitelist", "file", "-show_streams",
+        data = run_index_tool([tool, "-v", "error", "-protocol_whitelist", "file", *allowed, "-show_streams",
                                "-show_format", "-of", "json", "-i", str(source)], active_file, timeout=30)
     except subprocess.TimeoutExpired as error:
         raise ValueError(f"Could not read media metadata: {source}") from error
@@ -3479,6 +3485,8 @@ def probe_source(tool, source, active_file=None):
             video = stream
         elif kind == "audio" and audio is None:
             audio = stream
+    if download_audio and (video or not audio or format_info.get("format_name") not in DOWNLOAD_AUDIO_FORMATS):
+        raise ValueError("The download must be a supported audio file")
     if not (video or audio):
         raise ValueError(f"No playable video or audio in: {source}")
     image_types = {"png_pipe", "jpeg_pipe", "webp_pipe", "bmp_pipe", "tiff_pipe", "image2"}
@@ -3501,6 +3509,8 @@ def probe_source(tool, source, active_file=None):
                   height=video.get("height", 0), fps=float(rate or 0))
     if video:
         result["sourceColor"] = detected_source_color(video, format_info.get("tags") or {})
+    if download_audio:
+        result["downloadFormat"] = DOWNLOAD_AUDIO_FORMATS[format_info["format_name"]]
     return result
 
 
@@ -5004,6 +5014,143 @@ def place_media_copy(room, destination, placement):
     added = [dict(id=clip["id"], track=labels[clip["trackID"]], start=clip["start"],
                   end=clip["start"] + clip["duration"]) for clip in clips]
     return dict(result, focusFrame=first, focusClip=clips[0]["id"], addedClips=added)
+
+
+DOWNLOAD_AUDIO_FORMATS = {
+    "aac": "aac", "mov,mp4,m4a,3gp,3g2,mj2": "m4a", "mp3": "mp3", "wav": "wav",
+    "aiff": "aiff", "caf": "caf", "flac": "flac", "ogg": "ogg",
+}
+DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024
+
+
+class PublicMediaConnection(HTTPSConnection):
+    def connect(self):
+        addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        last_error = None
+        for family, kind, protocol, _, address in addresses:
+            ip = ipaddress.ip_address(address[0].split("%", 1)[0])
+            mapped = ip.ipv4_mapped if ip.version == 6 else None
+            if not (mapped or ip).is_global or ip.is_multicast:
+                continue
+            raw = socket.socket(family, kind, protocol)
+            raw.settimeout(self.timeout)
+            try:
+                raw.connect(address)
+                self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+                return
+            except OSError as error:
+                raw.close()
+                last_error = error
+        if last_error is not None:
+            raise last_error
+        raise ValueError("The media URL must resolve to a public address")
+
+
+def fetch_audio_file(url, destination):
+    deadline = monotonic() + 120
+    for _ in range(6):
+        target = urlsplit(url)
+        if (target.scheme != "https" or not target.hostname or target.username is not None
+                or target.password is not None or (target.port or 443) != 443):
+            raise ValueError("Use a direct HTTPS audio URL")
+        steps = target.path or "/"
+        if target.query:
+            steps += "?" + target.query
+        timeout = min(15, deadline - monotonic())
+        if timeout <= 0:
+            raise ValueError("The audio download timed out")
+        with closing(PublicMediaConnection(target.hostname, timeout=timeout)) as connection:
+            connection.request("GET", steps, headers={"User-Agent": "Editroom", "Accept-Encoding": "identity"})
+            response = connection.getresponse()
+            if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
+                url = urljoin(url, response.getheader("Location"))
+                continue
+            if response.status != 200:
+                raise ValueError(f"The audio download site returned HTTP {response.status}")
+            mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+            if mime.startswith("text/") or mime in ("application/json", "application/xhtml+xml"):
+                raise ValueError("Use a direct audio file link instead of a web page")
+            expected = response.getheader("Content-Length", "")
+            if expected.isdecimal() and int(expected) > DOWNLOAD_MAX_BYTES:
+                raise ValueError("The audio file exceeds 200 MiB")
+            received = 0
+            with destination.open("wb") as output:
+                while chunk := response.read1(65536):
+                    received += len(chunk)
+                    if received > DOWNLOAD_MAX_BYTES:
+                        raise ValueError("The audio file exceeds 200 MiB")
+                    if monotonic() > deadline:
+                        raise ValueError("The audio download timed out")
+                    output.write(chunk)
+            if not received or (expected.isdecimal() and received != int(expected)):
+                raise ValueError("The site sent empty or incomplete audio")
+            return url
+    raise ValueError("The audio URL redirects too many times")
+
+
+def download_media_copy(room, destination, folder, request, ffprobe):
+    validate_copy_path(destination)
+    if not isinstance(request, dict):
+        raise ValueError("Give an audio download request")
+    source = request.get("url")
+    if not isinstance(source, str) or not source.strip() or len(source) > 4096:
+        raise ValueError("Enter a direct HTTPS audio URL")
+    source = source.strip()
+    metadata = {}
+    for key, limit in (("name", 120), ("source_page", 4096), ("licence", 1024)):
+        if key in request:
+            value = request[key]
+            if not isinstance(value, str) or len(value) > limit:
+                raise ValueError(f"Choose a short text value for {key}")
+            metadata[key] = value.strip()
+
+    folder.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".editroom-download-", dir=folder) as staging:
+        audio = Path(staging) / "download"
+        try:
+            resolved = fetch_audio_file(source, audio)
+        except (OSError, HTTPException) as error:
+            raise ValueError(f"Could not download the audio: {error}") from error
+        asset = probe_source(find_tool(ffprobe), audio, download_audio=True)
+        if asset["duration"] < 1:
+            raise ValueError("The audio file must play for at least one second")
+        extension = asset.pop("downloadFormat")
+        name = metadata.pop("name", "") or Path(unquote(urlsplit(resolved).path)).stem
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name).strip(". ")[:80].rstrip(". ") or "Music"
+        if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.IGNORECASE):
+            name = "_" + name
+        provenance = Path(staging) / "source.json"
+        provenance.write_text(json.dumps(dict(metadata, url=source, downloaded_from=resolved,
+                                               downloaded_at=datetime.now(timezone.utc).isoformat()),
+                                         ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        saved = read_room(room)
+        serial = 1
+        while True:
+            label = name if serial == 1 else f"{name} {serial}"
+            output = folder / f"{label}.{extension}"
+            note = output.with_suffix(output.suffix + ".source.json")
+            if note.exists() or note.is_symlink():
+                serial += 1
+                continue
+            try:
+                publish_new_file(audio, output)
+            except FileExistsError:
+                serial += 1
+                continue
+            break
+        note_written = False
+        try:
+            publish_new_file(provenance, note)
+            note_written = True
+            asset.update(name=output.stem, path=str(output))
+            saved["project"]["assets"].append(asset)
+            result = write_project_copy(saved, room, destination)
+        except Exception:
+            if note_written:
+                note.unlink(missing_ok=True)
+            output.unlink(missing_ok=True)
+            raise
+    return dict(result, editResult={"added": asset, "saved_to": str(output), "source_record": str(note)})
 
 
 def collect_imported_assets(room, project, files, ffprobe, *, library_only=False, skip_unreadable=False,
@@ -6913,6 +7060,7 @@ def main():
     edits.add_argument("--refresh-media-folders", action="store_true", help="Refresh linked library folders")
     parser.add_argument("--folder-scan-active", type=Path, metavar="FILE",
                         help="Stop a folder scan if this file is removed")
+    edits.add_argument("--download-media", nargs=2, metavar=("DIRECTORY", "JSON"), help="Download audio into the project library")
     edits.add_argument("--import-library-path", type=Path, action="append", metavar="PATH",
                        help="Add a file or a linked folder to the media library without changing the timeline")
     edits.add_argument("--import-media", type=Path, action="append", metavar="FILE",
@@ -7108,7 +7256,7 @@ def main():
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
         operation = "music-beats"
     if (args.append_media or args.import_media or args.link_media_folder or args.refresh_media_folders
-            or args.import_library_path):
+            or args.import_library_path or args.download_media):
         operation = "append"
     if args.track_setting or args.set_track is not None or args.track_duck or args.add_track or args.remove_track:
         operation = "track"
@@ -7286,6 +7434,9 @@ def main():
                                        report_hash=args.report_document_hash or args.replace_project is not None)
         elif args.workspace_copy is not None:
             timeline = working_copy(room, args.workspace_copy.resolve())
+        elif args.download_media:
+            folder, request = args.download_media
+            timeline = download_media_copy(room, args.save_copy.resolve(), Path(folder).resolve(), json.loads(request), args.ffprobe)
         elif args.import_library_path:
             timeline = import_library_paths_copy(room, args.save_copy.resolve(), args.import_library_path, args.ffprobe)
         elif args.link_media_folder or args.refresh_media_folders:

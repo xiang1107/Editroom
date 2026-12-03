@@ -55,6 +55,8 @@ REVISION = {"type": "string", "description": "Revision received from get_project
 TOOLS = (
     tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
     tool("list_media", "List source media in the open project and any saved source notes.", read_only=True),
+    tool("download_media", "Download a direct HTTPS audio file, record its source and licence, and add it to the library.",
+         {"url": TEXT, "name": TEXT, "source_page": TEXT, "licence": TEXT, "revision": REVISION}, ("url",)),
     tool("import_media", "Add files and linked folders to the library without changing the timeline.",
          {"paths": {"type": "array", "items": TEXT, "minItems": 1}}, ("paths",)),
     tool("note_media", "Save or replace a local note about a library source. Include source times when useful.",
@@ -204,7 +206,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action in ("auto_edit", "export", "get_transcript", "import_media", "look_at_media", "search_media", "set_captions", "set_effects"):
+        if action in ("auto_edit", "download_media", "export", "get_transcript", "import_media", "look_at_media", "search_media", "set_captions", "set_effects"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:

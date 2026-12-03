@@ -17,7 +17,7 @@ from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
 
-from room_probe import (find_tool, index_library_transcripts, index_project_scenes,
+from room_probe import (download_media_copy, find_tool, index_library_transcripts, index_project_scenes,
                         search_project_transcripts, source_transcript, whisper_transcript)
 
 
@@ -3874,6 +3874,54 @@ def verify_library_import(room, ffprobe):
             "A failed library import left a partial edit")
 
 
+def verify_downloaded_audio(room, ffprobe):
+    before = room.read_bytes()
+    original = json.loads(before)["project"]
+    sample = room.parent / "media & clips" / "high.wav"
+    destination = room.with_name("downloaded audio.room")
+    folder = room.with_name("Downloaded Music")
+    folder.mkdir(exist_ok=True)
+    present = folder / "_CON.wav"
+    present.write_bytes(b"existing")
+    request = {"url": "https://example.test/music", "name": "CON",
+               "source_page": "https://example.test/library", "licence": "Test attribution"}
+
+    def transfer(url, temporary):
+        require(url == request["url"], "Download changed its source URL")
+        temporary.write_bytes(sample.read_bytes())
+        return url
+
+    with patch("room_probe.fetch_audio_file", side_effect=transfer):
+        report = download_media_copy(room, destination, folder, request, ffprobe)["editResult"]
+    downloaded = Path(report["saved_to"])
+    record = json.loads(Path(report["source_record"]).read_text(encoding="utf-8"))
+    updated = json.loads(destination.read_text(encoding="utf-8"))["project"]
+    require(downloaded.name == "_CON 2.wav" and present.read_bytes() == b"existing"
+            and downloaded.read_bytes() == sample.read_bytes() and report["added"]["kind"] == "audio"
+            and updated["clips"] == original["clips"] and len(updated["assets"]) == len(original["assets"]) + 1
+            and record["url"] == request["url"] and record["licence"] == request["licence"],
+            "The download overwrote media, lost attribution or changed the timeline")
+    files = sorted(folder.iterdir())
+    for url in ("http://example.test/music", "https://127.0.0.1/music", "https://[::1]/music"):
+        try:
+            download_media_copy(room, room.with_name("rejected download.room"), folder, dict(request, url=url), ffprobe)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("An invalid or local media URL was accepted")
+
+    bad_output = room.with_name("not audio.room")
+    with patch("room_probe.fetch_audio_file", side_effect=lambda url, file: (file.write_bytes(b"Bad audio"), url)[1]):
+        try:
+            download_media_copy(room, bad_output, folder, request, ffprobe)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("Invalid media was imported")
+    require(sorted(folder.iterdir()) == files and room.read_bytes() == before and not bad_output.exists(),
+            "A rejected download wrote files or changed the project")
+
+
 def verify_mixed_library_import(room, ffprobe):
     source = room.with_name("new project.room")
     before = source.read_bytes()
@@ -4893,6 +4941,8 @@ def main():
             print("PASS: recursive linked library refresh, hidden files, relocation and used offline sources")
             verify_library_import(room, probe)
             print("PASS: library-only import, repeated files and rollback of invalid imports")
+            verify_downloaded_audio(room, probe)
+            print("PASS: downloaded audio import, provenance, no overwrite and URL validation")
             verify_mixed_library_import(room, probe)
             print("PASS: batch import of files and linked folders, duplicates and unreadable media")
             verify_source_range_placement(room, tool, melt)

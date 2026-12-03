@@ -2357,6 +2357,10 @@ private:
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
+        } else if (tool == "download_media") {
+            const auto folder = QFileInfo(document_).dir().filePath("Downloaded Music");
+            const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+            applyMcpTimelineEdit({"--download-media", folder, json, "--ffprobe", ffprobe_}, arguments, reply);
         } else if (tool == "import_media") {
             importMcpMedia(arguments, reply);
         } else if (tool == "note_media") {
