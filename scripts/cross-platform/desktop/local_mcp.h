@@ -19,7 +19,14 @@
 
 class LocalMcpEndpoint : public QObject {
 public:
-    using Reply = std::function<void(const QJsonObject &)>;
+    struct Reply {
+        QPointer<QTcpSocket> connection;
+        std::function<void(const QJsonObject &)> send;
+
+        explicit operator bool() const { return bool(send); }
+        bool connected() const { return connection && connection->state() == QAbstractSocket::ConnectedState; }
+        void operator()(const QJsonObject &payload) const { if (send) send(payload); }
+    };
     using Dispatch = std::function<void(const QString &, const QJsonObject &, Reply)>;
 
     explicit LocalMcpEndpoint(QObject *parent = nullptr) : QObject(parent) {
@@ -72,10 +79,13 @@ private:
 
     void accept(QTcpSocket *socket) {
         socket->setReadBufferSize(maxRequest + 1);
-        QTimer::singleShot(64000, socket, [socket] { socket->abort(); });
+        auto *deadline = new QTimer(socket);
+        deadline->setSingleShot(true);
+        connect(deadline, &QTimer::timeout, socket, [socket] { socket->abort(); });
+        deadline->start(64000);
         connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
         QPointer<QTcpSocket> connection(socket);
-        const auto reply = [connection](const QJsonObject &payload) {
+        const Reply reply{connection, [connection](const QJsonObject &payload) {
             if (!connection || connection->state() != QAbstractSocket::ConnectedState) return;
             auto data = QJsonDocument(payload).toJson(QJsonDocument::Compact);
             if (data.size() >= (16 << 20)) {
@@ -84,8 +94,8 @@ private:
             }
             connection->write(data + '\n');
             connection->disconnectFromHost();
-        };
-        const auto receive = [this, socket, reply] {
+        }};
+        const auto receive = [this, socket, deadline, reply] {
             if (socket->property("dispatched").toBool()) return;
             if (socket->bytesAvailable() > maxRequest) {
                 socket->setProperty("dispatched", true);
@@ -105,6 +115,7 @@ private:
                 reply({{"error", tr("Invalid MCP tool request.")}});
                 return;
             }
+            if (tool == "auto_edit") deadline->start(300000);
             dispatch(tool, args.toObject(), reply);
         };
         connect(socket, &QTcpSocket::readyRead, this, receive);

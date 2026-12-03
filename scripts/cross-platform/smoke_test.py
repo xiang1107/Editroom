@@ -3520,6 +3520,62 @@ def verify_source_analysis(room, tool, probe):
     require(abs(notes["bpm"] - 120) < 2 and notes["beat_count"] >= 12 and len(notes["bar_starts"]) >= 4,
             "Audio analysis did not detect the expected rhythm and bars")
     require(project.read_bytes() == before, "Source analysis modified the project")
+    return project
+
+
+def verify_library_cut(room, project, melt):
+    before = project.read_bytes()
+    original = json.loads(before)
+    media = original["project"]["assets"]
+    opts = room.with_name("rough cut options.json")
+    opts.write_text(json.dumps(dict(seconds=4, pace="fast", music_id=media[1]["id"].lower(), title="Opening")),
+                    encoding="utf-8")
+    command = [sys.executable, str(PROBE), str(project)]
+    cut_plan = room.with_name("rough cut plan.json")
+    data = subprocess.check_output([*command, "--suggest-library-cut", str(opts)], timeout=30)
+    cut_plan.write_bytes(data)
+    steps = json.loads(data)["steps"]
+    picture = [step for step in steps if step.get("asset_id") == media[0]["id"]]
+    require(len(picture) == 4 and picture[0]["start"] == 0 and picture[0]["source_start"] >= 1
+            and all(abs(step["start"] * 2 - round(step["start"] * 2)) <= 1 / 15 for step in picture)
+            and steps[0].get("asset_id") == media[1]["id"] and steps[-1]["tool"] == "add_title",
+            "Automatic cut did not choose the sharp source range, cut to the beat, or include the title")
+    preview = json.loads(subprocess.check_output([*command, "--preview-magic-plan", str(cut_plan)], timeout=30))
+    require(preview["beforeFrames"] == 0 and preview["afterFrames"] == 120 and project.read_bytes() == before,
+            "Automatic cut preview changed the project or its expected length")
+    output = room.with_name("rough cut.room")
+    subprocess.run([*command, "--apply-magic-plan", str(cut_plan), "--save-copy", str(output)],
+                   check=True, stdout=subprocess.DEVNULL, timeout=30)
+    result = json.loads(output.read_bytes())["project"]
+    require(sum(clip["kind"] == "video" for clip in result["clips"]) == 4
+            and any(clip["kind"] == "text" and clip["text"]["string"] == "Opening" for clip in result["clips"])
+            and len(result["assets"]) == len(media) and project.read_bytes() == before,
+            "Applying the cut did not preserve the source library and original project")
+    image = room.with_name("rough cut preview.png")
+    subprocess.run([sys.executable, str(PROBE), str(output), "--melt", melt,
+                    "--frame", "105", "--render", str(image)], check=True, timeout=30)
+    require(image.stat().st_size > 0, "The automatic cut did not render")
+
+    draft = json.loads(output.read_bytes())
+    timeline = draft["project"]
+    kept_track = next(track for track in timeline["videoTracks"]
+                      if any(clip["kind"] == "video" and clip["trackID"] == track["id"] for clip in timeline["clips"]))
+    kept_track["locked"] = True
+    kept = [clip for clip in timeline["clips"] if clip["trackID"] == kept_track["id"]]
+    locked = room.with_name("locked library cut.room")
+    locked.write_text(json.dumps(draft), encoding="utf-8")
+    locked_cli = [sys.executable, str(PROBE), str(locked)]
+    opts.write_text(json.dumps(dict(seconds=2, pace="fast", music_id="")), encoding="utf-8")
+    locked_plan = room.with_name("locked library plan.json")
+    locked_plan.write_bytes(subprocess.check_output([*locked_cli, "--suggest-library-cut", str(opts)], timeout=30))
+    table = json.loads(locked_plan.read_bytes())["steps"]
+    require(all(step.get("asset_id") != media[1]["id"] for step in table), "No-music mode picked a soundtrack")
+    locked_output = room.with_name("locked library result.room")
+    subprocess.run([*locked_cli, "--apply-magic-plan", str(locked_plan), "--save-copy", str(locked_output)],
+                   check=True, stdout=subprocess.DEVNULL, timeout=30)
+    final_clips = json.loads(locked_output.read_bytes())["project"]["clips"]
+    require([clip for clip in final_clips if clip["trackID"] == kept_track["id"]] == kept,
+            "Automatic cut changed a locked track")
 
 
 def verify_linked_folder_import(room, ffprobe):
@@ -4554,8 +4610,10 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
-            verify_source_analysis(room, tool, probe)
+            analyzed = verify_source_analysis(room, tool, probe)
             print("PASS: picture quality windows and music tempo analysis without timeline edits")
+            verify_library_cut(room, analyzed, melt)
+            print("PASS: automatic library cut previews, aligns to music, renders and preserves locked tracks")
             verify_linked_folder_import(room, probe)
             print("PASS: recursive linked library refresh, hidden files, relocation and used offline sources")
             verify_library_import(room, probe)

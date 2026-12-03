@@ -825,6 +825,8 @@ private:
         auto *magic = menuBar()->addMenu(tr("&Magic"));
         describeEditAction_ = magic->addAction(tr("Describe an edit..."), this, [this] { describeMagicEdit(); });
         describeEditAction_->setObjectName("describeMagicEdit");
+        autoCutAction_ = magic->addAction(tr("Build a cut from the library..."), this, [this] { buildLibraryCut(); });
+        autoCutAction_->setObjectName("buildLibraryCut");
         magicPlanAction_ = magic->addAction(tr("Open edit plan..."), this, [this] { reviewMagicPlan(); });
         magicPlanAction_->setObjectName("openMagicPlan");
         magic->addSeparator();
@@ -1632,6 +1634,42 @@ private:
         if (closing_) operationFinished();
     }
 
+    std::unique_ptr<QTemporaryFile> prepareCutOptions(const QJsonObject &options) {
+        const auto data = QJsonDocument(options).toJson(QJsonDocument::Compact);
+        auto input = std::make_unique<QTemporaryFile>(workspace_.filePath("auto-cut-XXXXXX.json"));
+        if (data.size() > 32 * 1024 || !input->open() || input->write(data) != data.size() || !input->flush())
+            return {};
+        input->close();
+        return input;
+    }
+
+    void autoEditMcp(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already analyzing media.")}});
+            return;
+        }
+        auto options = arguments;
+        const auto preview = options.take("preview");
+        const auto revision = options.take("revision");
+        if (!revision.isUndefined() && revision.toString() != mcpRevision()) {
+            reply({{"error", tr("The project changed. Inspect the current revision and try again.")}});
+            return;
+        }
+        if (!preview.isUndefined() && !preview.isBool()) {
+            reply({{"error", tr("Preview must be true or false.")}});
+            return;
+        }
+        mcpCutOptions_ = prepareCutOptions(options);
+        if (!mcpCutOptions_) {
+            reply({{"error", tr("Could not prepare the automatic edit options.")}});
+            return;
+        }
+        mcpCutPreview_ = preview.toBool();
+        mcpAnalysisRevision_ = mcpRevision();
+        mcpAnalysisReply_ = reply;
+        run(mcpAnalysisJob_, {room_, "--suggest-library-cut", mcpCutOptions_->fileName(), "--ffmpeg", ffmpeg_});
+    }
+
     void analyzeMcpMedia(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
             reply({{"error", tr("Editroom is already analyzing a source.")}});
@@ -1653,10 +1691,19 @@ private:
 
     void finishMcpAnalysis(bool ok) {
         const auto reply = std::exchange(mcpAnalysisReply_, {});
+        const auto cutPreview = std::exchange(mcpCutPreview_, {});
+        mcpCutOptions_.reset();
         auto result = QJsonDocument::fromJson(mcpAnalysisJob_.readAllStandardOutput()).object();
         if (ok && !result.isEmpty()) {
             result.insert("revision", mcpAnalysisRevision_);
-            reply({{"result", result}});
+            if (!cutPreview || *cutPreview) {
+                reply({{"result", result}});
+            } else if (reply.connected() && !closing_) {
+                if (!openButton_->isEnabled() || QApplication::activeModalWidget())
+                    reply({{"error", tr("Editroom became busy while preparing the automatic edit.")}});
+                else
+                    mcpPlan(result, true, reply);
+            }
         } else {
             reply({{"error", backendError(mcpAnalysisJob_)}});
         }
@@ -1687,6 +1734,8 @@ private:
             if (tool == "get_project") result.insert("project", project);
             else result.insert("media", project.value("assets"));
             reply({{"result", result}});
+        } else if (tool == "auto_edit") {
+            autoEditMcp(arguments, reply);
         } else if (tool == "analyze_media") {
             analyzeMcpMedia(arguments, reply);
         } else if (tool == "add_clip") {
@@ -1730,6 +1779,89 @@ private:
         }
     }
 
+
+    void buildLibraryCut() {
+        if (!autoCutAction_->isEnabled()) return;
+        pausePlayback();
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Build a cut from the library"));
+        auto *form = new QFormLayout(&dialog);
+        auto *duration = new QDoubleSpinBox;
+        duration->setObjectName("autoCutDuration");
+        duration->setDecimals(3);
+        duration->setRange(0, std::numeric_limits<int>::max() / fps_);
+        duration->setSuffix(tr(" s"));
+        duration->setSpecialValueText(tr("Automatic"));
+        form->addRow(tr("Duration"), duration);
+        auto *pace = new QComboBox;
+        pace->setObjectName("autoCutPace");
+        pace->addItem(tr("Calm"), "calm");
+        pace->addItem(tr("Normal"), "normal");
+        pace->addItem(tr("Fast"), "fast");
+        pace->setCurrentIndex(1);
+        form->addRow(tr("Pacing"), pace);
+        auto *music = new QComboBox;
+        music->setObjectName("autoCutMusic");
+        music->addItem(tr("Automatic"));
+        music->addItem(tr("No music"), QString(""));
+        for (int row = 0; row < mediaList_->count(); ++row) {
+            const auto *item = mediaList_->item(row);
+            if (item->data(AssetKindRole).toString() == "audio" && !item->data(AssetOfflineRole).toBool())
+                music->addItem(item->text(), item->data(AssetIdRole));
+        }
+        form->addRow(tr("Music"), music);
+        auto *title = new QLineEdit;
+        title->setObjectName("autoCutTitle");
+        form->addRow(tr("Title"), title);
+        auto *status = new QLabel;
+        status->setTextFormat(Qt::PlainText);
+        status->setWordWrap(true);
+        form->addRow(status);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto *generate = buttons->addButton(tr("Generate plan"), QDialogButtonBox::ActionRole);
+        generate->setObjectName("generateAutoCut");
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+        std::unique_ptr<QTemporaryFile> input;
+        QByteArray plan;
+        QProcess job;
+        connect(&job, &QProcess::stateChanged, &dialog, [&](QProcess::ProcessState state) {
+            const bool ready = state == QProcess::NotRunning;
+            generate->setEnabled(ready);
+            duration->setEnabled(ready);
+            pace->setEnabled(ready);
+            music->setEnabled(ready);
+            title->setEnabled(ready);
+        });
+        connectJob(job, [&](bool ok) {
+            input.reset();
+            plan = job.readAllStandardOutput();
+            if (!ok || QJsonDocument::fromJson(plan).object().value("steps").toArray().isEmpty()) {
+                status->setText(backendError(job));
+                return;
+            }
+            dialog.accept();
+        });
+        connect(generate, &QPushButton::clicked, &dialog, [&] {
+            QJsonObject options{{"pace", pace->currentData().toString()}, {"title", title->text().trimmed()}};
+            if (duration->value() > 0) options.insert("seconds", duration->value());
+            if (music->currentIndex() > 0) options.insert("music_id", music->currentData().toString());
+            input = prepareCutOptions(options);
+            if (!input) {
+                status->setText(tr("Could not prepare the automatic edit options."));
+                return;
+            }
+            status->setText(tr("Analyzing sources and building the edit plan..."));
+            run(job, {room_, "--suggest-library-cut", input->fileName(), "--ffmpeg", ffmpeg_});
+        });
+        const bool accepted = dialog.exec() == QDialog::Accepted;
+        if (job.state() != QProcess::NotRunning) {
+            job.kill();
+            job.waitForFinished(1000);
+        }
+        if (accepted) reviewMagicPlan(plan);
+    }
 
     void describeMagicEdit() {
         if (!describeEditAction_->isEnabled()) return;
@@ -4358,6 +4490,13 @@ private:
         placeSourceAction_->setEnabled(openButton_->isEnabled() && mediaList_->currentItem());
         magicPlanAction_->setEnabled(findTranscriptAction_->isEnabled());
         describeEditAction_->setEnabled(magicPlanAction_->isEnabled());
+        bool hasPicture = false;
+        for (int row = 0; row < mediaList_->count() && !hasPicture; ++row) {
+            const auto *item = mediaList_->item(row);
+            const auto kind = item->data(AssetKindRole).toString();
+            hasPicture = (kind == "video" || kind == "image") && !item->data(AssetOfflineRole).toBool();
+        }
+        autoCutAction_->setEnabled(magicPlanAction_->isEnabled() && hasPicture);
         showCaptionsAction_->setEnabled(openButton_->isEnabled() && captionsVisible_.has_value());
         showCaptionsAction_->setChecked(captionsVisible_.value_or(false));
         captionStyleAction_->setEnabled(showCaptionsAction_->isEnabled());
@@ -4538,6 +4677,7 @@ private:
     QAction *linkFolderAction_;
     QAction *refreshFoldersAction_;
     QAction *describeEditAction_;
+    QAction *autoCutAction_;
     QAction *magicPlanAction_;
     QAction *enableMcpAction_;
     QAction *copyMcpEndpointAction_;
@@ -4546,6 +4686,8 @@ private:
     quint64 mcpRevisionNumber_ = 0;
     QProcess mcpPreviewJob_;
     QProcess mcpAnalysisJob_;
+    std::optional<bool> mcpCutPreview_;
+    std::unique_ptr<QTemporaryFile> mcpCutOptions_;
     LocalMcpEndpoint::Reply mcpAnalysisReply_;
     QString mcpAnalysisRevision_;
     LocalMcpEndpoint::Reply mcpPreviewReply_;

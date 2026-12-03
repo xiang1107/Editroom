@@ -59,6 +59,11 @@ TOOLS = (
          {"asset_id": ADD_CLIP_FIELDS["asset_id"],
           "moment_length": {"type": "number", "exclusiveMinimum": 0, "default": 2}},
          ("asset_id",), read_only=True),
+    tool("auto_edit", "Build and apply an undoable cut from the library. Use preview to get its plan and revision without editing.",
+         {"seconds": {"type": "number", "exclusiveMinimum": 0},
+          "pace": {"type": "string", "enum": ["calm", "normal", "fast"]},
+          "music_id": {"type": "string", "description": "Audio asset ID. An empty string disables music."},
+          "title": {"type": "string"}, "preview": FLAG, "revision": REVISION}),
     tool("add_clip", "Place a library source range with linked audio. Track names are V1, A1, and so on. Returns the added clips.",
          {**ADD_CLIP_FIELDS, "revision": REVISION}, ("asset_id",)),
     tool("preview_edit_plan", "Validate and describe a list of editing steps without applying them.",
@@ -103,6 +108,8 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
+        if action == "auto_edit":
+            server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:
             payload = read_line(replies, MAX_REPLY)

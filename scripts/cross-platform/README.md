@@ -185,6 +185,8 @@ Select an audio clip or a video with linked audio, then choose **Edit → Voice 
 
 Use **Magic → Describe an edit** to write a request and generate a plan using a local model installed in [Ollama](https://docs.ollama.com/). Start Ollama on its default local port, enter the model name and choose **Generate plan**. Try a request such as “Add a marker at the playhead and a title that says ‘Opening’ at 1 second.” Editroom passes the playhead, selected clip and a summary of the timeline to the local model. Review the resulting steps before applying them.
 
+Use **Magic → Build a cut from the library** to choose a duration, pacing, music, and an optional title. Editroom ranks picture ranges by detail and exposure and aligns cuts to the beat when it finds a steady rhythm. The plan replaces the editable clips and preserves locked tracks. Review the plan before applying it as one undoable edit. MCP clients can call `auto_edit` with `preview: true` to get the steps and project revision, or apply the cut directly.
+
 Use **Magic → Open edit plan** to review and apply a JSON plan against the current project. The plan is checked on a temporary copy before the confirmation dialog enables **Apply plan**. Confirming applies all steps as one undoable edit. For example, this plan adds a marker and title. Times are in timeline seconds.
 
 ```json

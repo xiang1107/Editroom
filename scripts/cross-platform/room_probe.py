@@ -4516,6 +4516,133 @@ def generate_magic_plan(room, options_file):
     return plan
 
 
+def rough_cut_music(room, project, requested, seconds, ffmpeg):
+    if requested is not None and not isinstance(requested, str):
+        raise ValueError("Choose an audio file for the music")
+    if requested == "":
+        return None
+
+    sources = [(asset, media_location(asset, room.parent)) for asset in project["assets"] if asset["kind"] == "audio"]
+    if requested:
+        sources = [(asset, path) for asset, path in sources if asset["id"].lower() == requested.lower()]
+        if not sources or sources[0][1] is None:
+            raise ValueError("Choose a playable audio file for the music")
+    else:
+        sources = [(asset, path) for asset, path in sources if path is not None and not asset.get("transcript")]
+        sources.sort(key=lambda pair: (float(pair[0]["duration"]) < seconds,
+                                       abs(float(pair[0]["duration"]) - seconds)))
+
+    for asset, path in sources:
+        duration = float(asset["duration"])
+        cache = color_cache_directory().parent / "source-analysis"
+        recipe = color_key(path, ["rough-cut-beats", 1, duration])
+
+        def prepare(destination):
+            try:
+                _, beats = detect_music_beats(path, 0, duration, ffmpeg)
+            except ValueError:
+                beats = []
+            destination.write_text(json.dumps(beats), encoding="utf-8")
+
+        beats = json.loads(with_color_cache_file(cache, recipe + ".json", prepare).read_text(encoding="utf-8"))
+        if beats or requested:
+            return asset, duration, beats
+    return None
+
+
+def suggest_library_cut(room, options_path, ffmpeg):
+    if options_path.stat().st_size > 32 * 1024:
+        raise ValueError("The automatic edit options exceed 32 KiB")
+    options = json.loads(options_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(options, dict) or set(options) - {"seconds", "pace", "music_id", "title"}:
+        raise ValueError("Choose the duration, pacing, music, or title for the automatic edit")
+    project = read_room(room)["project"]
+    fps = Fraction(str(project["fps"])).limit_denominator(1001)
+    pace = {"calm": 3.0, "normal": 1.8, "fast": 1.0}
+    pacing = options.get("pace", "normal")
+    if not isinstance(pacing, str) or pacing not in pace:
+        raise ValueError("Choose calm, normal, or fast pacing")
+    sources = [asset for asset, _path, _image, _duration in scene_sources(room, project)]
+    if not sources:
+        raise ValueError("Add a playable video or image to the media library")
+    default_length = sum(min(float(asset["duration"]), pace[pacing]) if asset["kind"] == "video" else pace[pacing]
+                         for asset in sources)
+    seconds = options.get("seconds", min(30, default_length))
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Choose a positive duration for the cut")
+    total = frame(seconds, fps)
+    if not 1 <= total <= 2_147_483_647:
+        raise ValueError("The cut must fit within the timeline and last at least one frame")
+    title = options.get("title", "")
+    if not isinstance(title, str):
+        raise ValueError("Use text for the automatic title")
+    title = title.strip()
+
+    locked = locked_tracks(project)
+    removed = [clip["id"] for clip in project["clips"] if clip["trackID"].lower() not in locked]
+    steps = [dict(tool="delete_clips", clip_ids=removed)] if removed else []
+    ffmpeg = find_tool(ffmpeg)
+    music = rough_cut_music(room, project, options.get("music_id"), seconds, ffmpeg)
+    beat_grid = []
+    if music:
+        asset, duration, beats = music
+        first = next((at for at, bar in beats if bar), beats[0][0]) if beats else 0
+        entrance = frame(first, fps)
+        available = int(Fraction(str(duration)) * fps + Fraction(1, 1_000_000)) - entrance
+        if available > 0:
+            steps.append(dict(tool="add_clip", asset_id=asset["id"], start=0, source_start=float(entrance / fps),
+                              duration=float(min(total, available) / fps)))
+            beat_grid = sorted({frame(at, fps) - entrance for at, _ in beats if frame(at, fps) > entrance})
+
+    minimum = max(1, frame(0.5, fps))
+    reserved = len(steps) + bool(title)
+    nominal = max(minimum, frame(pace[pacing], fps), math.ceil(total / (100 - reserved)))
+    candidates = []
+    failures = []
+    for asset in sources:
+        if asset["kind"] == "image":
+            candidates.append((asset, total, [0]))
+        else:
+            duration = int(Fraction(str(asset["duration"])) * fps + Fraction(1, 1_000_000))
+            if duration > 0:
+                try:
+                    preview = analyze_library_media(room, asset["id"], float(nominal / fps), ffmpeg)
+                except (OSError, ValueError) as error:
+                    failures.append(str(error))
+                    continue
+                starts = [frame(moment["start"], fps) for moment in preview["best_moments"]]
+                candidates.append((asset, duration, starts or [0]))
+    if not candidates:
+        raise ValueError(failures[0] if failures else "The source videos are shorter than one timeline frame")
+    used = {}
+    cursor = 0
+    for index in range(100 - reserved):
+        if cursor >= total:
+            break
+        asset, available, starts = candidates[index % len(candidates)]
+        count = min(nominal, total - cursor, available)
+        if beat_grid and cursor + count < total:
+            end = bisect_right(beat_grid, cursor + count)
+            if end and beat_grid[end - 1] - cursor >= min(count, max(minimum, count // 2)):
+                count = beat_grid[end - 1] - cursor
+        ranges = used.setdefault(asset["id"], [])
+        adjusted = [min(start, available - count) for start in starts]
+        distinct = next((point for point in adjusted if all(point + count <= lower or point >= upper
+                                                            for lower, upper in ranges)), None)
+        if distinct is None:
+            distinct = next((point for point in adjusted if all(point != lower for lower, _ in ranges)), adjusted[0])
+        source = distinct
+        ranges.append((source, source + count))
+        steps.append(dict(tool="add_clip", asset_id=asset["id"], start=float(cursor / fps),
+                          source_start=float(source / fps), duration=float(count / fps)))
+        cursor += count
+    if cursor < total:
+        raise ValueError("The requested duration needs more than 100 edit steps with these sources")
+    if title:
+        steps.append(dict(tool="add_title", text=title, start=0, duration=float(min(total, frame(3, fps)) / fps)))
+    return {"steps": steps}
+
+
 def read_magic_plan(path):
     if path.stat().st_size > 256 * 1024:
         raise ValueError("An edit plan must be no more than 256 KiB")
@@ -5815,6 +5942,7 @@ def main():
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
+    parser.add_argument("--suggest-library-cut", type=Path, help="Suggest a rough cut from the project library")
     parser.add_argument("--generate-magic-plan", type=Path, help="Suggest edits using an installed local Ollama model")
     parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
     parser.add_argument("--analyze-media", metavar="ASSET", help="Analyze its best moments or music beats")
@@ -6090,7 +6218,7 @@ def main():
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
                      args.find_scene is not None, args.preview_magic_plan is not None,
                      args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes,
-                     args.analyze_media is not None))
+                     args.analyze_media is not None, args.suggest_library_cut is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -6124,6 +6252,9 @@ def main():
         if args.export_fcpxml is not None:
             export_fcpxml(room, args.export_fcpxml, args.project_title)
             print(args.export_fcpxml)
+            return 0
+        if args.suggest_library_cut is not None:
+            print(json.dumps(suggest_library_cut(room, args.suggest_library_cut.resolve(), args.ffmpeg)))
             return 0
         if args.generate_magic_plan is not None:
             print(json.dumps(generate_magic_plan(room, args.generate_magic_plan.resolve())))
