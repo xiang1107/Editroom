@@ -3529,10 +3529,119 @@ def transcript_timeline_location(clips, asset_length, start, end, fps):
     return dict(frame=position, clip=clip_id)
 
 
+def decode_picture_samples(source, image, ffmpeg, width, height, interval, maximum, active_file=None):
+    filters = (f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=bicubic,"
+               f"crop={width}:{height},setsar=1,format=rgb24,showinfo")
+    if not image:
+        filters = f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval:.10g})," + filters
+    options = ["-hide_banner", "-loglevel", "info", "-nostdin", "-copyts", "-start_at_zero",
+               "-threads", "2", "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn",
+               "-filter_threads", "2", "-vf", filters, "-fps_mode", "passthrough",
+               "-threads", "1", "-frames:v", str(1 if image else maximum), "-f", "rawvideo", "pipe:1"]
+    result = run_index_tool([ffmpeg, *options], active_file)
+    if result.returncode:
+        raise ValueError(f"Could not sample {source.name}: {process_details(result)}")
+    times = [float(m.group(1)) for m in re.finditer(rb"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([-\d.eE+]+)",
+                                                   result.stderr)]
+    pixels = width * height * 3
+    if not times or len(result.stdout) != len(times) * pixels:
+        raise ValueError(f"Could not recover sample times for {source.name}")
+    return times, result.stdout
+
+
+def picture_quality(picture, width, height, previous):
+    lights = []
+    chroma = 0
+    for red, green, blue in zip(picture[::3], picture[1::3], picture[2::3]):
+        lights.append((54 * red + 183 * green + 19 * blue) >> 8)
+        chroma += max(red, green, blue) - min(red, green, blue)
+    count = len(lights)
+    average = sum(lights) / (count * 255)
+    clipped = sum(value <= 8 or value >= 247 for value in lights) / count
+    edges = (4 * lights[index] - lights[index - 1] - lights[index + 1]
+             - lights[index - width] - lights[index + width]
+             for row in range(1, height - 1)
+             for index in range(row * width + 1, (row + 1) * width - 1))
+    detail = min(1, math.sqrt(sum(edge * edge for edge in edges) / ((width - 2) * (height - 2))) / 50)
+    exposure = (1 - abs(average - 0.5) * 2) * (1 - clipped)
+    color = min(1, chroma / (count * 90))
+    motion = 0 if previous is None else sum(abs(a - b) for a, b in zip(lights, previous)) / (count * 255)
+    steady = 1 - min(1, motion * 4)
+    score = 0.43 * detail + 0.38 * exposure + 0.10 * color + 0.09 * steady
+    return dict(brightness=average, detail=detail, steady=steady, score=score), lights
+
+
+def picture_samples(source, image, duration, ffmpeg):
+    width, height = 96, 54
+    times, pixels = decode_picture_samples(source, image, ffmpeg, width, height, max(0.5, duration / 95), 96)
+    size = width * height * 3
+    previous = None
+    samples = []
+    for index, time in enumerate(times):
+        quality, previous = picture_quality(pixels[index * size:(index + 1) * size], width, height, previous)
+        samples.append(dict(quality, time=max(0, time)))
+    return samples
+
+
+def best_picture_moments(samples, duration, length):
+    if duration <= 0:
+        return [dict(start=0, end=0, score=round(samples[0]["score"], 3))]
+    width = min(length, duration)
+    starts = {min(sample["time"], duration - width) for sample in samples} | {0}
+    candidates = []
+    for start in starts:
+        nearby = [sample["score"] for sample in samples if start <= sample["time"] < start + width]
+        if nearby:
+            candidates.append((sum(nearby) / len(nearby), start))
+    moments = []
+    for score, start in sorted(candidates, key=lambda candidate: (-candidate[0], candidate[1])):
+        if any(abs(start - moment["start"]) < width / 2 for moment in moments):
+            continue
+        moments.append(dict(start=round(start, 3), end=round(start + width, 3), score=round(score, 3)))
+        if len(moments) == 12:
+            break
+    return moments
+
+
+def analyze_library_media(room, identifier, moment_length, ffmpeg):
+    if not math.isfinite(moment_length) or moment_length <= 0:
+        raise ValueError("Choose a positive moment length")
+    project = read_room(room)["project"]
+    asset = next((asset for asset in project["assets"] if asset["id"].lower() == identifier.lower()), None)
+    if asset is None:
+        raise ValueError("The selected source is no longer in the library")
+    source = media_location(asset, room.parent)
+    if source is None:
+        raise ValueError("Locate the source media before analyzing it")
+    ffmpeg = find_tool(ffmpeg)
+    duration = float(asset["duration"])
+    cache = color_cache_directory().parent / "source-analysis"
+    image = asset["kind"] == "image"
+    mode = "beats" if asset["kind"] == "audio" else "pictures"
+    recipe = color_key(source, ["source-analysis", 1, mode, image, duration])
+
+    def prepare(destination):
+        if mode == "beats":
+            tempo, beats = detect_music_beats(source, 0, duration, ffmpeg)
+            result = dict(bpm=round(tempo, 3), beat_length=round(60 / tempo, 3), beat_count=len(beats),
+                          first_beat=round(beats[0][0], 3),
+                          bar_starts=[round(at, 3) for at, bar in beats if bar][:80])
+        else:
+            result = picture_samples(source, image, duration, ffmpeg)
+        destination.write_text(json.dumps(result), encoding="utf-8")
+
+    indexed = with_color_cache_file(cache, recipe + ".json", prepare)
+    result = json.loads(indexed.read_text(encoding="utf-8"))
+    if mode == "beats":
+        return result
+    average = sum(sample["brightness"] for sample in result) / len(result)
+    return dict(duration=round(duration, 3), average_brightness=round(average, 3),
+                best_moments=best_picture_moments(result, duration, moment_length))
+
+
 class SceneMatcher:
     side = 224
     embed_size = 512
-    pixel_count = side * side * 3
 
     def __init__(self, folder):
         try:
@@ -3577,26 +3686,8 @@ class SceneMatcher:
         return unit / self.np.linalg.norm(unit)
 
     def video_samples(self, source, image, duration, ffmpeg, active_file=None):
-        side = self.side
-        # Keep the first frame and sample farther apart for long sources.
-        interval = max(2, duration / 95)
-        filters = (f"scale={side}:{side}:force_original_aspect_ratio=increase:flags=bicubic,"
-                   f"crop={side}:{side},setsar=1,format=rgb24,showinfo")
-        if not image:
-            filters = f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval:.10g})," + filters
-        options = ["-hide_banner", "-loglevel", "info", "-nostdin", "-copyts", "-start_at_zero",
-                   "-threads", "2", "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn",
-                   "-filter_threads", "2", "-vf", filters, "-fps_mode", "passthrough",
-                   "-threads", "1", "-frames:v", "1" if image else "96", "-f", "rawvideo", "pipe:1"]
-        result = run_index_tool([ffmpeg, *options], active_file)
-        if result.returncode:
-            raise ValueError(f"Could not sample {source.name}: {process_details(result)}")
-        times = [float(m.group(1)) for m in re.finditer(rb"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([-\d.eE+]+)",
-                                                       result.stderr)]
-        pictures = len(result.stdout) // self.pixel_count
-        if len(times) != pictures or not pictures:
-            raise ValueError(f"Could not recover sample times for {source.name}")
-        return times, result.stdout
+        return decode_picture_samples(source, image, ffmpeg, self.side, self.side,
+                                      max(2, duration / 95), 96, active_file)
 
     def image_vectors(self, source, image, duration, ffmpeg, cache, active_file=None):
         if active_file is not None and not active_file.is_file():
@@ -5726,6 +5817,8 @@ def main():
     parser.add_argument("--loudness-target", type=int, choices=(-14, -16, -23), help="Set the export loudness in LUFS")
     parser.add_argument("--generate-magic-plan", type=Path, help="Suggest edits using an installed local Ollama model")
     parser.add_argument("--preview-magic-plan", type=Path, help="Validate every step of an edit plan without saving")
+    parser.add_argument("--analyze-media", metavar="ASSET", help="Analyze its best moments or music beats")
+    parser.add_argument("--moment-length", type=float, metavar="SECONDS", help="Window length for --analyze-media")
     parser.add_argument("--find-scene", metavar="QUERY", help="Find pictures and moments by their visual content")
     parser.add_argument("--index-scenes", action="store_true", help="Cache image embeddings without searching")
     parser.add_argument("--scene-index-active", type=Path, metavar="FILE",
@@ -5988,13 +6081,16 @@ def main():
     if args.new and (args.render or args.save_copy):
         parser.error("--new creates the given .room path directly")
     saving = args.copy_project is not None or args.replace_project is not None
+    if args.moment_length is not None and args.analyze_media is None:
+        parser.error("--moment-length needs --analyze-media")
     if (args.find_scene is not None or args.index_scenes) != (args.scene_model is not None):
         parser.error("Supply --scene-model with --find-scene or --index-scenes")
     if args.scene_index_active is not None and not args.index_scenes:
         parser.error("--scene-index-active needs --index-scenes")
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
                      args.find_scene is not None, args.preview_magic_plan is not None,
-                     args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes))
+                     args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes,
+                     args.analyze_media is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -6034,6 +6130,10 @@ def main():
             return 0
         if args.preview_magic_plan is not None:
             print(json.dumps(magic_plan_copy(room, args.preview_magic_plan.resolve())))
+            return 0
+        if args.analyze_media is not None:
+            length = 2 if args.moment_length is None else args.moment_length
+            print(json.dumps(analyze_library_media(room, args.analyze_media, length, args.ffmpeg)))
             return 0
         if args.index_scenes:
             print(json.dumps(index_project_scenes(room, args.scene_model.resolve(), args.ffmpeg, args.scene_index_active)))

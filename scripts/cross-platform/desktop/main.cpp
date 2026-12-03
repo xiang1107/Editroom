@@ -414,6 +414,7 @@ public:
         };
         connectJob(load_, [this](bool ok) { finishOpen(ok); });
         connectJob(mcpPreviewJob_, [this](bool ok) { finishMcpPreview(ok); });
+        connectJob(mcpAnalysisJob_, [this](bool ok) { finishMcpAnalysis(ok); });
         connectJob(mediaIndexJob_, [this](bool ok) { finishMediaIndex(ok); });
         connectJob(folderScanJob_, [this](bool ok) { finishFolderScan(ok); });
         folderScanTimer_.setSingleShot(true);
@@ -516,6 +517,7 @@ protected:
         folderScanTimer_.stop();
         folderScanActive_.reset();
         if (mcpPreviewJob_.state() != QProcess::NotRunning) mcpPreviewJob_.kill();
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) mcpAnalysisJob_.kill();
         if (waveformJob_.state() != QProcess::NotRunning) waveformJob_.kill();
         if (!busy()) {
             pausePlayback(false);
@@ -1630,6 +1632,37 @@ private:
         if (closing_) operationFinished();
     }
 
+    void analyzeMcpMedia(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already analyzing a source.")}});
+            return;
+        }
+        const auto asset = arguments.value("asset_id").toString();
+        const auto window = arguments.value("moment_length");
+        const auto length = window.toDouble(2.0);
+        if (asset.isEmpty() || (!window.isUndefined() && !window.isDouble())
+            || !std::isfinite(length) || length <= 0) {
+            reply({{"error", tr("Choose a library item and a valid time for its analysis.")}});
+            return;
+        }
+        mcpAnalysisRevision_ = mcpRevision();
+        mcpAnalysisReply_ = reply;
+        run(mcpAnalysisJob_, {room_, "--analyze-media", asset, "--moment-length",
+                             QString::number(length, 'g', 12), "--ffmpeg", ffmpeg_});
+    }
+
+    void finishMcpAnalysis(bool ok) {
+        const auto reply = std::exchange(mcpAnalysisReply_, {});
+        auto result = QJsonDocument::fromJson(mcpAnalysisJob_.readAllStandardOutput()).object();
+        if (ok && !result.isEmpty()) {
+            result.insert("revision", mcpAnalysisRevision_);
+            reply({{"result", result}});
+        } else {
+            reply({{"error", backendError(mcpAnalysisJob_)}});
+        }
+        if (closing_) operationFinished();
+    }
+
     void runMcpTool(const QString &tool, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         if (closing_ || !openButton_->isEnabled() || QApplication::activeModalWidget()) {
             reply({{"error", tr("Editroom is busy with another edit or dialog.")}});
@@ -1654,6 +1687,8 @@ private:
             if (tool == "get_project") result.insert("project", project);
             else result.insert("media", project.value("assets"));
             reply({{"result", result}});
+        } else if (tool == "analyze_media") {
+            analyzeMcpMedia(arguments, reply);
         } else if (tool == "add_clip") {
             auto options = arguments;
             const auto revision = options.take("revision");
@@ -4276,7 +4311,7 @@ private:
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || playbackJob_.state() != QProcess::NotRunning
             || mcpPreviewJob_.state() != QProcess::NotRunning || mediaIndexJob_.state() != QProcess::NotRunning
-            || folderScanJob_.state() != QProcess::NotRunning;
+            || folderScanJob_.state() != QProcess::NotRunning || mcpAnalysisJob_.state() != QProcess::NotRunning;
     }
 
     void updatePlayheadActions() {
@@ -4510,6 +4545,9 @@ private:
     const QString mcpSession_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     quint64 mcpRevisionNumber_ = 0;
     QProcess mcpPreviewJob_;
+    QProcess mcpAnalysisJob_;
+    LocalMcpEndpoint::Reply mcpAnalysisReply_;
+    QString mcpAnalysisRevision_;
     LocalMcpEndpoint::Reply mcpPreviewReply_;
     QString mcpPreviewRevision_;
     QString mcpPreviewFile_;

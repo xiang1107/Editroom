@@ -3494,6 +3494,34 @@ def verify_import(room, tool, probe, melt):
     verify_pixel(15, pixel)
 
 
+def verify_source_analysis(room, tool, probe):
+    media = room.with_name("source-quality.mp4")
+    ffmpeg(tool, "-f", "lavfi", "-i", "color=c=black:s=192x108:r=24:d=1",
+           "-f", "lavfi", "-i", "testsrc2=s=192x108:r=24:d=2",
+           "-f", "lavfi", "-i", "testsrc2=s=192x108:r=24:d=2", "-filter_complex",
+           "[2:v]boxblur=8[blur];[0:v][1:v][blur]concat=n=3:v=1:a=0[v]",
+           "-map", "[v]", "-c:v", "libx264", str(media))
+    song = room.with_name("accented rhythm.wav")
+    source = room.with_name("new project.room")
+    project = room.with_name("source-analysis.room")
+    subprocess.run([sys.executable, str(PROBE), str(source), "--ffprobe", probe,
+                    "--import-media", str(media), "--import-media", str(song), "--save-copy", str(project)],
+                   check=True, stdout=subprocess.DEVNULL)
+    before = project.read_bytes()
+    assets = json.loads(before)["project"]["assets"]
+    args = [sys.executable, str(PROBE), str(project), "--ffmpeg", tool, "--analyze-media"]
+    video = json.loads(subprocess.check_output([*args, assets[0]["id"], "--moment-length", "0.75"]))
+    moments = video["best_moments"]
+    require(video["duration"] == 5 and 1 <= moments[0]["start"] <= 2
+            and moments[0]["score"] > moments[-1]["score"] + 0.2
+            and all(0 <= item["start"] < item["end"] <= 5 for item in moments),
+            "Picture analysis did not prefer the sharp, exposed portion")
+    notes = json.loads(subprocess.check_output([*args, assets[1]["id"]]))
+    require(abs(notes["bpm"] - 120) < 2 and notes["beat_count"] >= 12 and len(notes["bar_starts"]) >= 4,
+            "Audio analysis did not detect the expected rhythm and bars")
+    require(project.read_bytes() == before, "Source analysis modified the project")
+
+
 def verify_linked_folder_import(room, ffprobe):
     fixture = room.parent / "media & clips"
     project_dir = room.with_name("portable linked library")
@@ -4526,6 +4554,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_source_analysis(room, tool, probe)
+            print("PASS: picture quality windows and music tempo analysis without timeline edits")
             verify_linked_folder_import(room, probe)
             print("PASS: recursive linked library refresh, hidden files, relocation and used offline sources")
             verify_library_import(room, probe)
