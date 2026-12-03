@@ -247,6 +247,7 @@ struct ProjectView {
     QString documentHash;
     QString focusClip;
     QJsonArray addedClips;
+    bool unchangedImport = false;
     QJsonObject sequenceSuggestion;
     std::optional<bool> captionsVisible;
     QJsonObject captionStyle;
@@ -281,6 +282,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.focusFrame = root.value("focusFrame").toInt(-1);
     project.focusClip = root.value("focusClip").toString();
     project.addedClips = root.value("addedClips").toArray();
+    project.unchangedImport = root.value("unchangedImport").toBool();
     project.sequenceSuggestion = root.value("sequenceSuggestion").toObject();
     if (root.value("captions").isObject()) {
         const auto captions = root.value("captions").toObject();
@@ -821,6 +823,9 @@ private:
         copyMcpEndpointAction_->setEnabled(false);
 
         auto *mediaMenu = menuBar()->addMenu(tr("&Media"));
+        importLibraryAction_ = mediaMenu->addAction(tr("Import files to library..."), this,
+                                                    [this] { chooseImport(true); });
+        importLibraryAction_->setObjectName("importToLibrary");
         placeSourceAction_ = mediaMenu->addAction(tr("Place source range..."), this,
                                                   [this] {
             if (const auto *item = mediaList_->currentItem())
@@ -1160,13 +1165,15 @@ private:
         else if (answer == QMessageBox::Discard) next();
     }
 
-    void chooseImport() {
+    void chooseImport(bool libraryOnly = false) {
         if (!importButton_->isEnabled()) return;
-        const auto files = QFileDialog::getOpenFileNames(this, tr("Import video, audio or images"),
+        const auto title = libraryOnly ? tr("Import files to library") : tr("Import video, audio or images");
+        const auto files = QFileDialog::getOpenFileNames(this, title,
                                                         QFileInfo(document_).absolutePath(),
                                                         tr("All files (*)"));
         if (files.isEmpty()) return;
         pendingImport_ = files;
+        libraryImport_ = libraryOnly;
         if (!startImport(false)) pendingImport_.clear();
     }
 
@@ -1176,8 +1183,8 @@ private:
         statusBar()->showMessage(tr("Importing media..."));
         QStringList arguments{room_, "--save-copy", target, "--ffprobe", ffprobe_};
         if (matchFirstVideo) arguments << "--match-first-video";
-        for (const auto &file : pendingImport_) arguments << "--append-media" << file;
-        loadProject(LoadMode::Import, target, frames_, arguments);
+        for (const auto &file : pendingImport_) arguments << (libraryImport_ ? "--import-media" : "--append-media") << file;
+        loadProject(LoadMode::Import, target, libraryImport_ ? position_ : frames_, arguments);
         return true;
     }
 
@@ -3697,6 +3704,13 @@ private:
         }
 
         if (loadMode_ == LoadMode::Import) {
+            if (project.unchangedImport) {
+                pendingImport_.clear();
+                QFile::remove(opening_);
+                statusBar()->showMessage(tr("These files are already in the media library."), 4000);
+                operationFinished();
+                return;
+            }
             if (!project.sequenceSuggestion.isEmpty() && offerSequenceMatch(project.sequenceSuggestion)) {
                 const auto unused = opening_;
                 if (startImport(true)) {
@@ -4165,6 +4179,7 @@ private:
         playButton_->setEnabled(openButton_->isEnabled() && frames_ > 0);
         playButton_->setText(playingVideo_ ? tr("Pause") : playbackWanted_ ? tr("Cancel") : tr("Play"));
         importButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty());
+        importLibraryAction_->setEnabled(importButton_->isEnabled());
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
@@ -4261,6 +4276,7 @@ private:
     std::vector<CaptionCue> captionCues_;
     QString pendingDocument_;
     QStringList pendingImport_;
+    bool libraryImport_ = false;
     QString opening_;
     QTemporaryDir workspace_;
     quint64 revisionNumber_ = 0;
@@ -4349,6 +4365,7 @@ private:
     QAction *findTranscriptAction_;
     QAction *findSceneAction_;
     QAction *placeSourceAction_;
+    QAction *importLibraryAction_;
     QAction *describeEditAction_;
     QAction *magicPlanAction_;
     QAction *enableMcpAction_;

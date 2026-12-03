@@ -119,6 +119,8 @@ Use **Edit → Set speed ramp** to set the starting and ending speeds and the fo
 
 Select an audio clip or a video with linked audio and use **Captions → Transcribe selected clip** to generate timed captions on this computer. Install the [whisper.cpp command-line tool](https://github.com/ggml-org/whisper.cpp/tree/v1.8.2) and select its executable and a [GGML Whisper model](https://huggingface.co/ggerganov/whisper.cpp/tree/main) the first time. Choose `auto` to detect the spoken language, or enter a code such as `en` or `zh`. Choose a multilingual model for languages besides English. Editroom transcribes the original audio file, so words retain their source timestamps through later cuts. The project keeps the transcript when it is reopened or moved.
 
+Use **Media → Import files to library** to bring in source media while keeping the timeline and sequence settings. To import and append to the timeline in one step, use the **Import** button.
+
 Select an item in **Media** and choose **Media → Place source range** to use it again without reimporting it. Set the timeline start, source in point, duration and destination track. Placement replaces only the covered range on the destination track. A video carries linked sound onto a free audio track, or creates one if needed. Undo removes the whole placement.
 
 Use **Captions → Background transcription** to index the project’s audio and video sources using the same Whisper command, model and language. Editroom starts indexing when idle after a project opens or media is added or relinked. The transcripts stay in the local cache for search. To add visible captions to a sequence, use **Transcribe selected clip**.

@@ -4041,7 +4041,7 @@ def place_media_copy(room, destination, placement):
     return dict(result, focusFrame=first, focusClip=clips[0]["id"], addedClips=added)
 
 
-def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False):
+def append_media_copy(room, destination, files, ffprobe, *, match_first_video=False, library_only=False):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
@@ -4057,14 +4057,19 @@ def append_media_copy(room, destination, files, ffprobe, *, match_first_video=Fa
         source = source.resolve()
         if not source.is_file():
             raise ValueError(f"Media file does not exist: {source}")
-        metadata = probe_source(ffprobe, source)
         asset = known_assets.get(source)
+        if library_only and asset is not None:
+            continue
+        metadata = probe_source(ffprobe, source)
         if asset is None:
             asset = known_assets[source] = metadata
             project["assets"].append(asset)
         if (asset["kind"], asset["hasAudio"]) != (metadata["kind"], metadata["hasAudio"]):
             raise ValueError(f"Media streams have changed since the project imported: {source}")
         imported.append((source, asset, metadata))
+
+    if library_only:
+        return dict(write_project_copy(saved, room, destination), unchangedImport=not imported)
 
     suggestion = None
     if not project.get("settingsLocked"):
@@ -5642,6 +5647,8 @@ def main():
     parser.add_argument("--report-document-hash", action="store_true", help=argparse.SUPPRESS)
     edits.add_argument("--relink-media", nargs=2, metavar=("ASSET", "FILE"),
                        help="Relink an existing media asset to a local file")
+    edits.add_argument("--import-media", type=Path, action="append", metavar="FILE",
+                       help="Add a media file to the library without placing a timeline clip")
     edits.add_argument("--append-media", type=Path, action="append", metavar="FILE",
                        help="Append media to the timeline; repeat for multiple files")
     edits.add_argument("--split-frame", type=int, help="Split unlocked clips at this timeline frame")
@@ -5810,7 +5817,7 @@ def main():
         operation = "marker"
     if args.add_beat_markers or args.align_cuts_to_beat is not None:
         operation = "music-beats"
-    if args.append_media:
+    if args.append_media or args.import_media:
         operation = "append"
     if args.track_setting or args.track_duck or args.add_track or args.remove_track:
         operation = "track"
@@ -5894,7 +5901,7 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "place-source", "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
-    if args.match_first_video and operation != "append":
+    if args.match_first_video and not args.append_media:
         parser.error("--match-first-video requires --append-media")
     if args.move_track is not None and operation != "move":
         parser.error("--move-track requires --move-to")
@@ -5942,9 +5949,10 @@ def main():
                                        report_hash=args.report_document_hash or args.replace_project is not None)
         elif args.workspace_copy is not None:
             timeline = working_copy(room, args.workspace_copy.resolve())
-        elif args.append_media:
-            timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media, args.ffprobe,
-                                         match_first_video=args.match_first_video)
+        elif args.append_media or args.import_media:
+            timeline = append_media_copy(room, args.save_copy.resolve(), args.append_media or args.import_media,
+                                         args.ffprobe, match_first_video=args.match_first_video,
+                                         library_only=args.import_media is not None)
         elif args.insert_title:
             position, seconds, style = args.insert_title
             timeline = title_copy(room, args.save_copy.resolve(), style, position=int(position), seconds=seconds)

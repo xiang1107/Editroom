@@ -3494,6 +3494,40 @@ def verify_import(room, tool, probe, melt):
     verify_pixel(15, pixel)
 
 
+def verify_library_import(room, ffprobe):
+    source = room.with_name("new project.room")
+    before = source.read_bytes()
+    media = room.parent / "media & clips"
+    video = media / "red with audio.mp4"
+    audio = media / "high.wav"
+    copy = room.with_name("library-only.room")
+    command = [sys.executable, str(PROBE), str(source), "--ffprobe", ffprobe]
+    timeline = json.loads(subprocess.check_output(
+        [*command, "--import-media", str(video), "--import-media", str(audio),
+         "--import-media", str(video), "--save-copy", str(copy)]))
+    original = json.loads(before)["project"]
+    project = json.loads(copy.read_text(encoding="utf-8"))["project"]
+    require(len(project["assets"]) == 2 and project["clips"] == original["clips"]
+            and project["videoTracks"] == original["videoTracks"] and project["audioTracks"] == original["audioTracks"]
+            and project["settingsLocked"] == original["settingsLocked"] and timeline["frames"] == 0
+            and "sequenceSuggestion" not in timeline and not timeline["unchangedImport"],
+            "Library import changed the timeline or duplicated a source")
+    require(all(asset["relativePath"].startswith("media & clips/") for asset in project["assets"]),
+            "Library import did not preserve portable media paths")
+
+    repeated = room.with_name("library-repeat.room")
+    no_change = json.loads(subprocess.check_output(
+        [sys.executable, str(PROBE), str(copy), "--ffprobe", ffprobe, "--import-media", str(video),
+         "--save-copy", str(repeated)]))
+    require(no_change["unchangedImport"] and json.loads(repeated.read_text(encoding="utf-8"))["project"] == project,
+            "Importing an existing source created a second library asset")
+    rejected = room.with_name("rejected library import.room")
+    invalid = subprocess.run([*command, "--import-media", str(video), "--import-media", str(source),
+                              "--save-copy", str(rejected)], capture_output=True)
+    require(invalid.returncode and not rejected.exists() and source.read_bytes() == before,
+            "A failed library import left a partial edit")
+
+
 def verify_source_range_placement(room, tool, melt):
     source = room.with_name("imported project.room")
     before = source.read_bytes()
@@ -4419,6 +4453,8 @@ def main():
             print("PASS: marked MP4/WAV range has the expected frames, duration and audio mix")
             verify_import(room, tool, probe, melt)
             print("PASS: blank project to imported timeline, linked video/audio, locked tracks and export")
+            verify_library_import(room, probe)
+            print("PASS: library-only import, repeated files and rollback of invalid imports")
             verify_source_range_placement(room, tool, melt)
             print("PASS: library source range, protected audio, rendered placement and transactional rejection")
             verify_first_video_profile(room, tool, probe, melt)
