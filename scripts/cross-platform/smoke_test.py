@@ -326,6 +326,23 @@ def verify_magic_plan(room):
     require(failed.returncode != 0 and "step 6" in failed.stderr and not invalid.exists()
             and room.read_bytes() == original, "A late plan error published partial edits")
 
+    clips = saved["project"]["clips"]
+    linked = next(item for item in clips if item.get("linkID"))
+    linked_ids = {item["id"] for item in clips if item.get("linkID") == linked["linkID"]}
+    expected = linked_ids | {clip["id"]}
+    picked = [clip["id"], linked["id"], *sorted(linked_ids)]
+    plan.write_text(json.dumps({"steps": [{"tool": "delete_clips", "clip_ids": picked, "ripple": True}]}),
+                    encoding="utf-8")
+    deleted = room.with_name("batch delete plan.room")
+    result = json.loads(subprocess.check_output(
+        [*invocation, "--apply-magic-plan", str(plan), "--save-copy", str(deleted)], encoding="utf-8"))
+    remaining = json.loads(deleted.read_text(encoding="utf-8"))["project"]["clips"]
+    require(result["editResult"]["count"] == len(expected)
+            and set(result["editResult"]["deleted_ids"]) == expected
+            and remaining == [item for item in clips if item["id"] not in expected]
+            and room.read_bytes() == original,
+            "Batch delete did not remove each linked clip once or changed a locked clip")
+
 
 def verify_background_scene_index(room):
     seen = set()

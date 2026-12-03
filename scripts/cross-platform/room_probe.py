@@ -3263,26 +3263,28 @@ def unlink_copy(room, destination, selected_clip):
 
 
 def delete_copy(room, destination, selected_clip, ripple=False):
+    return delete_clips_copy(room, destination, [selected_clip], ripple=ripple)
+
+
+def delete_clips_copy(room, destination, selected_ids, *, ripple=False):
     validate_copy_path(destination)
     saved = read_room(room)
     load_timeline(room, saved)
     project = saved["project"]
+    selected = [editable_clip(project, key) for key in selected_ids]
+    targets = {clip["id"] for clip in selected}
+    links = {clip["linkID"].lower() for clip in selected if clip.get("linkID")}
     locked = locked_tracks(project)
-    selected = next((clip for clip in project["clips"]
-                     if clip["id"].lower() == selected_clip.lower()), None)
-    if selected is None:
-        raise ValueError("The selected clip is no longer in the project")
-    if selected["trackID"].lower() in locked:
-        raise ValueError("The selected clip is on a locked track")
-    link = selected.get("linkID")
     removed = [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
-               and (clip is selected or same_link(clip, link))]
-    removed_ids = {clip["id"].lower() for clip in removed}
-    remaining = [clip for clip in project["clips"] if clip["id"].lower() not in removed_ids]
+               and (clip["id"] in targets or (clip.get("linkID") or "").lower() in links)]
+    removed_ids = [clip["id"] for clip in removed]
+    removed_set = set(removed_ids)
+    remaining = [clip for clip in project["clips"] if clip["id"] not in removed_set]
     if ripple:
         close_deleted_intervals(remaining, removed)
     project["clips"] = remaining
-    return write_project_copy(saved, room, destination)
+    return dict(write_project_copy(saved, room, destination),
+                editResult={"deleted_ids": removed_ids, "count": len(removed_ids)})
 
 
 def close_deleted_intervals(remaining, removed):
@@ -5838,17 +5840,7 @@ def run_magic_step(perform, project, step):
         ripple = step.get("ripple", False)
         if type(ripple) is not bool:
             raise ValueError("ripple must be true or false")
-        targets, linked = [], set()
-        for key in ids:
-            selected = editable_clip(project, key)
-            link = (selected.get("linkID") or "").lower()
-            if (link and link in linked) or selected["id"] in targets:
-                continue
-            targets.append(selected["id"])
-            if link:
-                linked.add(link)
-        for target in targets:
-            perform(delete_copy, target, ripple=ripple)
+        perform(delete_clips_copy, ids, ripple=ripple)
     elif name == "set_transition":
         perform(clip_transition_copy, clip, text("kind") if "kind" in step else "dissolve", numeric("duration", 0.5))
     elif name == "add_marker":
