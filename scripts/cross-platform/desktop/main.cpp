@@ -2033,6 +2033,21 @@ private:
         }
     }
 
+    void setMcpCaptions(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+        QStringList options{"--set-captions", json};
+        if (!arguments.value("remove").toBool()) {
+            const auto cache = transcriptCacheArguments();
+            if (!cache.isEmpty()) {
+                QSettings settings;
+                options << cache << "--whisper-cli"
+                        << settings.value("transcription/executable", QStringLiteral("whisper-cli")).toString()
+                        << "--ffmpeg" << ffmpeg_;
+            }
+        }
+        applyMcpTimelineEdit(options, arguments, reply);
+    }
+
     void applyMcpClipEdit(QStringList options, const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
         const auto clip = arguments.value("clip_id").toString().trimmed();
         if (clip.isEmpty()) {
@@ -2330,6 +2345,8 @@ private:
             exportMcp(arguments, reply);
         } else if (tool == "export_status") {
             reply({{"result", QJsonObject{{"exports", exportStatuses()}}}});
+        } else if (tool == "set_captions") {
+            setMcpCaptions(arguments, reply);
         } else if (tool == "set_audio") {
             const auto json = QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
             applyMcpClipEdit({"--set-audio", json}, arguments, reply);

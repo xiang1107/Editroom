@@ -94,6 +94,13 @@ TOOLS = (
           "reframe_x": {"type": "number", "minimum": 0, "maximum": 1},
           "reframe_y": {"type": "number", "minimum": 0, "maximum": 1}}),
     tool("export_status", "Read queued, running and recent exports and their results.", read_only=True),
+    tool("set_captions", "Create captions from a clip’s sound, style or correct captions, or remove them.",
+         {"clip_ids": {"type": "array", "items": CLIP}, "remove": FLAG, "hidden": FLAG, "highlight": FLAG,
+          "size": {"type": "number", "minimum": 28, "maximum": 140},
+          "position": {"type": "number", "minimum": 0.1, "maximum": 0.95},
+          "edit": {"type": "array", "items": {"type": "object", "properties": {"at": SECONDS, "text": TEXT},
+                                                "required": ["at", "text"], "additionalProperties": False}},
+          "revision": REVISION}),
     tool("set_audio", "Set a clip’s sound level or fades. Fades on visual clips fade the picture.",
          {"clip_id": CLIP, "gain_db": {"type": "number", "minimum": -60, "maximum": 12},
           "fade_in": SECONDS, "fade_out": SECONDS, "revision": REVISION}, ("clip_id",)),
@@ -172,7 +179,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action in ("auto_edit", "export", "get_transcript", "import_media", "look_at_media", "search_media"):
+        if action in ("auto_edit", "export", "get_transcript", "import_media", "look_at_media", "search_media", "set_captions"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:

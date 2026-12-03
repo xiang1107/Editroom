@@ -2099,6 +2099,23 @@ def verify_caption_text(room, invocation, tool, melt=None):
                                                    "--save-copy", str(result)], encoding="utf-8"))
         return result, plan
 
+    timed = room.with_name("caption corrected by timeline time.room")
+    operations = {"edit": [{"at": 0.66, "text": "READY NOW"}], "hidden": True, "position": 0.72,
+                  "size": 80, "highlight": False}
+    update = json.loads(subprocess.check_output(
+        [*command, str(shared), "--set-captions", json.dumps(operations), "--save-copy", str(timed)]))
+    summary = update["editResult"]["captions"]
+    require(summary["hidden"] and not summary["highlight"] and summary["size"] == 80 and summary["position"] == 0.72
+            and [cue["text"] for cue in summary["captions"]] == ["READY NOW"] * 2,
+            "Caption settings and timeline correction did not stay in one edit")
+    removed = room.with_name("caption track removed.room")
+    result = json.loads(subprocess.check_output(
+        [*command, str(timed), "--set-captions", '{"remove":true}', "--save-copy", str(removed)]))
+    cleared_project = json.loads(removed.read_text(encoding="utf-8"))["project"]
+    require(result["editResult"]["captions"] is None and "captions" not in cleared_project
+            and "captionFixes" not in cleared_project and all(not clip.get("captioned") for clip in cleared_project["clips"]),
+            "Removing captions left the track, its clip flags or its corrections behind")
+
     corrected, plan = apply(shared, "caption-corrected-two", "READY NOW")
     require([caption["text"] for caption in plan["captionTexts"]] == ["READY NOW"] * 2
             and [item["start"] for item in plan["captionSegments"][:2]] == [19, 29],

@@ -4317,7 +4317,11 @@ def edit_caption_copy(room, destination, value):
     block = next((block for block in caption_blocks(project, assets) if block["id"] == arguments["id"]), None)
     if block is None:
         raise ValueError("This caption is no longer in the project")
-    text = arguments["text"]
+    apply_caption_text(project, block, arguments["text"])
+    return write_project_copy(saved, room, destination)
+
+
+def apply_caption_text(project, block, text):
     if any(ord(char) < 32 and char not in "\t\r\n" for char in text):
         raise ValueError("Caption text must not contain control characters")
     words = text.split()
@@ -4333,7 +4337,113 @@ def edit_caption_copy(room, destination, value):
         existing.extend(dict(start=source, text="", merged=True) for source in covered[1:])
     fixes[block["assetID"]] = sorted(existing, key=lambda fix: float(fix["start"]))
     set_caption_fixes(project, fixes)
-    return write_project_copy(saved, room, destination)
+
+
+def caption_summary(project):
+    track = project.get("captions")
+    if track is None:
+        return None
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    blocks = caption_blocks(project, assets)
+    style = caption_style(track.get("style") or {})
+    return dict(hidden=track.get("hidden", False), size=style["size"], position=style["y"],
+                highlight=style["highlight"], count=len(blocks),
+                clip_ids=[clip["id"] for clip in project["clips"] if clip["kind"] == "audio"
+                          and clip.get("captioned") and plays_source(clip)
+                          and not (clip.get("reversed") or clip.get("reversedFrom"))],
+                captions=[dict(start=round(block["start"], 3), end=round(block["end"], 3),
+                               text=" ".join(word["text"] for word in block["words"])) for block in blocks[:60]])
+
+
+def caption_request_copy(room, destination, request, read_transcript):
+    validate_copy_path(destination)
+    saved = read_room(room)
+    project = saved["project"]
+    if not isinstance(request, dict):
+        raise ValueError("Give a caption request object")
+    ids = request.get("clip_ids", [])
+    if not isinstance(ids, list) or not all(isinstance(identifier, str) for identifier in ids):
+        raise ValueError("Choose caption clips by ID")
+    selected = {identifier.lower() for identifier in ids}
+    clips = {clip["id"].lower(): clip for clip in project["clips"]}
+    if selected - clips.keys():
+        raise ValueError("A selected caption clip is no longer in the project")
+    links = {(clips[identifier].get("linkID") or "").lower() for identifier in selected} - {""}
+    sounds = [clip for clip in clips.values() if clip["kind"] == "audio" and plays_source(clip)]
+    targets = [clip for clip in sounds
+               if clip["id"].lower() in selected or (clip.get("linkID") or "").lower() in links]
+    remove = request.get("remove", False)
+    if type(remove) is not bool:
+        raise ValueError("Choose whether to remove captions")
+    if remove:
+        for clip in targets if selected else clips.values():
+            clip.pop("captioned", None)
+        remaining = {(clip.get("assetID") or "").lower() for clip in sounds if clip.get("captioned")}
+        if not remaining:
+            project.pop("captions", None)
+            project.pop("captionFixes", None)
+        else:
+            fixes = {key: value for key, value in caption_fixes(project).items() if key in remaining}
+            if fixes:
+                set_caption_fixes(project, fixes)
+            else:
+                project.pop("captionFixes", None)
+        return dict(write_project_copy(saved, room, destination), editResult={"captions": caption_summary(project)})
+
+    style = {}
+    for name, key, low, high in (("size", "size", 28, 140), ("position", "y", 0.1, 0.95)):
+        if name not in request:
+            continue
+        value = request[name]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Choose a numeric caption {name}")
+        style[key] = min(high, max(low, value))
+    for name in ("highlight", "hidden"):
+        if name in request and type(request[name]) is not bool:
+            raise ValueError(f"Choose true or false for caption {name}")
+    if "highlight" in request:
+        style["highlight"] = request["highlight"]
+    corrections = request.get("edit", [])
+    if not isinstance(corrections, list) or any(
+            not isinstance(item, dict) or type(item.get("at")) not in (int, float)
+            or not math.isfinite(item["at"]) or item["at"] < 0 or not isinstance(item.get("text"), str)
+            for item in corrections):
+        raise ValueError("Each caption correction needs a time and replacement text")
+
+    assets = {asset["id"].lower(): asset for asset in project["assets"]}
+    if not selected and project.get("captions") is None:
+        voice_tracks = {(track.get("duckUnder") or "").lower() for track in project["audioTracks"]} - {""}
+        targets = [clip for clip in sounds if clip["trackID"].lower() in voice_tracks
+                   or assets.get((clip.get("assetID") or "").lower(), {}).get("kind") == "video"]
+    locked = locked_tracks(project)
+    targets = [clip for clip in targets if clip["trackID"].lower() not in locked]
+    if not targets and (selected or project.get("captions") is None):
+        raise ValueError("Choose clips with sound on unlocked tracks to generate captions")
+
+    for target in targets:
+        asset = assets[(target.get("assetID") or "").lower()]
+        if asset.get("transcript") is None:
+            asset["transcript"] = transcript_data(read_transcript(asset))
+        target["captioned"] = True
+    track = project.get("captions")
+    if track is None:
+        track = project["captions"] = dict(hidden=False, style={})
+    if style:
+        track["style"] = dict(track.get("style") or {}, **style)
+    if "hidden" in request:
+        track["hidden"] = request["hidden"]
+
+    if corrections:
+        blocks = caption_blocks(project, assets)
+        for item in corrections:
+            at = item["at"]
+            block = next((block for block in blocks if block["start"] <= at < block["end"]), None)
+            if block is None:
+                block = min(blocks, key=lambda cue: abs(at - (cue["start"] + cue["end"]) / 2), default=None)
+                if block is None or not block["start"] - 0.5 <= at < block["end"] + 0.5:
+                    raise ValueError(f"No caption at {at:.2f} seconds")
+            apply_caption_text(project, block, item["text"])
+    return dict(write_project_copy(saved, room, destination), editResult={"captions": caption_summary(project)})
 
 
 def caption_style_copy(room, destination, value):
@@ -6483,6 +6593,7 @@ def main():
     parser.add_argument("--transcript-language", metavar="LANGUAGE", help="Whisper language code or auto")
     edits.add_argument("--attach-transcript", type=Path, help="Attach timed transcript JSON to selected audio")
     edits.add_argument("--caption-text", metavar="JSON", help="Correct text for one caption")
+    edits.add_argument("--set-captions", metavar="JSON", help="Generate, style, correct or remove captions in one edit")
     edits.add_argument("--caption-style", metavar="JSON", help="Change the caption track style")
     edits.add_argument("--captions-visible", choices=("true", "false"), help="Set caption track visibility")
     edits.add_argument("--speed-ramp", metavar="JSON", help="Set or clear a clip speed ramp in source time")
@@ -6576,13 +6687,14 @@ def main():
         parser.error("Supply --transcript-cache and --transcript-cache-model together")
     if (args.index_transcripts and not using_transcript_cache
             or using_transcript_cache and not (args.index_transcripts or args.find_transcript is not None
-                                               or args.get_transcript is not None or args.search_library is not None)):
+                                               or args.get_transcript is not None or args.search_library is not None
+                                               or args.set_captions is not None)):
         parser.error("The transcript cache needs transcript indexing or a media search")
     if args.transcript_index_active is not None and not (args.index_transcripts or args.get_transcript is not None):
         parser.error("--transcript-index-active needs --index-transcripts or --get-transcript")
     if args.transcript_words and args.get_transcript is None:
         parser.error("--transcript-words needs --get-transcript")
-    if args.whisper_cli is not None and not (args.transcribe_clip is not None or args.index_transcripts
+    if args.whisper_cli is not None and not (args.transcribe_clip is not None or args.set_captions is not None or args.index_transcripts
                                              or args.get_transcript is not None):
         parser.error("--whisper-cli needs transcription or indexing")
     if args.transcript_language is not None and not (args.transcribe_clip is not None or using_transcript_cache):
@@ -6670,6 +6782,8 @@ def main():
         operation = "transcribe-clip"
     if args.caption_text is not None:
         operation = "caption-text"
+    if args.set_captions is not None:
+        operation = "set-captions"
     if args.caption_style is not None:
         operation = "caption-style"
     if args.captions_visible is not None:
@@ -6960,6 +7074,17 @@ def main():
             timeline = caption_visibility_copy(room, args.save_copy.resolve(), args.captions_visible == "true")
         elif operation == "caption-style":
             timeline = caption_style_copy(room, args.save_copy.resolve(), args.caption_style)
+        elif operation == "set-captions":
+            def caption_transcript(asset):
+                model = args.transcript_cache_model
+                if model is None or not model.is_file():
+                    raise ValueError("Configure a local Whisper model or attach a transcript before generating captions")
+                data, _ = ensure_indexed_transcript(room, asset, args.transcript_cache, model, transcript_stamp(model),
+                                                     args.whisper_cli or "whisper-cli", args.transcript_language or "auto",
+                                                     args.ffmpeg, args.transcript_index_active)
+                return data
+
+            timeline = caption_request_copy(room, args.save_copy.resolve(), json.loads(args.set_captions), caption_transcript)
         elif operation == "caption-text":
             timeline = edit_caption_copy(room, args.save_copy.resolve(), args.caption_text)
         elif args.freeze_at is not None:
