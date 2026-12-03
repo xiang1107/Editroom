@@ -115,7 +115,7 @@ private:
                 reply({{"error", tr("Invalid MCP tool request.")}});
                 return;
             }
-            if (tool == "auto_edit") deadline->start(300000);
+            if (tool == "auto_edit" || tool == "get_transcript") deadline->start(300000);
             dispatch(tool, args.toObject(), reply);
         };
         connect(socket, &QTcpSocket::readyRead, this, receive);

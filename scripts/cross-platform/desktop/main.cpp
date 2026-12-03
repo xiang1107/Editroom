@@ -517,7 +517,8 @@ protected:
         folderScanTimer_.stop();
         folderScanActive_.reset();
         if (mcpPreviewJob_.state() != QProcess::NotRunning) mcpPreviewJob_.kill();
-        if (mcpAnalysisJob_.state() != QProcess::NotRunning) mcpAnalysisJob_.kill();
+        if (mcpTranscriptActive_) QFile::remove(mcpTranscriptActive_->fileName());
+        else if (mcpAnalysisJob_.state() != QProcess::NotRunning) mcpAnalysisJob_.kill();
         if (waveformJob_.state() != QProcess::NotRunning) waveformJob_.kill();
         if (!busy()) {
             pausePlayback(false);
@@ -1689,10 +1690,43 @@ private:
                              QString::number(length, 'g', 12), "--ffmpeg", ffmpeg_});
     }
 
+    void getMcpTranscript(const QJsonObject &arguments, const LocalMcpEndpoint::Reply &reply) {
+        if (mcpAnalysisJob_.state() != QProcess::NotRunning) {
+            reply({{"error", tr("Editroom is already analyzing media.")}});
+            return;
+        }
+        const auto asset = arguments.value("asset_id").toString();
+        const auto words = arguments.value("words");
+        if (asset.isEmpty() || (!words.isUndefined() && !words.isBool())) {
+            reply({{"error", tr("Choose a library item and whether to include word times.")}});
+            return;
+        }
+        QStringList options{room_, "--get-transcript", asset};
+        if (words.toBool()) options << "--transcript-words";
+        const auto cache = transcriptCacheArguments();
+        if (!cache.isEmpty()) {
+            mcpTranscriptActive_ = std::make_unique<QTemporaryFile>(workspace_.filePath("mcp-speech-XXXXXX.active"));
+            if (!mcpTranscriptActive_->open()) {
+                mcpTranscriptActive_.reset();
+                reply({{"error", tr("Could not prepare source transcription.")}});
+                return;
+            }
+            mcpTranscriptActive_->close();
+            QSettings settings;
+            options << cache << "--transcript-index-active" << mcpTranscriptActive_->fileName()
+                    << "--whisper-cli" << settings.value("transcription/executable", QStringLiteral("whisper-cli")).toString()
+                    << "--ffmpeg" << ffmpeg_;
+        }
+        mcpAnalysisRevision_ = mcpRevision();
+        mcpAnalysisReply_ = reply;
+        run(mcpAnalysisJob_, options);
+    }
+
     void finishMcpAnalysis(bool ok) {
         const auto reply = std::exchange(mcpAnalysisReply_, {});
         const auto cutPreview = std::exchange(mcpCutPreview_, {});
         mcpCutOptions_.reset();
+        mcpTranscriptActive_.reset();
         auto result = QJsonDocument::fromJson(mcpAnalysisJob_.readAllStandardOutput()).object();
         if (ok && !result.isEmpty()) {
             result.insert("revision", mcpAnalysisRevision_);
@@ -1736,6 +1770,8 @@ private:
             reply({{"result", result}});
         } else if (tool == "auto_edit") {
             autoEditMcp(arguments, reply);
+        } else if (tool == "get_transcript") {
+            getMcpTranscript(arguments, reply);
         } else if (tool == "analyze_media") {
             analyzeMcpMedia(arguments, reply);
         } else if (tool == "add_clip") {
@@ -4688,6 +4724,7 @@ private:
     QProcess mcpAnalysisJob_;
     std::optional<bool> mcpCutPreview_;
     std::unique_ptr<QTemporaryFile> mcpCutOptions_;
+    std::unique_ptr<QTemporaryFile> mcpTranscriptActive_;
     LocalMcpEndpoint::Reply mcpAnalysisReply_;
     QString mcpAnalysisRevision_;
     LocalMcpEndpoint::Reply mcpPreviewReply_;

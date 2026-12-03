@@ -203,7 +203,7 @@ Use **Magic → Enable local MCP** to let a local MCP client inspect and edit th
 
 For a source build, the bridge script is next to the executable. A DEB installation puts it in `/usr/libexec/editroom/`. For the Windows ZIP, use the full path to `bin\python.exe` as the command and `bin\editroom_mcp.py` as the script.
 
-The client can read the open project and media, analyze picture quality or music beats for a library item, place a library source range, preview an edit plan, apply a plan to the current revision, undo or redo, and control playback. Plan edits stay in the open project until you use **File → Save** and can be undone as a single edit. Disable **Enable local MCP** to disconnect the client. The connection listens on loopback and is off at startup.
+The client can read the open project and media, analyze picture quality or music beats for a library item, place a library source range, preview an edit plan, apply a plan to the current revision, undo or redo, and control playback. Use `get_transcript` to read timed sentences and pauses, with optional word times. Editroom uses imported speech data or the configured local Whisper model. Plan edits stay in the open project until you use **File → Save** and can be undone as a single edit. Disable **Enable local MCP** to disconnect the client. The connection listens on loopback and is off at startup.
 
 Use **File → Save** or **Ctrl+S** to write the edits and in/out points to the current project, or **File → Save As** to write them to a new file. An asterisk by the project filename indicates unsaved changes. If another program changes the original file while Editroom is open, use Save As to keep the working edits under a new name.
 

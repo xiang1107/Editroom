@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
 
 from room_probe import (find_tool, index_library_transcripts, index_project_scenes,
-                        search_project_transcripts, whisper_transcript)
+                        search_project_transcripts, source_transcript, whisper_transcript)
 
 
 WIDTH, HEIGHT, FPS = 160, 90, 30
@@ -413,6 +413,38 @@ def verify_transcript_search(room):
     incompatible = subprocess.run([*invocation, "--find-transcript", "time", "--waveforms"],
                                   capture_output=True)
     require(incompatible.returncode != 0, "Phrase search silently combined two read operations")
+
+
+def verify_source_transcript(room):
+    source = room.with_name("transcripts for phrase search.room")
+    before = source.read_bytes()
+    library = json.loads(before)["project"]["assets"]
+    transcript = next(item for item in library if item.get("transcript", {}).get("language") == "fr")
+    invocation = [sys.executable, str(PROBE), str(source), "--get-transcript", transcript["id"].lower()]
+    spoken = json.loads(subprocess.check_output([*invocation, "--transcript-words"]))
+    require(spoken["status"] == "ready" and spoken["language"] == "fr"
+            and [s["text"] for s in spoken["sentences"]] == ["Café time!", "café time?"]
+            and spoken["pauses"][:2] == [{"start": 0, "end": 0.55}, {"start": 0.82, "end": 1.75}]
+            and spoken["words"][0] == [0.55, 0.65, "Café"],
+            "Source transcription lost sentence or pause timing")
+    summaries = json.loads(subprocess.check_output(invocation))
+    require("words" not in summaries and source.read_bytes() == before, "Reading a transcript changed the project")
+    video = next(item for item in library if item["kind"] == "video")
+    result = json.loads(subprocess.check_output([sys.executable, str(PROBE), str(source),
+                                                 "--get-transcript", video["id"]]))
+    require(result["status"] == "no_sound", "A video without sound was handed to speech recognition")
+
+    indexed = room.with_name("speech-index.room")
+    indexed_bytes = indexed.read_bytes()
+    asset = json.loads(indexed_bytes)["project"]["assets"][0]
+    cache = room.with_name("direct-transcript-cache")
+    model = room.with_name("test-whisper.bin")
+    fixture = {"language": "en", "words": [{"start": 0.1, "end": 0.4, "text": "Hello."}]}
+    with patch("room_probe.recognize_transcript", return_value=fixture) as recognize:
+        first = source_transcript(indexed, asset["id"], True, cache, model, sys.executable, "en", "unused")
+        second = source_transcript(indexed, asset["id"], True, cache, model, "missing-command", "en", "unused")
+    require(first["status"] == "ready" and first == second and recognize.call_count == 1
+            and indexed.read_bytes() == indexed_bytes, "On-demand speech recognition ignored the cache")
 
 
 def verify_whisper_input(room):
@@ -4502,6 +4534,8 @@ def main():
         verify_transcript_index(room)
         print("PASS: background transcript cache, timeline search, cancellation and changed media", flush=True)
         verify_transcript_search(room)
+        verify_source_transcript(room)
+        print("PASS: source transcript sentences, pauses, word times and on-demand cache")
         print("PASS: transcript phrase search, repeated matches, source previews and timeline locations", flush=True)
         verify_whisper_input(room)
         print("PASS: Whisper timed-word conversion and unavailable model handling", flush=True)

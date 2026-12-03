@@ -55,6 +55,8 @@ REVISION = {"type": "string", "description": "Revision received from get_project
 TOOLS = (
     tool("get_project", "Read the open Editroom sequence, including its unsaved edits and revision.", read_only=True),
     tool("list_media", "List source media in the open project.", read_only=True),
+    tool("get_transcript", "Read timed speech, sentences and pauses in a source. Uses the configured local Whisper model if needed.",
+         {"asset_id": ADD_CLIP_FIELDS["asset_id"], "words": FLAG}, ("asset_id",), read_only=True),
     tool("analyze_media", "Rate visual moments by detail, exposure, color and steadiness, or measure music beats.",
          {"asset_id": ADD_CLIP_FIELDS["asset_id"],
           "moment_length": {"type": "number", "exclusiveMinimum": 0, "default": 2}},
@@ -108,7 +110,7 @@ def desktop_request(endpoint_file, action, arguments):
     if len(request) > MAX_MESSAGE:
         raise ValueError("The tool request is too large")
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=65) as server:
-        if action == "auto_edit":
+        if action in ("auto_edit", "get_transcript"):
             server.settimeout(305)
         server.sendall(request)
         with server.makefile("rb") as replies:

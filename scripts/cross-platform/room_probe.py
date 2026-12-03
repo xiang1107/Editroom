@@ -3318,6 +3318,81 @@ def read_indexed_transcript(path):
         return None
 
 
+def ensure_indexed_transcript(room, asset, cache, model, model_stamp, whisper, language, ffmpeg, active_file):
+    source = media_location(asset, room.parent)
+    if source is None:
+        raise ValueError("Locate the original media before transcribing")
+    destination = indexed_transcript_path(cache, source, model_stamp, language)
+    existing = read_indexed_transcript(destination)
+    if existing is not None:
+        return existing, False
+    data = transcript_data(recognize_transcript(room, asset, model, whisper, language, ffmpeg, active_file))
+    current = media_location(asset, room.parent)
+    if current is None or indexed_transcript_path(cache, current, transcript_stamp(model), language) != destination:
+        raise ValueError("The media or speech model changed during recognition")
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="transcript-", dir=cache) as working:
+        draft = Path(working) / "words.json"
+        draft.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(draft, destination)
+    return data, True
+
+
+def source_transcript(room, identifier, include_words, cache, model, whisper, language, ffmpeg, active_file=None):
+    project = read_room(room)["project"]
+    asset = next((item for item in project["assets"] if item["id"].lower() == identifier.lower()), None)
+    if asset is None:
+        raise ValueError("The selected source is no longer in the library")
+    duration = float(asset["duration"])
+    result = dict(asset_id=asset["id"], name=asset["name"], duration=round(duration, 3))
+    raw = asset.get("transcript")
+    if raw is not None:
+        transcript = transcript_data(raw)
+    elif asset["kind"] == "image" or (asset["kind"] == "video" and not asset.get("hasAudio", True)):
+        return dict(result, status="no_sound", note="The source has no sound.")
+    elif media_location(asset, room.parent) is None:
+        return dict(result, status="unavailable", note="Locate the original media before transcribing.")
+    elif cache is None or model is None or not model.is_file():
+        return dict(result, status="unavailable", note="Configure a local Whisper model in Editroom.")
+    else:
+        try:
+            transcript, _ = ensure_indexed_transcript(room, asset, cache, model, transcript_stamp(model), whisper,
+                                                       language, ffmpeg, active_file)
+        except (OSError, ValueError) as error:
+            return dict(result, status="failed", note=str(error))
+    words = transcript["words"]
+    if not words:
+        return dict(result, status="no_speech", note="No speech was found in the source.")
+
+    sentences, pauses = [], []
+    sentence = None
+    last_end = 0
+    for index, word in enumerate(words):
+        start, end, text = word["start"], word["end"], word["text"]
+        if start - last_end >= 0.5:
+            pauses.append(dict(start=round(last_end, 3), end=round(start, 3)))
+        last_end = max(last_end, end)
+        if sentence is None:
+            sentence = dict(start=start, end=end, words=[text])
+        else:
+            sentence["end"] = max(sentence["end"], end)
+            sentence["words"].append(text)
+        if text.rstrip("\"'»”’)]").endswith((".", "?", "!", "。", "？", "！")):
+            sentences.append(sentence)
+            sentence = None
+        elif index == len(words) - 1 or words[index + 1]["start"] - sentence["end"] >= 0.8:
+            sentences.append(sentence)
+            sentence = None
+    if duration - last_end >= 0.5:
+        pauses.append(dict(start=round(last_end, 3), end=round(duration, 3)))
+    result.update(status="ready", language=transcript["language"], times="Seconds in the source file.",
+                  sentences=[dict(start=round(s["start"], 3), end=round(s["end"], 3), text=" ".join(s["words"]))
+                             for s in sentences], pauses=pauses)
+    if include_words:
+        result["words"] = [[round(word["start"], 3), round(word["end"], 3), word["text"]] for word in words]
+    return result
+
+
 def index_library_transcripts(room, cache, model, whisper, language, ffmpeg, active_file=None):
     cache.mkdir(parents=True, exist_ok=True)
     stamp = transcript_stamp(model)
@@ -3336,17 +3411,9 @@ def index_library_transcripts(room, cache, model, whisper, language, ffmpeg, act
         if source is None:
             continue
         try:
-            destination = indexed_transcript_path(cache, source, stamp, language)
-            if read_indexed_transcript(destination) is None:
-                data = transcript_data(recognize_transcript(room, asset, model, executable, language, ffmpeg, active_file))
-                current = media_location(asset, room.parent)
-                if (current is None or indexed_transcript_path(cache, current, transcript_stamp(model), language)
-                        != destination):
-                    raise ValueError("The media or speech model changed during recognition")
-                with TemporaryDirectory(prefix="transcript-", dir=cache) as working:
-                    draft = Path(working) / "words.json"
-                    draft.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                    os.replace(draft, destination)
+            _, added = ensure_indexed_transcript(room, asset, cache, model, stamp, executable,
+                                                   language, ffmpeg, active_file)
+            if added:
                 created += 1
             ready += 1
         except InterruptedError:
@@ -5952,6 +6019,8 @@ def main():
     parser.add_argument("--scene-index-active", type=Path, metavar="FILE",
                         help="Stop background scene indexing when this file is removed")
     parser.add_argument("--scene-model", type=Path, metavar="FOLDER", help="Path to the local TinyCLIP model")
+    parser.add_argument("--get-transcript", metavar="ASSET", help="Read or transcribe its speech in source seconds")
+    parser.add_argument("--transcript-words", action="store_true", help="Include each word in --get-transcript")
     parser.add_argument("--find-transcript", metavar="PHRASE", help="Find spoken words in the project's transcripts")
     parser.add_argument("--index-transcripts", action="store_true", help="Cache source transcripts without editing the project")
     parser.add_argument("--transcript-cache", type=Path, metavar="DIRECTORY")
@@ -6085,11 +6154,15 @@ def main():
     if using_transcript_cache != (args.transcript_cache_model is not None):
         parser.error("Supply --transcript-cache and --transcript-cache-model together")
     if (args.index_transcripts and not using_transcript_cache
-            or using_transcript_cache and not (args.index_transcripts or args.find_transcript is not None)):
+            or using_transcript_cache and not (args.index_transcripts or args.find_transcript is not None
+                                               or args.get_transcript is not None)):
         parser.error("The transcript cache needs --index-transcripts or --find-transcript")
-    if args.transcript_index_active is not None and not args.index_transcripts:
-        parser.error("--transcript-index-active needs --index-transcripts")
-    if args.whisper_cli is not None and not (args.transcribe_clip is not None or args.index_transcripts):
+    if args.transcript_index_active is not None and not (args.index_transcripts or args.get_transcript is not None):
+        parser.error("--transcript-index-active needs --index-transcripts or --get-transcript")
+    if args.transcript_words and args.get_transcript is None:
+        parser.error("--transcript-words needs --get-transcript")
+    if args.whisper_cli is not None and not (args.transcribe_clip is not None or args.index_transcripts
+                                             or args.get_transcript is not None):
         parser.error("--whisper-cli needs transcription or indexing")
     if args.transcript_language is not None and not (args.transcribe_clip is not None or using_transcript_cache):
         parser.error("--transcript-language needs transcription or a transcript cache")
@@ -6218,7 +6291,8 @@ def main():
     read_only = sum((args.measure_loudness, args.waveforms, args.find_transcript is not None,
                      args.find_scene is not None, args.preview_magic_plan is not None,
                      args.generate_magic_plan is not None, args.index_transcripts, args.index_scenes,
-                     args.analyze_media is not None, args.suggest_library_cut is not None))
+                     args.analyze_media is not None, args.suggest_library_cut is not None,
+                     args.get_transcript is not None))
     if args.export_fcpxml is not None and (args.render is not None or saving or args.new or args.workspace_copy
                                          or operation is not None or read_only):
         parser.error("FCPXML export requires a project without rendering, saving or editing")
@@ -6277,6 +6351,12 @@ def main():
                                                        args.whisper_cli or "whisper-cli",
                                                        args.transcript_language or "auto", args.ffmpeg,
                                                        args.transcript_index_active)))
+            return 0
+        if args.get_transcript is not None:
+            result = source_transcript(room, args.get_transcript, args.transcript_words, args.transcript_cache,
+                                       args.transcript_cache_model, args.whisper_cli or "whisper-cli",
+                                       args.transcript_language or "auto", args.ffmpeg, args.transcript_index_active)
+            print(json.dumps(result))
             return 0
         if args.find_transcript is not None:
             print(json.dumps(search_project_transcripts(room, args.find_transcript, args.transcript_cache,
