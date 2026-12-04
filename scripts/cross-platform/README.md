@@ -246,6 +246,8 @@ build/cross-platform-desktop/bin/editroom-desktop build/cross-platform-smoke/bas
 
 ### Install the Ubuntu 24.04 package
 
+The HDR job in the [cross-platform workflow](../../.github/workflows/cross-platform.yml) publishes the x64 DEB after installing it and checking its 10-bit HLG export. Download the `Editroom-Ubuntu-24.04-x64` artifact from a successful run, extract it, and install the enclosed DEB with `apt install ./editroom-desktop_0.1.0_amd64.deb` as an administrator.
+
 After a Qt 6 build, create the DEB from the repository root.
 
 ```sh

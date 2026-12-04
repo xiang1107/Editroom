@@ -83,6 +83,13 @@ jobs:
             -of default=noprint_wrappers=1 build/ci-hdr-media/installed-default.mp4 > build/installed-hdr.txt
           grep -Fx 'pix_fmt=yuv420p10le' build/installed-hdr.txt
           grep -Fx 'color_transfer=arib-std-b67' build/installed-hdr.txt
+      - name: Retain the verified Ubuntu HDR package
+        uses: actions/upload-artifact@v7
+        with:
+          name: Editroom-Ubuntu-24.04-x64
+          path: build/hdr-packages/editroom-desktop_*_amd64.deb
+          if-no-files-found: error
+          compression-level: 0
 
   windows:
     name: Windows x64 (UCRT64)
