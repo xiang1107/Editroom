@@ -113,7 +113,7 @@ python3 -B scripts/cross-platform/room_probe.py build/edit.room --selected-clip 
 
 Click **New** or press **Ctrl+N** to create an empty project. Use **Import** in the Media panel to append audio, video or still images. Supported still formats are PNG, JPEG, BMP and TIFF. Still clips start at five seconds and preserve their aspect ratio and transparency. Click or drag the timeline to preview a frame, use Left and Right to step one frame, or double-click a listed asset to jump to its first visible use.
 
-Use **+** and **−** below the timeline to zoom around the playhead. Drag the horizontal scrollbar to move through the timeline while keeping the track labels visible. When the timeline is zoomed in, dragging near either edge scrolls to reveal more of the sequence. Click **Fit** or press **Shift+Z** to show the whole sequence.
+Use **+** and **−** below the timeline or **Ctrl** with the mouse wheel to zoom around the playhead. Swipe horizontally, use **Shift** with the wheel, or drag the horizontal scrollbar to move through the timeline. When the timeline is zoomed in, dragging near either edge scrolls to reveal more of the sequence. Click **Fit** or press **Shift+Z** to show the whole sequence.
 
 Move the pointer over the timeline to preview a frame while the playhead stays in place. Press **K** to toggle skimming. **View → Play from skimmer** controls whether playback starts at the pointer or the playhead.
 

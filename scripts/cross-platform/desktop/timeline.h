@@ -118,6 +118,7 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
@@ -200,6 +201,7 @@ private:
     int frameCount_ = 0;
     int firstVisibleFrame_ = 0;
     int zoomedFrames_ = 0;
+    double wheelFrameRemainder_ = 0;
     int position_ = 0;
     std::optional<int> skimPosition_;
     double fps_ = 30;

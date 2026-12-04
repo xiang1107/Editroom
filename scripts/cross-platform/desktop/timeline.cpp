@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,7 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
                               std::vector<TimelineMarker> markers) {
     hasProject_ = true;
     frameCount_ = frameCount;
+    wheelFrameRemainder_ = 0;
     fps_ = frameRate;
     position_ = 0;
     skimPosition_.reset();
@@ -130,11 +132,13 @@ void TimelineView::zoom(double factor) {
     const double playhead = double(position_ - firstVisibleFrame_) / before;
     const double anchor = playhead >= 0 && playhead <= 1 ? playhead : 0.5;
     zoomedFrames_ = after == frameCount_ ? 0 : after;
+    wheelFrameRemainder_ = 0;
     setFirstVisibleFrame(qRound(position_ - anchor * after));
 }
 
 void TimelineView::zoomToFit() {
     zoomedFrames_ = 0;
+    wheelFrameRemainder_ = 0;
     setFirstVisibleFrame(0);
 }
 
@@ -768,6 +772,32 @@ void TimelineView::scrollWhileDragging() {
 void TimelineView::leaveEvent(QEvent *event) {
     if (skim) skim(std::nullopt);
     QWidget::leaveEvent(event);
+}
+
+void TimelineView::wheelEvent(QWheelEvent *event) {
+    const auto pixels = event->pixelDelta();
+    const auto angle = event->angleDelta();
+    if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        const double delta = pixels.isNull() ? double(angle.y()) / 120 : double(pixels.y()) / 60;
+        if (delta) zoom(std::pow(1.5, delta));
+        event->accept();
+        return;
+    }
+
+    const auto movement = pixels.isNull() ? angle : pixels;
+    const bool shift = event->modifiers().testFlag(Qt::ShiftModifier);
+    if (!shift && (!movement.x() || std::abs(movement.y()) > std::abs(movement.x()))) {
+        QWidget::wheelEvent(event);
+        return;
+    }
+    const int x = movement.x() ? movement.x() : movement.y();
+    const double distance = pixels.isNull() ? x * (64.0 / 120) : x;
+    const double frames = std::clamp(wheelFrameRemainder_ - distance * visibleFrames() / laneWidth(),
+                                     -double(firstVisibleFrame_), double(frameCount_ - visibleFrames() - firstVisibleFrame_));
+    const int scroll = qRound(frames);
+    wheelFrameRemainder_ = frames - scroll;
+    if (scroll) setFirstVisibleFrame(firstVisibleFrame_ + scroll);
+    event->accept();
 }
 
 void TimelineView::mouseDoubleClickEvent(QMouseEvent *event) {
