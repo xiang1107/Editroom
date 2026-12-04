@@ -3,7 +3,7 @@
 
 import argparse
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -121,12 +121,10 @@ def build_installer(compiler, bundle, output):
                 commands.write(f'RMDir "$INSTDIR\\{relative}"\n')
             elif relative != r"bin\Editroom.exe":
                 commands.write(f'Delete "$INSTDIR\\{relative}"\n')
-    compiler_path = PureWindowsPath if sys.platform == "win32" else Path
     print("Compiling the Windows setup executable", flush=True)
-    subprocess.run([str(compiler), "-V2", "-WX", f"-DINSTALLER_OUT={compiler_path(str(output))}",
-                    f"-DBUNDLE_FILES={compiler_path(str(bundle)) / '*'}",
-                    f"-DUNINSTALL_FILES={compiler_path(str(manifest))}", str(HERE / "windows_installer.nsi")],
-                   check=True, timeout=300)
+    subprocess.run([str(compiler), "-V2", "-WX", "-NOCD", f"-DINSTALLER_OUT={output}",
+                    f"-DUNINSTALL_FILES={manifest}", str(HERE / "windows_installer.nsi")],
+                   cwd=bundle, check=True, timeout=300)
 
 
 def verify_installation(installer, working):

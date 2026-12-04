@@ -37,7 +37,7 @@ Section "Install Editroom"
 
     SetOutPath "$INSTDIR"
     ClearErrors
-    File /r "${BUNDLE_FILES}"
+    File /r "*"
     ${If} ${Errors}
         Abort "Could not copy Editroom's files. Check that the installation folder is writable."
     ${EndIf}
