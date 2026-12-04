@@ -37,7 +37,7 @@ Section "Install Editroom"
 
     SetOutPath "$INSTDIR"
     ClearErrors
-    File /r "*"
+    File /r /x "uninstall-files.nsh" "*"
     ${If} ${Errors}
         Abort "Could not copy Editroom's files. Check that the installation folder is writable."
     ${EndIf}
@@ -60,7 +60,7 @@ Section "Uninstall"
     ${If} ${Errors}
         Abort "Close Editroom and retry the uninstallation."
     ${EndIf}
-    !include "${UNINSTALL_FILES}"
+    !include "uninstall-files.nsh"
     Delete "$SMPROGRAMS\Editroom.lnk"
     DeleteRegKey HKCU "${UninstallKey}"
     Delete "$INSTDIR\Uninstall.exe"

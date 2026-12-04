@@ -113,18 +113,23 @@ def verify(bundle, directory, *, preview=False):
 
 
 def build_installer(compiler, bundle, output):
-    manifest = output.with_name("uninstall-files.nsh")
-    with manifest.open("w", encoding="utf-8-sig", newline="\n") as commands:
-        for path in sorted(bundle.rglob("*"), reverse=True):
-            relative = "\\".join(path.relative_to(bundle).parts).replace("$", "$$")
-            if path.is_dir():
-                commands.write(f'RMDir "$INSTDIR\\{relative}"\n')
-            elif relative != r"bin\Editroom.exe":
-                commands.write(f'Delete "$INSTDIR\\{relative}"\n')
-    print("Compiling the Windows setup executable", flush=True)
-    subprocess.run([str(compiler), "-V2", "-WX", "-NOCD", f"-DINSTALLER_OUT={output}",
-                    f"-DUNINSTALL_FILES={manifest}", str(HERE / "windows_installer.nsi")],
-                   cwd=bundle, check=True, timeout=300)
+    files = sorted(bundle.rglob("*"), reverse=True)
+    manifest = bundle / "uninstall-files.nsh"
+    commands = manifest.open("x", encoding="utf-8-sig", newline="\n")
+    try:
+        with commands:
+            for path in files:
+                relative = "\\".join(path.relative_to(bundle).parts).replace("$", "$$")
+                if path.is_dir():
+                    commands.write(f'RMDir "$INSTDIR\\{relative}"\n')
+                elif relative != r"bin\Editroom.exe":
+                    commands.write(f'Delete "$INSTDIR\\{relative}"\n')
+        print("Compiling the Windows setup executable", flush=True)
+        installer_path = str(output).replace("/", "\\") if sys.platform == "win32" else str(output)
+        subprocess.run([str(compiler), "-V2", "-WX", "-NOCD", f"-DINSTALLER_OUT={installer_path}",
+                        str(HERE / "windows_installer.nsi")], cwd=bundle, check=True, timeout=300)
+    finally:
+        manifest.unlink()
 
 
 def verify_installation(installer, working):
@@ -180,17 +185,24 @@ def main():
         if args.preview:
             with (bundle / "README.txt").open("a", encoding="utf-8") as readme:
                 readme.write("\nTest build for SDR editing and export. HDR export is under validation.\n")
+        installer_error = None
         if installer:
             setup = working / "Editroom-Setup.exe"
-            build_installer(args.prefix.resolve() / "bin" / "makensis.exe", bundle, setup)
-            if args.check_install:
-                verify_installation(setup, working / "installed media tests")
+            try:
+                build_installer(args.prefix.resolve() / "bin" / "makensis.exe", bundle, setup)
+                if args.check_install:
+                    verify_installation(setup, working / "installed media tests")
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                installer_error = error
+                print(f"Windows setup failed: {error}", file=sys.stderr, flush=True)
         verify(bundle, working, preview=args.preview)
         archive = Path(shutil.make_archive(str(working / "package"), "zip", working, bundle.name))
+        archive.rename(output)
+        if installer_error is not None:
+            raise installer_error
         if installer:
             installer.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(setup, installer)
-        archive.rename(output)
     print(output)
     if installer:
         print(installer)

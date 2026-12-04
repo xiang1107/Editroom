@@ -144,6 +144,7 @@ jobs:
             --installer build/packages/Editroom-Windows-x64-Setup.exe \
             --check-install
       - name: Retain the verified Windows ZIP
+        if: ${{ !cancelled() && hashFiles('build/packages/Editroom-Windows-x64.zip') != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: Editroom-Windows-x64
