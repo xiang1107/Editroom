@@ -2210,9 +2210,20 @@ def verify_hlg_sequence(room, tool, probe, melt=None):
     project = saved["project"]
     width, height = 896, HEIGHT
     chart = room.with_name("10 bit HLG sequence ramp.mkv")
-    expression = f"nullsrc=s={width}x{height}:r=30:d=0.4,format=yuv420p10le,geq=lum='64+min(X,876)':cb=512:cr=512"
-    ffmpeg(tool, "-f", "lavfi", "-i", expression, "-c:v", "ffv1", "-color_primaries", "bt2020",
-           "-colorspace", "bt2020nc", "-color_trc", "arib-std-b67", "-color_range", "tv", str(chart))
+    expression = (f"nullsrc=s={width}x{height}:r=30:d=0.4,format=yuv420p10le,"
+                  "geq=lum='64+min(X,876)':cb=512:cr=512,"
+                  "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc")
+    ffmpeg(tool, "-f", "lavfi", "-i", expression, "-c:v", "ffv1", str(chart))
+
+    def picture_stream(media):
+        return json.loads(subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0",
+                                                  "-show_streams", "-of", "json", str(media)]))["streams"][0]
+
+    signal = picture_stream(chart)
+    require((signal.get("pix_fmt"), signal.get("color_space"), signal.get("color_transfer"),
+             signal.get("color_primaries"), signal.get("color_range")) ==
+            ("yuv420p10le", "bt2020nc", "arib-std-b67", "bt2020", "tv"),
+            f"The HLG source chart lost its color tags or bit depth: {signal}")
     asset = dict(project["assets"][0], id=uid("10-bit HLG source"), path=str(chart),
                  relativePath=chart.name, width=width, height=height, duration=0.4)
     base, overlay = project["clips"][:2]
@@ -2238,10 +2249,6 @@ def verify_hlg_sequence(room, tool, probe, melt=None):
     preview = room.with_name("HLG project SDR preview.mp4")
     subprocess.run([*invocation, "--playback-preview", "--render", str(preview)], check=True,
                    stdout=subprocess.DEVNULL)
-
-    def picture_stream(media):
-        return json.loads(subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0",
-                                                  "-show_streams", "-of", "json", str(media)]))["streams"][0]
 
     stream = picture_stream(preview)
     require(stream["codec_name"] == "h264" and stream["color_transfer"] == "bt709",
@@ -2349,9 +2356,9 @@ def verify_source_colors(room, tool, probe, melt=None):
     outputs = []
     for name, transfer in (("HLG", "arib-std-b67"), ("PQ", "smpte2084"), ("Untagged Log", "unknown")):
         output = room.with_name(f"{name} source chart.mkv")
+        colors = f"setparams=range=limited:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
         ffmpeg(tool, "-f", "rawvideo", "-pixel_format", "yuv420p10le", "-video_size", f"{WIDTH}x{HEIGHT}",
-               "-framerate", str(FPS), "-i", str(video), "-c:v", "ffv1", "-color_primaries", "bt2020",
-               "-colorspace", "bt2020nc", "-color_trc", transfer, "-color_range", "tv", str(output))
+               "-framerate", str(FPS), "-i", str(video), "-vf", colors, "-c:v", "ffv1", str(output))
         outputs.append(output)
     project_file = room.with_name("imported color chart sources.room")
     args = [sys.executable, str(PROBE)]
