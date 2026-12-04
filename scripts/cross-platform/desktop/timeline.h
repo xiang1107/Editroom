@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QSet>
+#include <QTimer>
 #include <QVector>
 #include <QString>
 #include <QStringList>
@@ -125,6 +126,7 @@ private:
         int row;
         int start;
         QPoint press;
+        double pressFrame;
         int target;
         int targetRow;
         bool group;
@@ -139,6 +141,8 @@ private:
         int start;
         int target;
         QPoint press;
+        double pressFrame;
+        bool active = false;
     };
 
     struct EdgeDrag {
@@ -146,6 +150,7 @@ private:
         int edge;
         int length;
         int pressX;
+        double pressFrame;
         int offset = 0;
         bool active = false;
     };
@@ -173,6 +178,9 @@ private:
     int movedRow(int row) const;
     void updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers);
     void updateMarquee(const QPoint &point);
+    void updatePointerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
+    int dragScrollStep(int x) const;
+    void scrollWhileDragging();
     void toggleClip(const TimelineClip &clip);
     double snapAdjustment(const QVector<double> &candidates, Qt::KeyboardModifiers modifiers, int pixels,
                           bool includePlayhead, const QString &excludedMarker = {},
@@ -194,6 +202,10 @@ private:
     std::optional<MarkerDrag> markerDrag_;
     std::optional<MarqueeDrag> marquee_;
     std::optional<int> snapLine_;
+    QTimer dragScroll_;
+    QPoint dragPoint_;
+    Qt::KeyboardModifiers dragModifiers_;
+    bool scrubbing_ = false;
     bool selectionLocked_ = false;
     bool hasProject_ = false;
     bool stickyEdges_ = false;
