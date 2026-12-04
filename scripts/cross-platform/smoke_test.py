@@ -5047,6 +5047,25 @@ def verify_playback_preview(room, tool, probe, melt):
     require(project.read_bytes() == before, "Playback modified the project settings")
 
 
+def verify_desktop_preview(room, tool, probe, melt):
+    project = room.with_name("4K desktop preview.room")
+    document = json.loads(room.read_text(encoding="utf-8"))
+    document["project"].update(width=3840, height=2160)
+    project.write_text(json.dumps(document), encoding="utf-8")
+    arguments = [sys.executable, str(PROBE), str(project), "--melt", melt]
+    for frame, size, options in ((29, "960x540", ["--desktop-preview"]),
+                                 (30, "960x540", ["--desktop-preview"]), (30, "3840x2160", [])):
+        still = room.with_name(f"preview-{frame}-{size}.png")
+        subprocess.run([*arguments, "--render", str(still), "--frame", str(frame), *options], check=True)
+        actual_size = subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0",
+                                               "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+                                               str(still)], text=True).strip()
+        require(actual_size == size, f"Frame {frame} rendered at {actual_size}, expected {size}")
+        pixel = ffmpeg(tool, "-i", str(still), "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                       "-f", "rawvideo", "-threads", "1", "-")
+        verify_pixel(frame, pixel)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="A new directory for the fixture and exports")
@@ -5089,6 +5108,9 @@ def main():
         verify_match_sequence(room, invocation, tool, None if args.prepare_only else probe,
                               None if args.prepare_only else melt)
         print("PASS: sequence settings matched to online or offline selected video", flush=True)
+        if not args.prepare_only:
+            verify_desktop_preview(room, tool, probe, melt)
+            print("PASS: scaled desktop previews around a cut and full-resolution frame export", flush=True)
         if args.preview_package:
             print("PASS: preview package project editing, frame rendering and SDR H.264/AAC export", flush=True)
             return

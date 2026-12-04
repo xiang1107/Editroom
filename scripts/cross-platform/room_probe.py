@@ -6873,7 +6873,8 @@ def export_framing(width, height, values):
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
            loudness_target=None, ffmpeg="ffmpeg", ffprobe="ffprobe", show_levels=False, framing=None,
-           video_codec=None, quality=None, include_audio=True, export_report=False, audio_scrub=False):
+           video_codec=None, quality=None, include_audio=True, export_report=False, audio_scrub=False,
+           desktop_preview=False):
     if audio_scrub:
         timeline = dict(timeline, tracks=[track for track in timeline["tracks"] if track["kind"] == "audio"],
                         offlineClips=[], composite=False, captionSegments=[])
@@ -6900,8 +6901,9 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         encoding = ["f=s16le", "vn=1", "acodec=pcm_s16le"]
     else:
         raise ValueError("Output must use the .mp4 or .wav extension")
-    if playback_preview:
+    if playback_preview or desktop_preview:
         timeline = playback_profile(timeline)
+    if playback_preview:
         encoding += ["preset=ultrafast", "crf=23", "movflags=+faststart"]
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
@@ -7288,6 +7290,7 @@ def main():
     parser.add_argument("--project-title", help="Project name for --export-fcpxml")
     parser.add_argument("--render", type=Path, help="Export MP4, WAV, or a single PNG with MLT")
     parser.add_argument("--frame", type=int, help="Export this zero-based timeline frame as PNG")
+    parser.add_argument("--desktop-preview", action="store_true", help="Use the smaller playback profile for a single PNG frame")
     parser.add_argument("--video-framing", nargs=4, metavar=("SHAPE", "SIZE", "X", "Y"),
                         help="Set MP4 aspect, resolution and crop center; use size 0 for source resolution")
     parser.add_argument("--video-codec", choices=("h264", "hevc"), help="Select the MP4 codec; HDR always uses HEVC")
@@ -7501,6 +7504,8 @@ def main():
         parser.error("--frame cannot be combined with a range or playback preview")
     if (args.frame is not None or args.playback_preview) and args.render is None:
         parser.error("Frame and playback preview options require --render")
+    if args.desktop_preview and args.frame is None:
+        parser.error("--desktop-preview requires --frame")
     if args.audio_scrub_preview and (args.render is None or args.render.suffix.lower() != ".pcm"
                                      or args.frame is not None or args.playback_preview):
         parser.error("Audio scrub previews require a .pcm output with no picture preview")
@@ -7961,7 +7966,8 @@ def main():
                             loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
                             show_levels=args.playback_levels, framing=args.video_framing,
                             video_codec=args.video_codec, quality=args.export_quality, include_audio=not args.no_export_audio,
-                            export_report=args.export_report, audio_scrub=args.audio_scrub_preview)
+                            export_report=args.export_report, audio_scrub=args.audio_scrub_preview,
+                            desktop_preview=args.desktop_preview)
             print(json.dumps(levels or {}, allow_nan=False) if args.playback_levels or args.export_report else args.render)
         elif args.measure_loudness:
             print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))

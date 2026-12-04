@@ -5,6 +5,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QBuffer>
+#include <QCache>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QAudioDevice>
 #include <QAudioOutput>
@@ -416,7 +417,6 @@ public:
         };
 
         seekTimer_.setSingleShot(true);
-        seekTimer_.setInterval(70);
         connect(&seekTimer_, &QTimer::timeout, this, [this] { renderFrame(); });
         timeline_->seek = [this](int frame) { seek(frame); };
         timeline_->scrubAudio = [this](int frame) { auditionTimeline(frame); };
@@ -4655,7 +4655,8 @@ private:
         auto *dimensions = new QLabel;
         dimensions->setObjectName("exportVideoDimensions");
         layout->addRow(tr("Output"), dimensions);
-        auto *picture = new FramingPreview(QPixmap(previewFile()));
+        const auto *frame = previewFrames_.object(position_);
+        auto *picture = new FramingPreview(frame ? *frame : QPixmap{});
         picture->setObjectName("exportCropPreview");
         layout->addRow(picture);
 
@@ -5003,9 +5004,10 @@ private:
 
     void requestStill() {
         ++requested_;
+        seekTimer_.stop();
+        if (showCachedFrame(position_)) return;
         previewState_->setText(tr("Rendering..."));
-        seekTimer_.start();
-        updateActions();
+        if (previewJob_.state() == QProcess::NotRunning) seekTimer_.start(0);
     }
 
     void setSkimFrame(std::optional<int> frame) {
@@ -5015,7 +5017,8 @@ private:
         skimFrame_ = frame;
         timeline_->setSkimPosition(frame);
         if (frame) {
-            if (!seekTimer_.isActive()) seekTimer_.start();
+            if (showCachedFrame(*frame)) seekTimer_.stop();
+            else if (!seekTimer_.isActive() && previewJob_.state() == QProcess::NotRunning) seekTimer_.start(45);
             auditionTimeline(*frame);
         } else if (!closing_ && frames_) {
             clearScrubAudition();
@@ -5104,6 +5107,15 @@ private:
 
     QString previewFile() const { return previewDir_.filePath("preview.png"); }
 
+    bool showCachedFrame(int frame) {
+        const auto *image = previewFrames_.object(frame);
+        if (!image) return false;
+        previewState_->clear();
+        preview_->showFrame(*image);
+        finishStartupPreviewCheck();
+        return true;
+    }
+
     bool finishStartupPreviewCheck(const QString &error = {}) {
         if (!std::exchange(checkingStartupPreview_, false)) return false;
         startupPreviewVerified_ = error.isEmpty();
@@ -5114,6 +5126,8 @@ private:
 
     void renderFrame() {
         if (closing_ || playbackWanted_ || !frames_ || previewJob_.state() != QProcess::NotRunning) return;
+        const int frame = skimFrame_.value_or(position_);
+        if (showCachedFrame(frame)) return;
         if (!previewDir_.isValid()) {
             previewState_->clear();
             const auto error = tr("Could not create a temporary directory for previews.");
@@ -5123,30 +5137,35 @@ private:
         }
         QFile::remove(previewFile());
         rendering_ = requested_;
-        renderingSkimFrame_ = skimFrame_;
-        const int frame = renderingSkimFrame_.value_or(position_);
+        renderingGeneration_ = projectGeneration_;
+        renderingFrame_ = frame;
+        renderingSkim_ = skimFrame_.has_value();
         run(previewJob_, {room_, "--render", previewFile(), "--frame", QString::number(frame),
-                          "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_});
+                          "--desktop-preview", "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_});
     }
 
     void finishPreview(bool ok) {
-        if (!closing_ && !playbackWanted_ && frames_) {
-            if (rendering_ == requested_ && renderingSkimFrame_.has_value() == skimFrame_.has_value()) {
-                previewState_->clear();
-                QPixmap pixmap;
-                QFile frame(previewFile());
-                if (ok && frame.open(QIODevice::ReadOnly)) pixmap.loadFromData(frame.readAll(), "PNG");
-                if (!pixmap.isNull()) {
-                    preview_->showFrame(pixmap);
-                    finishStartupPreviewCheck();
-                } else {
-                    const auto error = ok ? tr("Could not decode the preview image.") : backendError(previewJob_);
-                    preview_->showFrame({}, error);
-                    finishStartupPreviewCheck(error);
-                }
+        if (!closing_ && renderingGeneration_ == projectGeneration_ && ok) {
+            QPixmap pixmap;
+            QFile rendered(previewFile());
+            if (rendered.open(QIODevice::ReadOnly) && pixmap.loadFromData(rendered.readAll(), "PNG")) {
+                const int cost = std::max(1, (pixmap.width() * pixmap.height() * 4 + 1023) / 1024);
+                previewFrames_.insert(renderingFrame_, new QPixmap(std::move(pixmap)), cost);
             }
-            if ((rendering_ != requested_ || renderingSkimFrame_ != skimFrame_) && !seekTimer_.isActive()) {
-                seekTimer_.start();
+        }
+        if (!closing_ && !playbackWanted_ && frames_) {
+            const int frame = skimFrame_.value_or(position_);
+            if (showCachedFrame(frame)) {
+                seekTimer_.stop();
+            } else if (renderingGeneration_ == projectGeneration_ && rendering_ == requested_ && renderingFrame_ == frame) {
+                previewState_->clear();
+                const auto error = ok ? tr("Could not decode the preview image.") : backendError(previewJob_);
+                preview_->showFrame({}, error);
+                finishStartupPreviewCheck(error);
+            } else {
+                if (renderingGeneration_ == projectGeneration_ && rendering_ == requested_ && renderingSkim_ && skimFrame_)
+                    showCachedFrame(renderingFrame_);
+                seekTimer_.start(0);
             }
         }
         operationFinished();
@@ -5409,7 +5428,8 @@ private:
         if (showStill && frames_) {
             requestStill();
             startScrubMix(position_);
-        } else updateActions();
+        }
+        updateActions();
     }
 
     void resetPlayback() {
@@ -5418,6 +5438,7 @@ private:
         pausePlayback(false);
         player_.stop();
         ++projectGeneration_;
+        previewFrames_.clear();
         stereoPeaks_ = {};
         playbackSource_.clear();
         setPlaybackSource(QUrl{});
@@ -5494,6 +5515,8 @@ private:
     }
 
     void updatePlayheadActions() {
+        splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
+        trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         const auto *video = timeline_->selectedClipOfKind(true);
         freezeAction_->setEnabled(openButton_->isEnabled() && video && video->kind == "video" && !video->frozen
                                   && position_ >= video->start && position_ < video->end);
@@ -5521,8 +5544,6 @@ private:
         importLibraryAction_->setEnabled(importButton_->isEnabled());
         linkFolderAction_->setEnabled(importButton_->isEnabled());
         refreshFoldersAction_->setEnabled(importButton_->isEnabled() && folderCount_ > 0);
-        splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
-        trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
         moveAction_->setEnabled(deleteButton_->isEnabled());
         duplicateAction_->setEnabled(moveAction_->isEnabled() && !timeline_->hasMultipleClipGroups());
@@ -5715,8 +5736,11 @@ private:
     bool hdrSequence_ = false;
     quint64 requested_ = 0;
     quint64 rendering_ = 0;
+    quint64 renderingGeneration_ = 0;
+    int renderingFrame_ = -1;
+    bool renderingSkim_ = false;
+    QCache<int, QPixmap> previewFrames_{64 * 1024};
     std::optional<int> skimFrame_;
-    std::optional<int> renderingSkimFrame_;
     bool closing_ = false;
     bool closeAfterLoad_ = false;
     std::function<void()> afterSave_;
