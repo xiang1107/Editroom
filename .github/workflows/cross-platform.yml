@@ -108,6 +108,7 @@ jobs:
             qt6-multimedia:p
             qt6-multimedia-ffmpeg:p
             qt6-svg:p
+            nsis:p
             python:p
             ffmpeg:p
             mlt:p
@@ -134,16 +135,25 @@ jobs:
           path: build/packages/Editroom-Windows-x64-preview.zip
           if-no-files-found: error
           compression-level: 0
-      - name: Assemble the ZIP and run the full media suite with its runtime
+      - name: Verify the Windows media suite and install the setup package
         run: |
           python -B scripts/cross-platform/package_windows.py \
             --prefix "$(cygpath -w /ucrt64)" \
             --desktop build/ci-desktop/bin/editroom-desktop.exe \
-            --output build/packages/Editroom-Windows-x64.zip
+            --output build/packages/Editroom-Windows-x64.zip \
+            --installer build/packages/Editroom-Windows-x64-Setup.exe \
+            --check-install
       - name: Retain the verified Windows ZIP
         uses: actions/upload-artifact@v7
         with:
           name: Editroom-Windows-x64
           path: build/packages/Editroom-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Retain the verified Windows installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: Editroom-Windows-x64-Setup
+          path: build/packages/Editroom-Windows-x64-Setup.exe
           if-no-files-found: error
           compression-level: 0
