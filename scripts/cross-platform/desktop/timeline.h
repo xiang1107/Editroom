@@ -2,8 +2,10 @@
 
 #include <QHash>
 #include <QJsonObject>
+#include <QSet>
 #include <QVector>
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 
 #include <functional>
@@ -88,14 +90,17 @@ public:
     std::function<void(int first, int visible, int total)> viewChanged;
     void setStickyEdges(bool enabled) { stickyEdges_ = enabled; }
     void setSnapping(bool enabled) { snapping_ = enabled; }
-    QString selectedClip() const { return selected_; }
+    QString selectedClip() const { return selection_.value(0); }
+    const QStringList &selectedClips() const { return selection_; }
+    bool hasMultipleClipGroups() const { return selection_.size() > 1; }
     const std::vector<TimelineTrack> &tracks() const { return tracks_; }
-    bool canEditSelection() const { return !selected_.isEmpty() && !selectionLocked_; }
+    bool canEditSelection() const { return !selection_.isEmpty() && !selectionLocked_; }
     bool canCloseAllGaps() const;
     bool canRippleTrim(int frame) const;
     const TimelineClip *selectedClipOfKind(bool video, bool includeLocked = false) const;
     void clearSelection();
     void selectClip(const QString &id);
+    void selectClips(const QStringList &ids);
     std::function<void(int)> seek;
     std::function<void(std::optional<int>)> skim;
     std::function<void()> selectionChanged;
@@ -143,6 +148,14 @@ private:
         bool active = false;
     };
 
+    struct MarqueeDrag {
+        QPoint press;
+        double firstFrame;
+        QStringList base;
+        QRectF bounds;
+        bool active = false;
+    };
+
     const TimelineMarker *markerAt(const QPoint &point) const;
     const TimelineClip *clipAt(int row, int x) const;
     std::optional<bool> trimEdgeAt(const TimelineClip &clip, int x) const;
@@ -156,6 +169,8 @@ private:
     void seekAt(int x, Qt::KeyboardModifiers modifiers);
     void updateDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
     void updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers);
+    void updateMarquee(const QPoint &point);
+    void toggleClip(const TimelineClip &clip);
     double snapAdjustment(const QVector<double> &candidates, Qt::KeyboardModifiers modifiers, int pixels,
                           bool includePlayhead, const QString &excludedMarker = {},
                           const TimelineClip *excludedClip = nullptr);
@@ -169,10 +184,12 @@ private:
     int position_ = 0;
     std::optional<int> skimPosition_;
     double fps_ = 30;
-    QString selected_;
+    QStringList selection_;
+    QSet<QString> highlightedClips_;
     std::optional<ClipDrag> drag_;
     std::optional<EdgeDrag> edgeDrag_;
     std::optional<MarkerDrag> markerDrag_;
+    std::optional<MarqueeDrag> marquee_;
     std::optional<int> snapLine_;
     bool selectionLocked_ = false;
     bool hasProject_ = false;

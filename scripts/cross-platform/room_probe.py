@@ -1616,7 +1616,7 @@ def rebase_media(project, original_dir, destination_dir):
         project["hiddenMedia"] = [rebase_hidden(value) for value in project["hiddenMedia"]]
 
 
-def edit_copy(room, destination, frame_number, selected_clip=None, operation="split"):
+def edit_copy(room, destination, frame_number, selected_clip=None, operation="split", *, selection=None):
     saved = read_room(room)
     timeline = load_timeline(room, saved)
     if not 0 <= frame_number < timeline["frames"]:
@@ -1629,7 +1629,10 @@ def edit_copy(room, destination, frame_number, selected_clip=None, operation="sp
     locked = locked_tracks(project)
     targets = [clip for clip in project["clips"]
                if clip["trackID"].lower() not in locked and crosses_cut(clip, cut, fps)]
-    if selected_clip is not None:
+    if selection is not None:
+        ids = {clip["id"] for clip in selected_groups(project, selection)}
+        targets = [clip for clip in targets if clip["id"] in ids]
+    elif selected_clip is not None:
         selected = next((clip for clip in targets if clip["id"].lower() == selected_clip.lower()), None)
         if selected is None:
             raise ValueError("The selected clip is locked or does not cross the edit frame")
@@ -2869,11 +2872,16 @@ def overwrite_clips(project, inserted):
 
 
 def selected_group(project, selected_clip):
-    selected = editable_clip(project, selected_clip)
+    return selected_groups(project, [selected_clip])
+
+
+def selected_groups(project, selected_ids):
+    selected = [editable_clip(project, key) for key in selected_ids]
+    ids = {clip["id"] for clip in selected}
+    links = {clip["linkID"].lower() for clip in selected if clip.get("linkID")}
     locked = locked_tracks(project)
-    link = selected.get("linkID")
     return [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
-            and (clip is selected or same_link(clip, link))]
+            and (clip["id"] in ids or (clip.get("linkID") or "").lower() in links)]
 
 
 def placed_clips(clips, offset):
@@ -3199,7 +3207,7 @@ def paste_captions(source, project, originals, copies):
         set_caption_fixes(project, fixes)
 
 
-def paste_copy(room, destination, source_room, selected_clip, position, same_project):
+def paste_copy(room, destination, source_room, selected_clip, position, same_project, *, selection=None):
     validate_copy_path(destination)
     saved = read_room(room)
     timeline = load_timeline(room, saved)
@@ -3212,7 +3220,9 @@ def paste_copy(room, destination, source_room, selected_clip, position, same_pro
     source = source_saved["project"]
     project = saved["project"]
     rebase_media(source, source_room.parent, room.parent)
-    originals = selected_group(source, selected_clip)
+    originals = selected_groups(source, selection or [selected_clip])
+    if not any(clip["id"].lower() == selected_clip.lower() for clip in originals):
+        raise ValueError("The clipboard selection does not contain its primary clip")
     first = min(Fraction(str(clip["start"])) for clip in originals)
     copies = placed_clips(originals, position / fps - first)
     tracks = clipboard_tracks(project, source, copies, same_project)
@@ -3229,7 +3239,10 @@ def paste_copy(room, destination, source_room, selected_clip, position, same_pro
     project["settingsLocked"] = True
     focus = next(copy["id"] for clip, copy in zip(originals, copies) if clip["id"].lower() == selected_clip.lower())
     end = max(frame(Fraction(str(clip["start"])) + Fraction(str(clip["duration"])), fps) for clip in copies)
-    return dict(write_project_copy(saved, room, destination), focusClip=focus, focusFrame=end)
+    result = dict(write_project_copy(saved, room, destination), focusClip=focus, focusFrame=end)
+    if selection is not None:
+        result["focusClips"] = [copy["id"] for copy in copies]
+    return result
 
 
 def pull_track_left(project, track, first, distance):
@@ -3418,12 +3431,7 @@ def delete_clips_copy(room, destination, selected_ids, *, ripple=False):
     saved = read_room(room)
     load_timeline(room, saved)
     project = saved["project"]
-    selected = [editable_clip(project, key) for key in selected_ids]
-    targets = {clip["id"] for clip in selected}
-    links = {clip["linkID"].lower() for clip in selected if clip.get("linkID")}
-    locked = locked_tracks(project)
-    removed = [clip for clip in project["clips"] if clip["trackID"].lower() not in locked
-               and (clip["id"] in targets or (clip.get("linkID") or "").lower() in links)]
+    removed = selected_groups(project, selected_ids)
     removed_ids = [clip["id"] for clip in removed]
     removed_set = set(removed_ids)
     remaining = [clip for clip in project["clips"] if clip["id"] not in removed_set]
@@ -7411,6 +7419,7 @@ def main():
     parser.add_argument("--out-frame", type=int, help="Set the copy's out point, or -1 to clear it")
     parser.add_argument("--move-track", metavar="TRACK", help="Optional destination track for --move-to")
     parser.add_argument("--selected-clip", help="Edit this clip ID and its linked clips")
+    parser.add_argument("--selection-file", type=Path, help="Read clip IDs for an edit from a JSON array")
     parser.add_argument("--ffprobe", default="ffprobe", help="Path to the media probe executable")
     packaged_melt = Path(__file__).with_name("editroom-melt")
     default_melt = str(packaged_melt) if sys.platform == "linux" and packaged_melt.is_file() else "melt"
@@ -7608,6 +7617,9 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "place-source", "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
+    if args.selection_file is not None and (args.selected_clip is not None or operation not in
+                                           ("split", "trim-head", "trim-tail", "delete", "paste")):
+        parser.error("--selection-file requires a split, trim, delete or paste without --selected-clip")
     if args.folder_scan_active is not None and not (args.link_media_folder or args.refresh_media_folders):
         parser.error("--folder-scan-active needs a folder import or refresh")
     if args.match_first_video and not args.append_media:
@@ -7616,10 +7628,15 @@ def main():
         parser.error("--move-track requires --move-to")
     if args.sticky_edges and not (args.drag_trim or args.clip_speed is not None or args.speed_ramp is not None):
         parser.error("--sticky-edges requires --drag-trim, --clip-speed or --speed-ramp")
-    if operation in ("trim-head", "trim-tail", "trim-clip", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None:
+    if operation in ("trim-head", "trim-tail", "trim-clip", "delete", "move", "clip-gain", "voice-isolation", "audio-fades", "video-fades", "set-audio", "solid-color", "update-title", "set-title-style", "detach-audio", "duplicate", "match-sequence", "source-color", "freeze", "speed", "reverse", "clip-framing", "set-transform", "clip-zoom", "clip-axis", "clip-transition", "clip-grade", "paste-grade", "clip-hue-saturation", "clip-levels", "clip-green-screen", "clip-mask", "clip-drop-shadow", "set-effects", "speed-ramp", "attach-transcript", "transcribe-clip", "music-beats") and args.selected_clip is None and args.selection_file is None:
         parser.error("This edit requires --selected-clip")
     try:
         room = args.room.resolve()
+        selection = None
+        if args.selection_file is not None:
+            selection = json.loads(args.selection_file.read_text(encoding="utf-8"))
+            if not isinstance(selection, list) or not selection or not all(isinstance(key, str) and key for key in selection):
+                raise ValueError("The selection file must contain a nonempty list of clip IDs")
         if args.export_fcpxml is not None:
             export_fcpxml(room, args.export_fcpxml, args.project_title)
             print(args.export_fcpxml)
@@ -7815,7 +7832,7 @@ def main():
             if scope not in ("same", "other"):
                 raise ValueError("Clipboard scope must be same or other")
             timeline = paste_copy(room, args.save_copy.resolve(), Path(source).resolve(), clip,
-                                  int(position), same_project=scope == "same")
+                                  int(position), same_project=scope == "same", selection=selection)
         elif args.reverse_clip:
             timeline = reverse_copy(room, args.save_copy.resolve(), args.selected_clip)
         elif operation == "speed":
@@ -7886,9 +7903,13 @@ def main():
             timeline = ripple_trim_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip,
                                         head=operation == "ripple-head")
         elif deleting:
-            timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
+            if selection is None:
+                timeline = delete_copy(room, args.save_copy.resolve(), args.selected_clip, ripple=args.ripple_delete)
+            else:
+                timeline = delete_clips_copy(room, args.save_copy.resolve(), selection, ripple=args.ripple_delete)
         elif args.save_copy:
-            timeline = edit_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip, operation)
+            timeline = edit_copy(room, args.save_copy.resolve(), frame_number, args.selected_clip, operation,
+                                 selection=selection)
         else:
             timeline = load_timeline(room)
         if args.render:

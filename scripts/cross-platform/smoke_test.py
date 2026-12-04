@@ -3718,6 +3718,48 @@ def verify_drag_trim(room, invocation):
             "Dragging a linked end extended past a neighbor or changed the source project")
 
 
+def verify_clip_selection(room, invocation):
+    before = room.read_bytes()
+    project = json.loads(before)["project"]
+    base, video, audio, locked = project["clips"]
+    selection = room.with_name("boxed clip selection.json")
+    selection.write_text(json.dumps([base["id"], video["id"], audio["id"]]), encoding="utf-8")
+
+    def edit(name, *options, command=invocation):
+        output = room.with_name(f"boxed {name}.room")
+        subprocess.run([*command, *options, "--selection-file", str(selection), "--save-copy", str(output)],
+                       check=True, capture_output=True)
+        return json.loads(output.read_text(encoding="utf-8"))["project"]["clips"]
+
+    split = edit("split", "--split-frame", "45")
+    require(len(split) == 7 and split[3] == locked and all(item["start"] == 1.5 for item in split[4:])
+            and split[5]["linkID"] == split[6]["linkID"] != video["linkID"],
+            "Splitting the selection changed a locked clip or lost the linked right pieces")
+    trim = edit("trim", "--trim-head", "45")
+    require(len(trim) == 4 and trim[3] == locked and all(item["start"] == 1.5 for item in trim[:3]),
+            "Trimming the selection did not move every selected head")
+    pasted = edit("paste", "--paste-clips", "90", str(room), base["id"], "same")
+    require(pasted[:4] == project["clips"] and [item["start"] for item in pasted[4:]] == [3, 3.5, 3]
+            and pasted[5]["linkID"] == pasted[6]["linkID"] != video["linkID"],
+            "Pasting the selection changed offsets, duplicated links or overwrote untouched clips")
+    require(edit("delete", "--delete") == [locked], "Deleting the selection left an unlocked clip or deleted a locked one")
+
+    later = dict(base, id=uid("after boxed clips"), start=2.6, duration=0.3, sourceStart=0)
+    source = room.with_name("boxed ripple source.room")
+    saved = json.loads(before)
+    saved["project"]["clips"].append(later)
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    rippled = edit("ripple delete", "--ripple-delete", command=[*invocation[:-1], str(source)])
+    require(rippled == [locked, dict(later, start=0.6)], "Ripple deletion shifted a locked track or moved a later clip twice")
+
+    selection.write_text(json.dumps([base["id"], locked["id"]]), encoding="utf-8")
+    rejected = room.with_name("boxed locked delete.room")
+    process = subprocess.run([*invocation, "--delete", "--selection-file", str(selection),
+                              "--save-copy", str(rejected)], capture_output=True)
+    require(process.returncode != 0 and not rejected.exists() and room.read_bytes() == before,
+            "An invalid selection produced a partial edit or changed the input project")
+
+
 def verify_sticky_trim(room):
     original = room.read_bytes()
     saved = json.loads(original)
@@ -5099,6 +5141,8 @@ def main():
         print("PASS: detach audio preserves rendered timing and allows independent clip editing", flush=True)
         verify_delete(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
+        verify_clip_selection(room, invocation)
+        print("PASS: split, trim, paste and ripple delete for multiple linked groups in one edit", flush=True)
         verify_drag_trim(room, invocation)
         print("PASS: timeline edge drags preserve linked offsets and stop at neighboring clips", flush=True)
         verify_sticky_trim(room)

@@ -258,6 +258,7 @@ struct ProjectView {
     int focusFrame = -1;
     QString documentHash;
     QString focusClip;
+    QStringList focusClips;
     QJsonArray addedClips;
     QJsonArray importedMedia;
     QJsonObject editResult;
@@ -299,6 +300,7 @@ ProjectView decodeTimeline(const QByteArray &bytes) {
     project.documentHash = root.value("documentHash").toString();
     project.focusFrame = root.value("focusFrame").toInt(-1);
     project.focusClip = root.value("focusClip").toString();
+    for (const auto &clip : root.value("focusClips").toArray()) project.focusClips.append(clip.toString());
     project.addedClips = root.value("addedClips").toArray();
     project.unchangedImport = root.value("unchangedImport").toBool();
     project.folderCount = root.value("folderCount").toInt();
@@ -504,8 +506,12 @@ public:
         if (!deleting) arguments << QString::number(editFrame);
         if (moving && !track.isEmpty()) arguments << "--move-track" << track;
         arguments << "--save-copy" << target;
-        const auto selected = timeline_->selectedClip();
-        if (!selected.isEmpty()) arguments << "--selected-clip" << selected;
+        const auto &selection = timeline_->selectedClips();
+        if (selection.size() > 1) {
+            if (!appendSelectionFile(arguments, selection)) return;
+        } else if (!selection.isEmpty()) {
+            arguments << "--selected-clip" << selection.front();
+        }
         loadProject(LoadMode::Edit, target, editFrame, arguments);
     }
 
@@ -733,9 +739,11 @@ private:
         copyAction_->setShortcuts(QKeySequence::Copy);
         copyAction_->setObjectName("copyClip");
         pasteAction_ = edit->addAction(tr("&Paste"), this, [this] {
-            applyTimelineEdit({"--paste-clips", QString::number(std::max(position_, 0)),
-                               clipboard_.room, clipboard_.clip,
-                               clipboard_.document == documentSerial_ ? "same" : "other"});
+            QStringList edit{"--paste-clips", QString::number(std::max(position_, 0)),
+                             clipboard_.room, clipboard_.clips.value(0),
+                             clipboard_.document == documentSerial_ ? "same" : "other"};
+            if (!appendSelectionFile(edit, clipboard_.clips)) return;
+            if (!applyTimelineEdit(edit)) selectionFile_.reset();
         });
         pasteAction_->setShortcuts(QKeySequence::Paste);
         pasteAction_->setObjectName("pasteClip");
@@ -978,7 +986,7 @@ private:
         openButton_->setObjectName("openProject");
         splitButton_ = new QPushButton(tr("Split"));
         splitButton_->setObjectName("splitProject");
-        splitButton_->setToolTip(tr("Split the selected clip and its links, or all unlocked clips, at the playhead"));
+        splitButton_->setToolTip(tr("Split the selected clips, or all unlocked clips, at the playhead"));
         trimButton_ = new QPushButton(tr("Trim"));
         trimButton_->setObjectName("trimProject");
         auto *trimOptions = new QMenu(trimButton_);
@@ -991,7 +999,7 @@ private:
         trimButton_->setMenu(trimOptions);
         deleteButton_ = new QPushButton(tr("Delete"));
         deleteButton_->setObjectName("deleteProject");
-        deleteButton_->setToolTip(tr("Delete the selected clip and its unlocked links"));
+        deleteButton_->setToolTip(tr("Delete the selected clips and their unlocked links"));
         auto *deletions = new QMenu(deleteButton_);
         deletions->addAction(tr("Delete"), this, [this] { chooseDelete(); });
         deletions->addAction(tr("Ripple delete"), this, [this] { chooseDelete(true); });
@@ -4442,11 +4450,24 @@ private:
     void copySelection() {
         if (!timeline_->canEditSelection() || room_.isEmpty()) return;
         // Workspace revisions are immutable and remain available across project opens.
-        clipboard_ = {room_, timeline_->selectedClip(), documentSerial_};
+        clipboard_ = {room_, timeline_->selectedClips(), documentSerial_};
         statusBar()->showMessage(tr("Copied timeline selection"), 2000);
         updateActions();
     }
 
+    bool appendSelectionFile(QStringList &arguments, const QStringList &clips) {
+        if (clips.size() < 2) return true;
+        auto file = std::make_unique<QTemporaryFile>(workspace_.filePath("selection-XXXXXX.json"));
+        const auto contents = QJsonDocument(QJsonArray::fromStringList(clips)).toJson(QJsonDocument::Compact);
+        if (!file->open() || file->write(contents) != contents.size() || !file->flush()) {
+            statusBar()->showMessage(tr("Could not write the timeline selection"), 5000);
+            return false;
+        }
+        file->close();
+        arguments << "--selection-file" << file->fileName();
+        selectionFile_ = std::move(file);
+        return true;
+    }
 
     void copyGrade() {
         if (!copyGradeAction_->isEnabled()) return;
@@ -4766,6 +4787,7 @@ private:
 
     void finishOpen(bool ok) {
         const bool resume = std::exchange(resumeAfterEdit_, false);
+        selectionFile_.reset();
         const auto agentReply = std::exchange(mcpLoadReply_, {});
         const auto planFile = std::exchange(activePlanFile_, {});
         if (!planFile.isEmpty()) QFile::remove(planFile);
@@ -4829,7 +4851,7 @@ private:
             pendingImport_.clear();
         }
         const bool retainSelection = loadMode_ == LoadMode::RefreshMedia || (loadMode_ == LoadMode::Import && folderImport_);
-        const auto selectedClip = retainSelection ? timeline_->selectedClip() : QString{};
+        const auto selectedClips = retainSelection ? timeline_->selectedClips() : QStringList{};
         const auto *selectedAsset = retainSelection ? mediaList_->currentItem() : nullptr;
         const auto selectedAssetId = selectedAsset ? selectedAsset->data(AssetIdRole).toString() : QString{};
         resetPlayback();
@@ -4877,8 +4899,9 @@ private:
         timeline_->setProject(frames_, fps_, project.tracks, project.markers);
         if (opening) timeline_->zoomToFit();
         requestWaveforms();
-        const auto focusClip = project.focusClip.isEmpty() ? selectedClip : project.focusClip;
-        if (!focusClip.isEmpty()) timeline_->selectClip(focusClip);
+        if (!project.focusClips.isEmpty()) timeline_->selectClips(project.focusClips);
+        else if (!project.focusClip.isEmpty()) timeline_->selectClip(project.focusClip);
+        else if (!selectedClips.isEmpty()) timeline_->selectClips(selectedClips);
         in_ = revision.inPoint <= frames_ ? revision.inPoint : -1;
         out_ = revision.outPoint <= frames_ ? revision.outPoint : -1;
         if (opening) saved_ = {room_, revision.frame, in_, out_};
@@ -5369,8 +5392,8 @@ private:
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
-        moveAction_->setEnabled(deleteButton_->isEnabled());
-        duplicateAction_->setEnabled(deleteButton_->isEnabled());
+        moveAction_->setEnabled(deleteButton_->isEnabled() && !timeline_->hasMultipleClipGroups());
+        duplicateAction_->setEnabled(moveAction_->isEnabled());
         closeGapsAction_->setEnabled(openButton_->isEnabled() && timeline_->canCloseAllGaps());
         const auto *source = selectedSourceClip();
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);
@@ -5397,7 +5420,7 @@ private:
         updatePlayheadActions();
         cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
-        pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clip.isEmpty());
+        pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clips.isEmpty());
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
         voiceIsolationAction_->setEnabled(deleteButton_->isEnabled() && editableVoiceClip());
         addSolidAction_->setEnabled(saveAsAction_->isEnabled());
@@ -5556,11 +5579,15 @@ private:
     QAction *redoAction_;
     struct Clipboard {
         QString room;
-        QString clip;
+        QStringList clips;
         quint64 document = 0;
     };
     Clipboard clipboard_;
-    Clipboard gradeClipboard_;
+    struct {
+        QString room;
+        QString clip;
+    } gradeClipboard_;
+    std::unique_ptr<QTemporaryFile> selectionFile_;
     quint64 documentSerial_ = 0;
     QAction *cutAction_;
     QAction *copyAction_;

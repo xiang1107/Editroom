@@ -33,7 +33,7 @@ QColor markerColor(const QString &tint) {
 TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
     setObjectName("timelineView");
     setAccessibleName(tr("Timeline"));
-    setToolTip(tr("Click a track label for controls. Drag a clip edge to trim. Shift-drag to move a clip. Double-click a marker to edit it."));
+    setToolTip(tr("Drag from an empty part of the timeline to select clips. Shift-click to extend the selection. Shift-drag a clip to move it."));
     setMouseTracking(true);
     setMinimumHeight(130);
 }
@@ -58,8 +58,11 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     drag_.reset();
     edgeDrag_.reset();
     markerDrag_.reset();
+    marquee_.reset();
     snapLine_.reset();
-    selected_.clear();
+    selection_.clear();
+    highlightedClips_.clear();
+    selectionLocked_ = false;
     setMinimumHeight(std::max(130, RulerHeight + int(tracks_.size()) * TrackHeight + 12));
     setFirstVisibleFrame(firstVisibleFrame_);
 }
@@ -137,21 +140,22 @@ void TimelineView::setFirstVisibleFrame(int frame) {
 }
 
 const TimelineClip *TimelineView::selectedClipOfKind(bool video, bool includeLocked) const {
-    if (selected_.isEmpty() || (selectionLocked_ && !includeLocked)) return nullptr;
+    if (selection_.size() != 1 || (selectionLocked_ && !includeLocked)) return nullptr;
     for (const auto &track : tracks_) {
         if (track.video != video) continue;
         for (const auto &clip : track.clips) {
-            if (clip.id == selected_) return &clip;
+            if (clip.id == selection_.front()) return &clip;
         }
     }
     return nullptr;
 }
 
 bool TimelineView::canCloseAllGaps() const {
+    if (hasMultipleClipGroups()) return false;
     for (const auto &track : tracks_) {
         if (track.locked) continue;
-        if (!selected_.isEmpty() && std::none_of(track.clips.begin(), track.clips.end(),
-                                                [&](const auto &clip) { return clip.id == selected_; })) continue;
+        if (!selection_.isEmpty() && std::none_of(track.clips.begin(), track.clips.end(),
+                                                 [&](const auto &clip) { return clip.id == selection_.front(); })) continue;
         const auto gap = std::adjacent_find(track.clips.begin(), track.clips.end(),
                                             [](const auto &a, const auto &b) { return a.end < b.start; });
         if (gap != track.clips.end()) return true;
@@ -160,6 +164,7 @@ bool TimelineView::canCloseAllGaps() const {
 }
 
 bool TimelineView::canRippleTrim(int frame) const {
+    if (hasMultipleClipGroups()) return false;
     return std::any_of(tracks_.begin(), tracks_.end(), [=](const auto &track) {
         return !track.locked && std::any_of(track.clips.begin(), track.clips.end(),
                                            [=](const auto &clip) { return clip.start < frame && frame < clip.end; });
@@ -167,26 +172,63 @@ bool TimelineView::canRippleTrim(int frame) const {
 }
 
 void TimelineView::clearSelection() {
-    selected_.clear();
     if (drag_) drag_->canceled = true;
     edgeDrag_.reset();
     markerDrag_.reset();
+    marquee_.reset();
     snapLine_.reset();
-    update();
-    if (selectionChanged) selectionChanged();
+    selectClips({});
 }
 
 void TimelineView::selectClip(const QString &id) {
+    selectClips({id});
+}
+
+void TimelineView::selectClips(const QStringList &ids) {
+    const QSet<QString> requested(ids.cbegin(), ids.cend());
+    QStringList roots;
+    QSet<QString> links;
+    QSet<QString> highlights;
+    bool locked = false;
     for (const auto &track : tracks_) {
-        const auto found = std::find_if(track.clips.begin(), track.clips.end(),
-                                        [&](const auto &clip) { return clip.id == id; });
-        if (found == track.clips.end()) continue;
-        selected_ = id;
-        selectionLocked_ = track.locked;
-        update();
-        if (selectionChanged) selectionChanged();
-        return;
+        for (const auto &clip : track.clips) {
+            if (!requested.contains(clip.id) || (track.locked && requested.size() != 1)) continue;
+            highlights.insert(clip.id);
+            const auto link = clip.linkId.toLower();
+            if (!link.isEmpty() && links.contains(link)) continue;
+            roots.append(clip.id);
+            if (track.locked) locked = true;
+            else if (!link.isEmpty()) links.insert(link);
+        }
     }
+    if (!links.isEmpty()) {
+        for (const auto &track : tracks_) {
+            if (track.locked) continue;
+            for (const auto &clip : track.clips)
+                if (links.contains(clip.linkId.toLower())) highlights.insert(clip.id);
+        }
+    }
+    const bool changed = selection_ != roots || selectionLocked_ != locked;
+    selection_ = std::move(roots);
+    highlightedClips_ = std::move(highlights);
+    selectionLocked_ = locked;
+    update();
+    if (changed && selectionChanged) selectionChanged();
+}
+
+void TimelineView::toggleClip(const TimelineClip &clip) {
+    auto roots = selectionLocked_ ? QStringList() : selection_;
+    if (highlightedClips_.contains(clip.id)) {
+        roots.removeAll(clip.id);
+        if (!clip.linkId.isEmpty()) {
+            for (const auto &track : tracks_)
+                for (const auto &partner : track.clips)
+                    if (partner.linkId.compare(clip.linkId, Qt::CaseInsensitive) == 0) roots.removeAll(partner.id);
+        }
+    } else {
+        roots.append(clip.id);
+    }
+    selectClips(roots);
 }
 
 int TimelineView::visibleFrames() const {
@@ -254,7 +296,7 @@ void TimelineView::paintEvent(QPaintEvent *) {
             if (clip.end <= firstVisibleFrame_ || clip.start > lastVisibleFrame) continue;
             const double x = frameX(clip.start);
             const QRectF block(x, y + 4, std::max(1.0, frameX(clip.end) - x - 2), TrackHeight - 8);
-            painter.setPen(clip.id == selected_ ? QPen(QColor("#c8d9ff"), 2) : Qt::NoPen);
+            painter.setPen(highlightedClips_.contains(clip.id) ? QPen(QColor("#c8d9ff"), 2) : Qt::NoPen);
             QColor color(track.video ? "#354e86" : "#205647");
             if (!track.enabled) color = QColor("#303a4a");
             if (clip.offline) color = QColor("#593f33");
@@ -322,6 +364,11 @@ void TimelineView::paintEvent(QPaintEvent *) {
         painter.setPen(QPen(QColor("#a7bcff"), 1));
         painter.drawLine(QPointF(left, 0), QPointF(left, height()));
         painter.drawLine(QPointF(right, 0), QPointF(right, height()));
+    }
+    if (marquee_ && marquee_->active) {
+        painter.setPen(QPen(QColor("#a7bcff"), 1));
+        painter.setBrush(QColor(153, 182, 255, 52));
+        painter.drawRect(marquee_->bounds.intersected(QRectF(lanes)));
     }
     if (drag_ && drag_->active && !drag_->canceled) {
         const auto &drag = *drag_;
@@ -409,9 +456,10 @@ void TimelineView::updateDrag(const QPoint &point, Qt::KeyboardModifiers modifie
     if (!drag_ || drag_->canceled) return;
     const auto delta = point - drag_->press;
     if (!drag_->active && delta.manhattanLength() < QApplication::startDragDistance()) return;
+    const auto *clip = clipAt(drag_->row, drag_->press.x());
+    if (!drag_->active && clip) selectClip(clip->id);
     drag_->active = true;
     const double candidate = drag_->start + horizontalFrames(delta.x());
-    const auto *clip = clipAt(drag_->row, drag_->press.x());
     QVector<double> edges{candidate, candidate + drag_->length};
     if (clip && !clip->linkId.isEmpty()) {
         const double shift = candidate - drag_->start;
@@ -431,6 +479,30 @@ void TimelineView::updateDrag(const QPoint &point, Qt::KeyboardModifiers modifie
     drag_->valid = drag_->targetRow >= 0 && !tracks_[drag_->targetRow].locked
         && tracks_[drag_->targetRow].video == tracks_[drag_->row].video;
     update();
+}
+
+void TimelineView::updateMarquee(const QPoint &point) {
+    auto &box = *marquee_;
+    if (!box.active && (point - box.press).manhattanLength() < QApplication::startDragDistance()) return;
+    box.active = true;
+    const int x = std::clamp(point.x(), TrackLabelWidth, TrackLabelWidth + laneWidth());
+    const int y = std::clamp(point.y(), RulerHeight, height());
+    const double origin = frameX(box.firstFrame);
+    box.bounds = QRectF(std::min(origin, double(x)), std::min(box.press.y(), y),
+                        std::max(1.0, std::abs(origin - x)), std::max(1, std::abs(box.press.y() - y)));
+    auto hits = box.base;
+    for (int row = 0; row < int(tracks_.size()); ++row) {
+        const auto &track = tracks_[row];
+        const int top = RulerHeight + row * TrackHeight + 4;
+        const int clipHeight = TrackHeight - 8;
+        if (track.locked || box.bounds.top() >= top + clipHeight || box.bounds.bottom() <= top) continue;
+        for (const auto &clip : track.clips) {
+            const double left = frameX(clip.start);
+            const QRectF bounds(left, top, std::max(1.0, frameX(clip.end) - left - 2), clipHeight);
+            if (box.bounds.intersects(bounds)) hits.append(clip.id);
+        }
+    }
+    selectClips(hits);
 }
 
 void TimelineView::updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers) {
@@ -529,21 +601,26 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
     }
     if (!hasProject_) return;
     if (event->pos().y() >= RulerHeight) {
-        selected_.clear();
+        const bool extend = event->modifiers().testFlag(Qt::ShiftModifier);
         if (const auto *clip = clipAt(row, event->pos().x())) {
-            selected_ = clip->id;
-            selectionLocked_ = tracks_[row].locked;
-            if (!selectionLocked_ && moveSelection && (event->modifiers() & Qt::ShiftModifier)) {
+            const bool locked = tracks_[row].locked;
+            if (extend) {
+                if (locked) return;
                 drag_ = ClipDrag{row, clip->start, clip->end - clip->start,
                                  event->pos(), clip->start, row};
-            } else if (!selectionLocked_ && trimSelection) {
+                return;
+            }
+            selectClip(clip->id);
+            if (!locked && trimSelection) {
                 if (const auto head = trimEdgeAt(*clip, event->pos().x())) {
                     edgeDrag_ = EdgeDrag{*head, *head ? clip->start : clip->end, clip->end - clip->start, event->pos().x()};
                 }
             }
+        } else {
+            if (!extend || selectionLocked_) selectClips({});
+            marquee_ = MarqueeDrag{event->pos(), frameAt(event->pos().x()), selection_, {}};
+            return;
         }
-        update();
-        if (selectionChanged) selectionChanged();
     }
     if (!drag_ && !edgeDrag_) seekAt(event->pos().x(), event->modifiers());
 }
@@ -568,6 +645,7 @@ void TimelineView::mouseMoveEvent(QMouseEvent *event) {
     if (markerDrag_) updateMarkerDrag(event->pos(), event->modifiers());
     else if (edgeDrag_) updateEdgeDrag(event->pos().x(), event->modifiers());
     else if (drag_) updateDrag(event->pos(), event->modifiers());
+    else if (marquee_) updateMarquee(event->pos());
     else seekAt(event->pos().x(), event->modifiers());
 }
 
@@ -589,6 +667,15 @@ void TimelineView::mouseDoubleClickEvent(QMouseEvent *event) {
 
 void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton) return;
+    if (marquee_) {
+        updateMarquee(event->pos());
+        const bool hadBox = marquee_->active;
+        marquee_.reset();
+        if (!hadBox) seekAt(event->pos().x(), event->modifiers());
+        snapLine_.reset();
+        update();
+        return;
+    }
     if (markerDrag_) {
         updateMarkerDrag(event->pos(), event->modifiers());
         const auto marker = *markerDrag_;
@@ -619,7 +706,9 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
     drag_.reset();
     snapLine_.reset();
     update();
-    if (drag.active && drag.valid && !drag.canceled && moveSelection
+    if (!drag.active && !drag.canceled) {
+        if (const auto *clip = clipAt(drag.row, drag.press.x())) toggleClip(*clip);
+    } else if (drag.active && drag.valid && !drag.canceled && moveSelection
         && (drag.target != drag.start || drag.targetRow != drag.row)) {
         const auto track = tracks_[drag.targetRow].id;
         moveSelection(drag.target, track);
