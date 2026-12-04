@@ -100,6 +100,7 @@ public:
     bool canRippleTrim(int frame) const;
     const TimelineClip *selectedClipOfKind(bool video, bool includeLocked = false) const;
     void clearSelection();
+    void selectAll();
     void selectClip(const QString &id);
     void selectClips(const QStringList &ids);
     std::function<void(int)> seek;

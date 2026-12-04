@@ -35,6 +35,7 @@ TimelineView::TimelineView(QWidget *parent) : QWidget(parent) {
     setObjectName("timelineView");
     setAccessibleName(tr("Timeline"));
     setToolTip(tr("Drag from an empty part of the timeline to select clips. Shift-click to extend the selection. Shift-drag a clip to move it."));
+    setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
     setMinimumHeight(130);
     dragScroll_.setInterval(16);
@@ -195,6 +196,15 @@ void TimelineView::clearSelection() {
 
 void TimelineView::selectClip(const QString &id) {
     selectClips({id});
+}
+
+void TimelineView::selectAll() {
+    QStringList clips;
+    for (const auto &track : tracks_) {
+        if (track.locked) continue;
+        for (const auto &clip : track.clips) clips.append(clip.id);
+    }
+    selectClips(clips);
 }
 
 void TimelineView::selectClips(const QStringList &ids) {

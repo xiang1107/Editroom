@@ -607,6 +607,7 @@ private:
         registerShortcut("cut", tr("Cut clip"), cutAction_);
         registerShortcut("copy", tr("Copy clip"), copyAction_);
         registerShortcut("paste", tr("Paste clip"), pasteAction_);
+        registerShortcut("select-all-clips", tr("Select all timeline clips"), selectAllClipsAction_);
         command("play", tr("Play or pause"), {QKeySequence(Qt::Key_Space)}, [this] { togglePlayback(); });
         command("previous-frame", tr("Previous frame"), {QKeySequence(Qt::Key_Left)}, [this] { seek(position_ - 1); });
         command("next-frame", tr("Next frame"), {QKeySequence(Qt::Key_Right)}, [this] { seek(position_ + 1); });
@@ -758,6 +759,13 @@ private:
         });
         pasteAction_->setShortcuts(QKeySequence::Paste);
         pasteAction_->setObjectName("pasteClip");
+        selectAllClipsAction_ = edit->addAction(tr("Select all timeline clips"), this, [this] {
+            timeline_->setFocus();
+            timeline_->selectAll();
+        });
+        selectAllClipsAction_->setObjectName("selectAllTimelineClips");
+        selectAllClipsAction_->setShortcuts(QKeySequence::SelectAll);
+        selectAllClipsAction_->setShortcutContext(Qt::WidgetShortcut);
         edit->addSeparator();
         moveAction_ = edit->addAction(tr("Move clip to playhead"), this, [this] {
             editTimeline("--move-to", position_);
@@ -1188,6 +1196,7 @@ private:
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         timeline_ = new TimelineView;
+        timeline_->addAction(selectAllClipsAction_);
         scroll->setWidget(timeline_);
         timelineLayout->addWidget(scroll, 1);
         auto *timelineNavigation = new QHBoxLayout;
@@ -5432,6 +5441,9 @@ private:
         cutAction_->setEnabled(deleteButton_->isEnabled());
         copyAction_->setEnabled(deleteButton_->isEnabled());
         pasteAction_->setEnabled(saveAsAction_->isEnabled() && !clipboard_.clips.isEmpty());
+        const auto &selectionTracks = timeline_->tracks();
+        selectAllClipsAction_->setEnabled(openButton_->isEnabled() && std::any_of(selectionTracks.begin(),
+            selectionTracks.end(), [](const auto &track) { return !track.locked && !track.clips.empty(); }));
         clipGainAction_->setEnabled(deleteButton_->isEnabled() && timeline_->selectedClipOfKind(false));
         voiceIsolationAction_->setEnabled(deleteButton_->isEnabled() && editableVoiceClip());
         addSolidAction_->setEnabled(saveAsAction_->isEnabled());
@@ -5603,6 +5615,7 @@ private:
     QAction *cutAction_;
     QAction *copyAction_;
     QAction *pasteAction_;
+    QAction *selectAllClipsAction_;
     QAction *moveAction_;
     QAction *duplicateAction_;
     QAction *clipGainAction_;

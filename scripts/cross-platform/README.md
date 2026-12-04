@@ -117,7 +117,7 @@ Use **+** and **−** below the timeline or **Ctrl** with the mouse wheel to zoo
 
 Move the pointer over the timeline to preview a frame while the playhead stays in place. Press **K** to toggle skimming. **View → Play from skimmer** controls whether playback starts at the pointer or the playhead.
 
-Drag a box from empty space between clips to select several clips and their unlocked links. Hold **Shift** while drawing another box to extend the selection, or **Shift-click** a clip to add or remove its group. **Split**, **Trim**, **Cut**, **Copy**, **Paste**, **Delete** and **Ripple delete** apply to the entire selection.
+Drag a box from empty space between clips to select several clips and their unlocked links. Hold **Shift** while drawing another box to extend the selection, or **Shift-click** a clip to add or remove its group. Press **Ctrl+A** with the timeline focused to select all unlocked clips. **Split**, **Trim**, **Cut**, **Copy**, **Paste**, **Delete** and **Ripple delete** apply to the entire selection.
 
 Drag a selected clip in a multi-clip selection to move the group together. Moving across tracks preserves spacing between selected tracks of the same type, while linked clips on the other track type move in time on their existing tracks. Drop in a free region of unlocked tracks.
 
