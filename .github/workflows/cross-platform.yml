@@ -27,8 +27,10 @@ jobs:
           sudo apt-get install -y cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg melt desktop-file-utils
       - name: Build the desktop app
         run: |
-          cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDITROOM_BUILD_TESTS=ON
           cmake --build build/ci-desktop
+      - name: Verify timeline navigation in Qt
+        run: ctest --test-dir build/ci-desktop --output-on-failure
       - name: Run the timeline and media suite
         run: python3 -B scripts/cross-platform/smoke_test.py build/ci-media
       - name: Open a project and render a preview in the Qt app
@@ -125,8 +127,10 @@ jobs:
             rubberband:p
       - name: Build the desktop app
         run: |
-          cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S scripts/cross-platform/desktop -B build/ci-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDITROOM_BUILD_TESTS=ON
           cmake --build build/ci-desktop
+      - name: Verify timeline navigation in Qt
+        run: ctest --test-dir build/ci-desktop --output-on-failure
       - name: Build and check the Windows SDR preview
         if: github.event_name == 'push' && github.ref == 'refs/heads/feat/cross-platform'
         run: |

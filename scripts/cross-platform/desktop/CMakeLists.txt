@@ -18,6 +18,18 @@ set_target_properties(editroom-desktop PROPERTIES
 configure_file(../room_probe.py bin/room_probe.py COPYONLY)
 configure_file(../editroom_mcp.py bin/editroom_mcp.py COPYONLY)
 
+option(EDITROOM_BUILD_TESTS "Build the timeline interaction tests" OFF)
+if(EDITROOM_BUILD_TESTS)
+    enable_testing()
+    find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Test)
+    add_executable(editroom-timeline-test tests/timeline_navigation.cpp timeline.cpp)
+    target_compile_features(editroom-timeline-test PRIVATE cxx_std_17)
+    target_include_directories(editroom-timeline-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(editroom-timeline-test PRIVATE Qt${QT_VERSION_MAJOR}::Test Qt${QT_VERSION_MAJOR}::Widgets)
+    add_test(NAME editroom-timeline-navigation COMMAND editroom-timeline-test)
+    set_tests_properties(editroom-timeline-navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 25)
+endif()
+
 set(EDITROOM_BACKEND_DIR "${CMAKE_INSTALL_LIBEXECDIR}/editroom")
 file(RELATIVE_PATH EDITROOM_BACKEND_RELATIVE
     "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}/editroom/room_probe.py")
