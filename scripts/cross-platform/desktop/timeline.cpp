@@ -393,6 +393,16 @@ void TimelineView::paintEvent(QPaintEvent *) {
         const double edge = frameX(edgeDrag_->edge + edgeDrag_->offset);
         painter.setPen(QPen(QColor("#c8d9ff"), 2, Qt::DashLine));
         painter.drawLine(QPointF(edge, RulerHeight), QPointF(edge, height()));
+        if (hasMultipleClipGroups()) {
+            for (int row = 0; row < int(tracks_.size()); ++row) {
+                const int top = RulerHeight + row * TrackHeight;
+                for (const auto &clip : tracks_[row].clips) {
+                    if (!highlightedClips_.contains(clip.id)) continue;
+                    const double x = frameX((edgeDrag_->head ? clip.start : clip.end) + double(edgeDrag_->offset));
+                    painter.drawLine(QPointF(x, top + 4), QPointF(x, top + TrackHeight - 4));
+                }
+            }
+        }
     }
     if (snapLine_) {
         const double target = frameX(*snapLine_);
@@ -527,11 +537,24 @@ void TimelineView::updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers) {
     if (!drag.active && std::abs(distance) < QApplication::startDragDistance()) return;
     drag.active = true;
     const double candidate = drag.edge + horizontalFrames(distance);
-    const auto adjust = snapAdjustment({candidate}, modifiers, 8, true, {}, &highlightedClips_);
+    QVector<double> candidates{candidate};
+    int earliest = drag.edge;
+    int shortest = drag.length;
+    if (hasMultipleClipGroups()) {
+        for (const auto &track : tracks_) {
+            for (const auto &clip : track.clips) {
+                if (!highlightedClips_.contains(clip.id)) continue;
+                earliest = std::min(earliest, clip.start);
+                shortest = std::min(shortest, clip.end - clip.start);
+                candidates << (drag.head ? clip.start : clip.end) + horizontalFrames(distance);
+            }
+        }
+    }
+    const auto adjust = snapAdjustment(candidates, modifiers, 8, true, {}, &highlightedClips_);
     const int limit = std::numeric_limits<int>::max();
     const int offset = qRound(std::clamp(candidate + adjust - drag.edge, -double(limit), double(limit - drag.edge)));
-    drag.offset = drag.head ? std::min(stickyEdges_ ? offset : std::max(offset, -drag.edge), drag.length - 1)
-                            : std::max(offset, 1 - drag.length);
+    drag.offset = drag.head ? std::min(stickyEdges_ ? offset : std::max(offset, -earliest), shortest - 1)
+                            : std::max(offset, 1 - shortest);
     if (drag.offset != offset) snapLine_.reset();
     update();
 }
@@ -625,7 +648,7 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
                 drag_ = ClipDrag{clip->id, row, clip->start, event->pos(), clip->start, row, group, extend};
                 return;
             }
-            selectClip(clip->id);
+            if (!group) selectClip(clip->id);
             if (!locked && trimSelection && edge)
                 edgeDrag_ = EdgeDrag{*edge, *edge ? clip->start : clip->end, clip->end - clip->start, event->pos().x()};
         } else {

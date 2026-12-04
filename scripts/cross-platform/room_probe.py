@@ -1735,11 +1735,11 @@ def carry_sticky_edges(project, edited, fps):
     return changed
 
 
-def drag_trim_copy(room, destination, selected_clip, edge, offset, *, sticky=False):
+def drag_trim_copy(room, destination, selected_clip, edge, offset, *, sticky=False, selection=None):
     validate_copy_path(destination)
     saved = read_room(room)
     project = saved["project"]
-    targets = selected_group(project, selected_clip)
+    targets = selected_groups(project, selection or [selected_clip])
     if edge not in ("start", "end"):
         raise ValueError("Choose the start or end edge to trim")
     fps = Fraction(load_timeline(room, saved)["fps"])
@@ -1754,6 +1754,10 @@ def drag_trim_copy(room, destination, selected_clip, edge, offset, *, sticky=Fal
         sticky = any(head == 0 or any(end == head for _, end in neighbors.get(clip["trackID"].lower(), ()))
                      for clip, (head, _) in zip(targets, bounds))
     minimum = math.ceil(fps / 60) if sticky else 1
+    if not sticky and selection is not None:
+        # The opposite edge of each selected neighbor also stays fixed during a group trim.
+        for clip, span in zip(targets, bounds):
+            neighbors.setdefault(clip["trackID"].lower(), []).append(span)
     lower, upper = -2_147_483_647, 2_147_483_647
     for clip, (head, tail) in zip(targets, bounds):
         earliest, latest = trim_source_bounds(clip, assets, fps)
@@ -1796,7 +1800,10 @@ def drag_trim_copy(room, destination, selected_clip, edge, offset, *, sticky=Fal
         if changed is None:
             raise ValueError("A neighboring or locked clip blocks the trim")
     project["clips"] = [changed.get(clip["id"], clip) for clip in project["clips"]]
-    return dict(write_project_copy(saved, room, destination), focusClip=editable_clip(project, selected_clip)["id"])
+    result = write_project_copy(saved, room, destination)
+    if selection is not None:
+        return dict(result, focusClips=[clip["id"] for clip in targets])
+    return dict(result, focusClip=editable_clip(project, selected_clip)["id"])
 
 
 def trim_group_copy(room, destination, selected_clip, request):
@@ -7643,7 +7650,8 @@ def main():
         if operation == "move":
             if args.selected_clip is None:
                 parser.error("Use --selected-clip to specify the move anchor")
-        elif args.selected_clip is not None or operation not in ("split", "trim-head", "trim-tail", "delete", "paste"):
+        elif args.selected_clip is not None or not (args.drag_trim or operation in
+                                                     ("split", "trim-head", "trim-tail", "delete", "paste")):
             parser.error("--selection-file requires a split, trim, delete, move or paste")
     if args.folder_scan_active is not None and not (args.link_media_folder or args.refresh_media_folders):
         parser.error("--folder-scan-active needs a folder import or refresh")
@@ -7922,7 +7930,7 @@ def main():
         elif args.drag_trim:
             edge, offset = args.drag_trim
             timeline = drag_trim_copy(room, args.save_copy.resolve(), args.selected_clip, edge, int(offset),
-                                      sticky=args.sticky_edges)
+                                      sticky=args.sticky_edges, selection=selection)
         elif operation == "trim-clip":
             timeline = trim_group_copy(room, args.save_copy.resolve(), args.selected_clip, json.loads(args.trim_clip))
         elif operation in ("ripple-head", "ripple-tail"):

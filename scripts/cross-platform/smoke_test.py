@@ -3738,6 +3738,12 @@ def verify_clip_selection(room, invocation):
     trim = edit("trim", "--trim-head", "45")
     require(len(trim) == 4 and trim[3] == locked and all(item["start"] == 1.5 for item in trim[:3]),
             "Trimming the selection did not move every selected head")
+    heads = edit("drag heads", "--drag-trim", "start", "6")
+    require([item["start"] for item in heads[:3]] == [0.7, 1.2, 0.7] and heads[3] == locked,
+            "An edge drag did not trim all selected and linked heads by six frames")
+    tails = edit("drag tails", "--drag-trim", "end", "-6")
+    require([item["duration"] for item in tails[:3]] == [1.8, 0.8, 1.3] and tails[3] == locked,
+            "An edge drag did not trim all selected and linked tails by six frames")
     pasted = edit("paste", "--paste-clips", "90", str(room), base["id"], "same")
     require(pasted[:4] == project["clips"] and [item["start"] for item in pasted[4:]] == [3, 3.5, 3]
             and pasted[5]["linkID"] == pasted[6]["linkID"] != video["linkID"],
@@ -3774,6 +3780,16 @@ def verify_clip_selection(room, invocation):
     source.write_text(json.dumps(saved), encoding="utf-8")
     rippled = edit("ripple delete", "--ripple-delete", command=[*invocation[:-1], str(source)])
     require(rippled == [locked, dict(later, start=0.6)], "Ripple deletion shifted a locked track or moved a later clip twice")
+
+    source = room.with_name("boxed neighboring trims.room")
+    saved = json.loads(before)
+    neighbor = dict(base, id=uid("boxed trim neighbor"), start=1.1, duration=0.5, sourceStart=0)
+    saved["project"]["clips"] = [dict(base, duration=0.5), neighbor, locked]
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    selection.write_text(json.dumps([base["id"], neighbor["id"]]), encoding="utf-8")
+    trimmed = edit("adjacent tails", "--drag-trim", "end", "6", command=[*invocation[:-1], str(source)])
+    require([item["duration"] for item in trimmed[:2]] == [0.6, 0.6] and trimmed[2] == locked,
+            "Extending selected neighbors did not stop their shared trim at the first collision")
 
     selection.write_text(json.dumps([base["id"], locked["id"]]), encoding="utf-8")
     rejected = room.with_name("boxed locked delete.room")

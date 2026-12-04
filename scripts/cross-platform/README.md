@@ -127,7 +127,7 @@ Select a clip and use the ruler to move the playhead without clearing the select
 
 Use **Edit → Set speed ramp** to set the starting and ending speeds and the four source-time points that ease into and out of the clip’s middle speed. **Set clip speed** sets that middle speed. Changing or removing a ramp keeps the source span and retimes unlocked linked clips. Splitting and trimming retain the curve on the footage that remains. Audio uses Rubber Band to compensate for pitch changes. Compensation is approximate during rapid speed changes.
 
-Drag either edge of a clip to trim it directly on the timeline. Edges on linked, unlocked clips move by the same number of frames. The drag stops at the nearest clip or the source media boundary, and one undo restores the previous edges.
+Drag either edge of a clip to trim it directly on the timeline. The same edge moves by the same number of frames on selected clips and their unlocked links. The drag stops at the nearest clip or the source media boundary, and one undo restores the previous edges.
 
 Enable **Edit → Sticky edges** or press **R** to move touching clips along with the trimmed edge. Trimming an attached start keeps the clip in place and changes which source frames it contains. Fixed speed and speed ramps also carry touching clips and their linked partners. If a locked or stationary clip prevents a speed change, the edit reports what blocked it.
 

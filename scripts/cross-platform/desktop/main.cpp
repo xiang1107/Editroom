@@ -424,13 +424,18 @@ public:
             editTimeline("--move-to", frame, track, anchor);
         };
         timeline_->trimSelection = [this](bool head, int offset) {
-            const auto selected = timeline_->selectedClip();
-            if (selected.isEmpty()) return;
-            QStringList edit{"--drag-trim", head ? "start" : "end", QString::number(offset),
-                             "--selected-clip", selected};
+            const auto &selection = timeline_->selectedClips();
+            if (!timeline_->canEditSelection()) return;
+            QStringList edit{"--drag-trim", head ? "start" : "end", QString::number(offset)};
+            if (selection.size() > 1) {
+                if (!appendSelectionFile(edit, selection)) return;
+            } else {
+                edit << "--selected-clip" << selection.front();
+            }
             if (stickyEdgesAction_->isChecked()) edit << "--sticky-edges";
             if (applyTimelineEdit(edit))
                 statusBar()->showMessage(tr("Trimming clip edge..."));
+            else selectionFile_.reset();
         };
         timeline_->setStickyEdges(stickyEdgesAction_->isChecked());
         connect(stickyEdgesAction_, &QAction::toggled, this, [this](bool sticky) {
