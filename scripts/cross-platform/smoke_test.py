@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
 
 from room_probe import (download_media_copy, find_tool, index_library_transcripts, index_project_scenes,
-                        search_project_transcripts, source_transcript, whisper_transcript)
+                        load_timeline, render, search_project_transcripts, source_transcript, whisper_transcript)
 
 
 WIDTH, HEIGHT, FPS = 160, 90, 30
@@ -2268,17 +2268,35 @@ def verify_hlg_sequence(room, tool, probe, melt=None):
 
     check_master(master, (width, height), 24)
 
-    def signal_at(seek):
-        data = ffmpeg(tool, "-ss", str(seek), "-i", str(master), "-frames:v", "1",
+    def signal_at(seek, media=master):
+        data = ffmpeg(tool, "-ss", str(seek), "-i", str(media), "-frames:v", "1",
                       "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-threads", "1", "-")
         return [sample for sample, in struct.iter_unpack("<H", data[:width * height * 2])]
 
-    step = signal_at(0.15)
-    top = step[8 * width:9 * width]
-    levels = len(set(top))
-    highlight = top[830]
-    base = top[width // 2]
-    inset = step[(height // 2) * width + width // 2]
+    def ramp_samples(media):
+        step = signal_at(0.15, media)
+        top = step[8 * width:9 * width]
+        return len(set(top)), top[830], top[width // 2], step[(height // 2) * width + width // 2]
+
+    levels, highlight, base, inset = ramp_samples(master)
+    if levels <= 450 or abs(highlight - 894) > 12 or abs(inset - base) <= 35:
+        print(f"HDR source ramp (levels, highlight, ramp center, picture center): {ramp_samples(chart)}",
+              flush=True)
+
+        class DraftMeasured(Exception):
+            pass
+
+        def inspect_draft(_tool, draft, *_args, **_kwargs):
+            print(f"HDR lossless composite (levels, highlight, ramp center, picture center): {ramp_samples(draft)}",
+                  flush=True)
+            raise DraftMeasured
+
+        try:
+            with patch("room_probe.finalize_export", side_effect=inspect_draft):
+                render(load_timeline(destination), room.with_name("HLG diagnostic.mp4"), melt,
+                       ffmpeg=tool, ffprobe=probe)
+        except DraftMeasured:
+            pass
     require(levels > 450 and abs(highlight - 894) <= 12 and abs(inset - base) > 35,
             f"HDR compositing failed: ramp levels={levels}, highlight={highlight} (source 894), "
             f"ramp center={base}, inset SDR center={inset}, MLT {mlt_version}")
