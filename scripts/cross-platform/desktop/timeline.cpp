@@ -492,7 +492,9 @@ void TimelineView::seekAt(int x, Qt::KeyboardModifiers modifiers) {
     if (!frameCount_ || !seek) return;
     const double candidate = frameAt(x);
     const double target = candidate + snapAdjustment({candidate}, modifiers, 6, false);
-    seek(qRound(std::clamp(target, 0.0, double(frameCount_ - 1))));
+    const int frame = qRound(std::clamp(target, 0.0, double(frameCount_ - 1)));
+    seek(frame);
+    if (scrubAudio) scrubAudio(frame);
     update();
 }
 

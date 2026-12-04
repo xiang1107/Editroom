@@ -6873,7 +6873,10 @@ def export_framing(width, height, values):
 
 def render(timeline, output, melt="melt", seek_frame=None, playback_preview=False, export_range=None, *,
            loudness_target=None, ffmpeg="ffmpeg", ffprobe="ffprobe", show_levels=False, framing=None,
-           video_codec=None, quality=None, include_audio=True, export_report=False):
+           video_codec=None, quality=None, include_audio=True, export_report=False, audio_scrub=False):
+    if audio_scrub:
+        timeline = dict(timeline, tracks=[track for track in timeline["tracks"] if track["kind"] == "audio"],
+                        offlineClips=[], composite=False, captionSegments=[])
     source = timeline
     if export_range is not None:
         timeline = timeline_range(timeline, *export_range)
@@ -6893,6 +6896,8 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         encoding = ["f=mp4", "vcodec=libx264", "pix_fmt=yuv420p", "acodec=aac"]
     elif output.suffix.lower() == ".wav":
         encoding = ["f=wav", "vn=1", "acodec=pcm_s16le"]
+    elif audio_scrub and output.suffix.lower() == ".pcm":
+        encoding = ["f=s16le", "vn=1", "acodec=pcm_s16le"]
     else:
         raise ValueError("Output must use the .mp4 or .wav extension")
     if playback_preview:
@@ -6913,7 +6918,7 @@ def render(timeline, output, melt="melt", seek_frame=None, playback_preview=Fals
         qt_composite = can_composite_modern(melt, qt_environment, hdr=hdr)
         if qt_composite:
             environment = qt_environment
-    if output.suffix.lower() != ".wav":
+    if not audio_scrub and output.suffix.lower() != ".wav":
         timeline = prepare_picture_sources(timeline, ffmpeg, ffprobe, seek_frame, hdr=hdr)
     normalize = (include_audio and loudness_target is not None
                  and any(track["kind"] == "audio" for track in timeline["tracks"]))
@@ -7319,6 +7324,8 @@ def main():
     parser.add_argument("--playback-levels", action="store_true", help="Include the stereo levels of the playback preview")
     parser.add_argument("--playback-preview", action="store_true",
                         help="Render a smaller MP4 for desktop timeline playback")
+    parser.add_argument("--audio-scrub-preview", action="store_true",
+                        help="Render a 48 kHz stereo PCM mix for timeline scrubbing")
     parser.add_argument("--export-range", nargs=2, type=int, metavar=("START", "END"),
                         help="Render timeline frames from START up to but excluding END")
     edits = parser.add_mutually_exclusive_group()
@@ -7494,6 +7501,9 @@ def main():
         parser.error("--frame cannot be combined with a range or playback preview")
     if (args.frame is not None or args.playback_preview) and args.render is None:
         parser.error("Frame and playback preview options require --render")
+    if args.audio_scrub_preview and (args.render is None or args.render.suffix.lower() != ".pcm"
+                                     or args.frame is not None or args.playback_preview):
+        parser.error("Audio scrub previews require a .pcm output with no picture preview")
     if args.export_range is not None and args.render is None and not args.measure_loudness:
         parser.error("--export-range requires --render or --measure-loudness")
     edits = ((args.split_frame, "split"), (args.trim_head, "trim-head"),
@@ -7951,7 +7961,7 @@ def main():
                             loudness_target=args.loudness_target, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
                             show_levels=args.playback_levels, framing=args.video_framing,
                             video_codec=args.video_codec, quality=args.export_quality, include_audio=not args.no_export_audio,
-                            export_report=args.export_report)
+                            export_report=args.export_report, audio_scrub=args.audio_scrub_preview)
             print(json.dumps(levels or {}, allow_nan=False) if args.playback_levels or args.export_report else args.render)
         elif args.measure_loudness:
             print(json.dumps(measure_loudness(timeline, args.melt, args.ffmpeg, args.export_range), allow_nan=False))

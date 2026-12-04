@@ -104,6 +104,7 @@ public:
     void selectClip(const QString &id);
     void selectClips(const QStringList &ids);
     std::function<void(int)> seek;
+    std::function<void(int)> scrubAudio;
     std::function<void(std::optional<int>)> skim;
     std::function<void()> selectionChanged;
     std::function<void(int, const QString &, const QString &)> moveSelection;

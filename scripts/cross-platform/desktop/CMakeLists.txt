@@ -6,7 +6,7 @@ include(GNUInstallDirs)
 find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
 find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
 
-add_executable(editroom-desktop WIN32 main.cpp timeline.cpp)
+add_executable(editroom-desktop WIN32 main.cpp timeline.cpp audio_scrubber.cpp)
 target_compile_features(editroom-desktop PRIVATE cxx_std_17)
 target_link_libraries(editroom-desktop PRIVATE
     Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Multimedia Qt${QT_VERSION_MAJOR}::MultimediaWidgets
@@ -18,7 +18,7 @@ set_target_properties(editroom-desktop PROPERTIES
 configure_file(../room_probe.py bin/room_probe.py COPYONLY)
 configure_file(../editroom_mcp.py bin/editroom_mcp.py COPYONLY)
 
-option(EDITROOM_BUILD_TESTS "Build the timeline interaction tests" OFF)
+option(EDITROOM_BUILD_TESTS "Build the desktop interaction and audio tests" OFF)
 if(EDITROOM_BUILD_TESTS)
     enable_testing()
     find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Test)
@@ -28,6 +28,11 @@ if(EDITROOM_BUILD_TESTS)
     target_link_libraries(editroom-timeline-test PRIVATE Qt${QT_VERSION_MAJOR}::Test Qt${QT_VERSION_MAJOR}::Widgets)
     add_test(NAME editroom-timeline-navigation COMMAND editroom-timeline-test)
     set_tests_properties(editroom-timeline-navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 25)
+    add_executable(editroom-scrub-audio-test tests/audio_scrubber_pcm.cpp audio_scrubber.cpp)
+    target_compile_features(editroom-scrub-audio-test PRIVATE cxx_std_17)
+    target_include_directories(editroom-scrub-audio-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(editroom-scrub-audio-test PRIVATE Qt${QT_VERSION_MAJOR}::Multimedia)
+    add_test(NAME editroom-scrub-audio COMMAND editroom-scrub-audio-test)
 endif()
 
 set(EDITROOM_BACKEND_DIR "${CMAKE_INSTALL_LIBEXECDIR}/editroom")

@@ -2576,6 +2576,13 @@ def verify_audio_ducking(room, invocation, tool, melt=None):
     marked = render(ducked, "ducking-marked", "--export-range", "48", "70")
     require(abs(tone(marked, 0.10, 440) / tone(base, 1.7, 440) - ratio(1.7)) < 0.08,
             "Marked export lost the release that began before its start")
+    preview = room.with_name("ducking scrub.pcm")
+    subprocess.run([*command, str(ducked), "--audio-scrub-preview", "--render", str(preview),
+                    "--melt", melt, "--export-range", "48", "70"], check=True, capture_output=True)
+    left = [pair[0] for pair in struct.iter_unpack("<hh", preview.read_bytes())]
+    require(len(left) == len(marked) == 22 * 1600 and
+            abs(tone(left, 0.10, 440) / tone(base, 1.7, 440) - ratio(1.7)) < 0.08,
+            "Scrub audio did not match the marked mix or retain its ducking envelope")
 
 
 def verify_loudness(room, invocation, ffmpeg_path, melt=None):
@@ -2757,6 +2764,14 @@ def verify_playback_meter(room, invocation, tool, melt=None):
     marked = playback("stereo-meter-marked.mp4", "--export-range", "36", "54")
     require(15 <= len(marked) <= 16 and marked[5][0] <= -460 and abs(marked[5][1] - whole[35][1]) < 20,
             "Marked playback did not start its meter at the correct offset")
+    raw = room.with_name("stereo audio scrub.pcm")
+    subprocess.run([*invocation[:-1], str(project_file), "--audio-scrub-preview", "--render", str(raw),
+                    "--melt", melt, "--ffmpeg", tool, "--export-range", "21", "39"], check=True, capture_output=True)
+    samples = list(struct.iter_unpack("<hh", raw.read_bytes()))
+    require(len(samples) == 18 * 1600 and max(abs(left) for left, _ in samples[:4800]) > 4000
+            and all(right == 0 for _, right in samples[:4800]) and not any(samples[14400])
+            and all(left == 0 for left, _ in samples[-4800:]) and max(abs(right) for _, right in samples[-4800:]) > 3000,
+            "Scrub PCM lost channel separation, edit timing or the silent gap")
 
 
 def verify_fcpxml(room, invocation, tool):

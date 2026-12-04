@@ -1,3 +1,4 @@
+#include "audio_scrubber.h"
 #include "local_mcp.h"
 #include "timeline.h"
 
@@ -418,7 +419,11 @@ public:
         seekTimer_.setInterval(70);
         connect(&seekTimer_, &QTimer::timeout, this, [this] { renderFrame(); });
         timeline_->seek = [this](int frame) { seek(frame); };
-        timeline_->skim = [this](std::optional<int> frame) { setSkimFrame(frame); };
+        timeline_->scrubAudio = [this](int frame) { auditionTimeline(frame); };
+        timeline_->skim = [this](std::optional<int> frame) {
+            if (!frame) clearScrubAudition();
+            setSkimFrame(frame);
+        };
         timeline_->selectionChanged = [this] { updateActions(); };
         timeline_->moveSelection = [this](int frame, const QString &track, const QString &anchor) {
             editTimeline("--move-to", frame, track, anchor);
@@ -470,6 +475,7 @@ public:
         connectJob(previewJob_, [this](bool ok) { finishPreview(ok); });
         connectJob(exportJob_, [this](bool ok) { finishExport(ok); });
         connectJob(playbackJob_, [this](bool ok) { finishPlaybackPreview(ok); });
+        connectJob(scrubMixJob_, [this](bool ok) { finishScrubMix(ok); });
         connectJob(waveformJob_, [this](bool ok) { finishWaveforms(ok); });
         connectPlayback();
         levelTimer_.setInterval(40);
@@ -549,6 +555,7 @@ protected:
         }
         closing_ = true;
         mcp_.stop();
+        resetScrubMix();
         mediaIndexTimer_.stop();
         mediaIndexFile_.reset();
         folderScanTimer_.stop();
@@ -623,6 +630,7 @@ private:
         registerShortcut("timeline-zoom-out", tr("Zoom out on timeline"), timelineZoomOut_);
         registerShortcut("timeline-zoom-fit", tr("Fit timeline"), timelineZoomFit_);
         registerShortcut("timeline-skimming", tr("Timeline skimming"), skimmingAction_);
+        registerShortcut("audio-scrubbing", tr("Audio scrubbing"), audioScrubAction_);
         registerShortcut("duplicate", tr("Duplicate clip"), duplicateAction_);
         registerShortcut("detach-audio", tr("Detach audio"), detachAudioAction_);
         registerShortcut("freeze-frame", tr("Insert freeze frame"), freezeAction_);
@@ -979,6 +987,16 @@ private:
         connect(skimmingAction_, &QAction::toggled, this, [this](bool enabled) {
             QSettings().setValue("timeline/skimming", enabled);
             if (!enabled) setSkimFrame(std::nullopt);
+        });
+        audioScrubAction_ = view->addAction(tr("Audio scrubbing"));
+        audioScrubAction_->setObjectName("audioScrubbing");
+        audioScrubAction_->setCheckable(true);
+        audioScrubAction_->setChecked(QSettings().value("timeline/audioScrubbing", false).toBool());
+        audioScrubAction_->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_S));
+        connect(audioScrubAction_, &QAction::toggled, this, [this](bool enabled) {
+            QSettings().setValue("timeline/audioScrubbing", enabled);
+            if (enabled) startScrubMix(skimFrame_.value_or(position_));
+            else resetScrubMix();
         });
         playFromSkimAction_ = view->addAction(tr("Play from skimmer"));
         playFromSkimAction_->setObjectName("playFromSkimmer");
@@ -4721,6 +4739,7 @@ private:
     }
 
     void loadProject(LoadMode mode, const QString &target, int frame, const QStringList &arguments) {
+        clearScrubAudition();
         loadMode_ = mode;
         previous_ = {room_, position_, in_, out_};
         opening_ = target;
@@ -4917,6 +4936,11 @@ private:
         if (indexChangedMedia) requestMediaIndex();
         showMarkers(project.markers);
         timeline_->setProject(frames_, fps_, project.tracks, project.markers);
+        projectHasScrubAudio_ = std::any_of(project.tracks.cbegin(), project.tracks.cend(), [](const auto &track) {
+            return !track.video && track.enabled && std::any_of(track.clips.cbegin(), track.clips.cend(),
+                [](const auto &clip) { return !clip.offline; });
+        });
+        if (!projectHasScrubAudio_) audioScrubber_.stop();
         if (opening) timeline_->zoomToFit();
         requestWaveforms();
         if (!project.focusClips.isEmpty()) timeline_->selectClips(project.focusClips);
@@ -4956,6 +4980,7 @@ private:
         }
         if (opening) scheduleFolderScan();
         if (resume && frames_ && !closing_) beginPlayback();
+        else startScrubMix(position_);
     }
 
     void seek(int frame) {
@@ -4991,9 +5016,90 @@ private:
         timeline_->setSkimPosition(frame);
         if (frame) {
             if (!seekTimer_.isActive()) seekTimer_.start();
+            auditionTimeline(*frame);
         } else if (!closing_ && frames_) {
+            clearScrubAudition();
             requestStill();
         }
+    }
+
+    bool canScrubAudio() const {
+        return audioScrubAction_->isChecked() && projectHasScrubAudio_ && frames_ && fps_ > 0
+            && !closing_ && !playbackWanted_ && !checkingStartupPreview_ && load_.state() == QProcess::NotRunning;
+    }
+
+    int scrubBlockStart(int frame) const {
+        const int block = std::max(1, qRound(12 * fps_));
+        return frame / block * block;
+    }
+
+    void clearScrubAudition() {
+        scrubTarget_.reset();
+        lastScrubFrame_.reset();
+        audioScrubber_.silence();
+    }
+
+    void resetScrubMix() {
+        ++scrubMixGeneration_;
+        clearScrubAudition();
+        scrubMix_.clear();
+        failedScrubMix_.reset();
+        if (scrubMixJob_.state() != QProcess::NotRunning) scrubMixJob_.kill();
+        if (closing_ || !audioScrubAction_->isChecked()) audioScrubber_.stop();
+    }
+
+    void startScrubMix(int frame) {
+        if (!canScrubAudio() || frame < 0 || frame >= frames_ || !previewDir_.isValid()
+            || scrubMixJob_.state() != QProcess::NotRunning || !audioScrubber_.start()) return;
+        const int start = scrubBlockStart(frame);
+        if (failedScrubMix_ == start || std::any_of(scrubMix_.cbegin(), scrubMix_.cend(),
+            [start](const auto &block) { return block.start == start; })) return;
+        // Overlap the next block by a snippet so a short audition can cross the boundary.
+        const int length = std::max(1, qRound(12 * fps_)) + int(std::ceil(ScrubSnippetSeconds * fps_));
+        const int end = start + std::min(length, frames_ - start);
+        const auto file = previewDir_.filePath(QString("scrub-%1-%2.pcm").arg(scrubMixGeneration_).arg(start));
+        renderingScrubMix_ = ScrubMixRequest{scrubMixGeneration_, start, file};
+        run(scrubMixJob_, {room_, "--audio-scrub-preview", "--render", file,
+                           "--export-range", QString::number(start), QString::number(end),
+                           "--melt", melt_, "--ffmpeg", ffmpeg_, "--ffprobe", ffprobe_});
+    }
+
+    void auditionTimeline(int frame) {
+        if (!canScrubAudio() || !audioScrubber_.start()) return;
+        scrubTarget_ = frame;
+        if (lastScrubFrame_ == frame) return;
+        const int start = scrubBlockStart(frame);
+        const auto block = std::find_if(scrubMix_.cbegin(), scrubMix_.cend(),
+            [start](const auto &cached) { return cached.start == start; });
+        if (block == scrubMix_.cend()) {
+            audioScrubber_.silence();
+            lastScrubFrame_.reset();
+            startScrubMix(frame);
+            return;
+        }
+        lastScrubFrame_ = frame;
+        audioScrubber_.audition(block->pcm, qRound64(double(frame - start) * ScrubSampleRate / fps_));
+        startScrubMix(int(std::min<qint64>(qint64(frame) + qRound(2 * fps_), frames_ - 1)));
+    }
+
+    void finishScrubMix(bool ok) {
+        const auto rendered = std::exchange(renderingScrubMix_, {});
+        scrubMixJob_.readAllStandardOutput();
+        scrubMixJob_.readAllStandardError();
+        if (!rendered) return;
+        if (rendered->generation == scrubMixGeneration_ && !closing_) {
+            QFile file(rendered->file);
+            if (ok && file.open(QIODevice::ReadOnly) && file.size() > 0 && file.size() % 4 == 0) {
+                if (scrubMix_.size() == 3) scrubMix_.pop_front();
+                scrubMix_.push_back({rendered->start, file.readAll()});
+            } else {
+                failedScrubMix_ = rendered->start;
+            }
+        }
+        QFile::remove(rendered->file);
+        if (scrubTarget_) auditionTimeline(*scrubTarget_);
+        else if (rendered->generation != scrubMixGeneration_) startScrubMix(position_);
+        operationFinished();
     }
 
     QString previewFile() const { return previewDir_.filePath("preview.png"); }
@@ -5201,6 +5307,8 @@ private:
     void beginPlayback() {
         if (skimFrame_ && playFromSkimAction_->isChecked()) setPosition(*skimFrame_);
         setSkimFrame(std::nullopt);
+        clearScrubAudition();
+        audioScrubber_.stop();
         const auto span = playbackSpan();
         if (position_ < span.start || position_ >= span.end - 1) setPosition(span.start);
         playbackTarget_ = playbackFile();
@@ -5298,12 +5406,15 @@ private:
         player_.pause();
         previewStack_->setCurrentWidget(preview_);
         previewState_->clear();
-        if (showStill && frames_) requestStill();
-        else updateActions();
+        if (showStill && frames_) {
+            requestStill();
+            startScrubMix(position_);
+        } else updateActions();
     }
 
     void resetPlayback() {
         setSkimFrame(std::nullopt);
+        resetScrubMix();
         pausePlayback(false);
         player_.stop();
         ++projectGeneration_;
@@ -5377,6 +5488,7 @@ private:
     bool busy() const {
         return load_.state() != QProcess::NotRunning || previewJob_.state() != QProcess::NotRunning
             || exportJob_.state() != QProcess::NotRunning || !exportQueue_.empty() || playbackJob_.state() != QProcess::NotRunning
+            || scrubMixJob_.state() != QProcess::NotRunning
             || mcpPreviewJob_.state() != QProcess::NotRunning || mediaIndexJob_.state() != QProcess::NotRunning
             || folderScanJob_.state() != QProcess::NotRunning || mcpAnalysisJob_.state() != QProcess::NotRunning;
     }
@@ -5541,6 +5653,24 @@ private:
     QProcess previewJob_;
     QProcess exportJob_;
     QProcess playbackJob_;
+    QProcess scrubMixJob_;
+    struct ScrubMixBlock {
+        int start;
+        QByteArray pcm;
+    };
+    struct ScrubMixRequest {
+        quint64 generation;
+        int start;
+        QString file;
+    };
+    std::deque<ScrubMixBlock> scrubMix_;
+    std::optional<ScrubMixRequest> renderingScrubMix_;
+    std::optional<int> failedScrubMix_;
+    std::optional<int> scrubTarget_;
+    std::optional<int> lastScrubFrame_;
+    quint64 scrubMixGeneration_ = 0;
+    bool projectHasScrubAudio_ = false;
+    AudioScrubber audioScrubber_;
     QProcess waveformJob_;
     QProcess mediaIndexJob_;
     QProcess folderScanJob_;
@@ -5682,6 +5812,7 @@ private:
     QAction *timelineZoomOut_;
     QAction *timelineZoomFit_;
     QAction *skimmingAction_;
+    QAction *audioScrubAction_;
     QAction *playFromSkimAction_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
