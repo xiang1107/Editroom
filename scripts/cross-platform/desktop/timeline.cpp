@@ -63,6 +63,7 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     edgeDrag_.reset();
     markerDrag_.reset();
     marquee_.reset();
+    rangeDrag_.reset();
     snapLine_.reset();
     selection_.clear();
     highlightedClips_.clear();
@@ -114,6 +115,7 @@ void TimelineView::setSkimPosition(std::optional<int> frame) {
 }
 
 void TimelineView::setRange(int start, int end) {
+    if (in_ != start || out_ != end) rangeDrag_.reset();
     in_ = start;
     out_ = end;
     update();
@@ -182,6 +184,7 @@ void TimelineView::clearSelection() {
     edgeDrag_.reset();
     markerDrag_.reset();
     marquee_.reset();
+    rangeDrag_.reset();
     snapLine_.reset();
     selectClips({});
 }
@@ -364,12 +367,17 @@ void TimelineView::paintEvent(QPaintEvent *) {
         return;
     }
 
-    if (in_ >= 0) {
-        const double left = frameX(in_), right = frameX(out_);
+    const int rangeIn = rangeDrag_ && rangeDrag_->inPoint ? rangeDrag_->target : in_;
+    const int rangeOut = rangeDrag_ && !rangeDrag_->inPoint ? rangeDrag_->target : out_;
+    const int rangeStart = std::max(0, rangeIn), rangeEnd = rangeOut < 0 ? frameCount_ : rangeOut;
+    if ((rangeIn >= 0 || rangeOut >= 0) && rangeStart < rangeEnd) {
+        const double left = frameX(rangeStart), right = frameX(rangeEnd);
         painter.fillRect(QRectF(left, 0, right - left, height()).intersected(QRectF(lanes)), QColor(153, 182, 255, 33));
         painter.setPen(QPen(QColor("#a7bcff"), 1));
         painter.drawLine(QPointF(left, 0), QPointF(left, height()));
         painter.drawLine(QPointF(right, 0), QPointF(right, height()));
+        if (rangeIn >= 0) painter.drawLine(QPointF(left, 21), QPointF(left + 7, 21));
+        if (rangeOut >= 0) painter.drawLine(QPointF(right - 7, 21), QPointF(right, 21));
     }
     if (marquee_ && marquee_->active) {
         painter.setPen(QPen(QColor("#a7bcff"), 1));
@@ -453,8 +461,8 @@ double TimelineView::snapAdjustment(const QVector<double> &candidates, Qt::Keybo
     };
     consider(0);
     for (const auto &marker : markers_) if (marker.id != excludedMarker) consider(marker.frame);
-    consider(in_);
-    consider(out_);
+    if (!rangeDrag_ || !rangeDrag_->inPoint) consider(in_);
+    if (!rangeDrag_ || rangeDrag_->inPoint) consider(out_);
     if (includePlayhead) consider(position_);
     for (const auto &track : tracks_) {
         for (const auto &clip : track.clips) {
@@ -603,6 +611,27 @@ const TimelineMarker *TimelineView::markerAt(const QPoint &point) const {
     return closest;
 }
 
+std::optional<bool> TimelineView::rangeEdgeAt(const QPoint &point) const {
+    if (!moveRangeEdge || !frameCount_ || point.x() < TrackLabelWidth || point.y() >= RulerHeight
+        || std::abs(frameX(position_) - point.x()) <= 6) return {};
+    if (std::max(0, in_) >= (out_ < 0 ? frameCount_ : out_)) return {};
+    const double toIn = in_ >= 0 ? std::abs(frameX(in_) - point.x()) : 6.0;
+    const double toOut = out_ >= 0 ? std::abs(frameX(out_) - point.x()) : 6.0;
+    if (std::min(toIn, toOut) >= 6) return {};
+    return toIn <= toOut;
+}
+
+void TimelineView::updateRangeDrag(int x, Qt::KeyboardModifiers modifiers) {
+    const double value = frameAt(x);
+    const double snapped = value + snapAdjustment({value}, modifiers, 6, true);
+    const int minimum = rangeDrag_->inPoint ? 0 : std::max(0, in_) + 1;
+    const int end = out_ < 0 ? frameCount_ : out_;
+    const int maximum = rangeDrag_->inPoint ? end - 1 : frameCount_;
+    rangeDrag_->target = qRound(std::clamp(snapped, double(minimum), double(maximum)));
+    if (snapped < minimum || snapped > maximum) snapLine_.reset();
+    update();
+}
+
 void TimelineView::updateMarkerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers) {
     if (!markerDrag_->active && (point - markerDrag_->press).manhattanLength() < QApplication::startDragDistance()) return;
     markerDrag_->active = true;
@@ -635,6 +664,10 @@ void TimelineView::mousePressEvent(QMouseEvent *event) {
     if (skim) skim(std::nullopt);
     if (const auto *marker = markerAt(event->pos())) {
         markerDrag_ = MarkerDrag{marker->id, marker->frame, marker->frame, event->pos(), frameAt(event->pos().x())};
+        return;
+    }
+    if (const auto edge = rangeEdgeAt(event->pos())) {
+        rangeDrag_ = RangeDrag{*edge, *edge ? in_ : out_};
         return;
     }
     const int row = rowAt(event->pos().y());
@@ -676,7 +709,8 @@ void TimelineView::mouseMoveEvent(QMouseEvent *event) {
         dragScroll_.stop();
         const int row = rowAt(event->pos().y());
         const auto *clip = clipAt(row, event->pos().x());
-        if (trimSelection && clip && !tracks_[row].locked && trimEdgeAt(*clip, event->pos().x()))
+        if ((trimSelection && clip && !tracks_[row].locked && trimEdgeAt(*clip, event->pos().x()))
+            || (!markerAt(event->pos()) && rangeEdgeAt(event->pos())))
             setCursor(Qt::SizeHorCursor);
         else
             unsetCursor();
@@ -699,6 +733,7 @@ void TimelineView::mouseMoveEvent(QMouseEvent *event) {
 
 void TimelineView::updatePointerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers) {
     if (markerDrag_) updateMarkerDrag(point, modifiers);
+    else if (rangeDrag_) updateRangeDrag(point.x(), modifiers);
     else if (edgeDrag_) updateEdgeDrag(point.x(), modifiers);
     else if (drag_) updateDrag(point, modifiers);
     else if (marquee_) updateMarquee(point);
@@ -706,7 +741,7 @@ void TimelineView::updatePointerDrag(const QPoint &point, Qt::KeyboardModifiers 
 }
 
 int TimelineView::dragScrollStep(int x) const {
-    if (!(scrubbing_ || (markerDrag_ && markerDrag_->active) || (edgeDrag_ && edgeDrag_->active)
+    if (!(scrubbing_ || rangeDrag_ || (markerDrag_ && markerDrag_->active) || (edgeDrag_ && edgeDrag_->active)
           || (drag_ && drag_->active && !drag_->canceled) || (marquee_ && marquee_->active))) return 0;
     const int margin = std::min(26, laneWidth() / 3);
     const int left = TrackLabelWidth + margin;
@@ -750,6 +785,14 @@ void TimelineView::mouseReleaseEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton) return;
     dragScroll_.stop();
     scrubbing_ = false;
+    if (rangeDrag_) {
+        const auto range = *rangeDrag_;
+        rangeDrag_.reset();
+        snapLine_.reset();
+        update();
+        if (moveRangeEdge && range.target != (range.inPoint ? in_ : out_)) moveRangeEdge(range.inPoint, range.target);
+        return;
+    }
     if (marquee_) {
         updateMarquee(event->pos());
         const bool hadBox = marquee_->active;

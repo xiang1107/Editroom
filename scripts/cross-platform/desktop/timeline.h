@@ -109,6 +109,7 @@ public:
     std::function<void(bool, int)> trimSelection;
     std::function<void(const QString &)> editMarker;
     std::function<void(const QString &, int)> moveMarker;
+    std::function<void(bool, int)> moveRangeEdge;
     std::function<void(const TimelineTrack &, const QPoint &, int)> trackMenu;
 
 protected:
@@ -163,7 +164,13 @@ private:
         bool active = false;
     };
 
+    struct RangeDrag {
+        bool inPoint;
+        int target;
+    };
+
     const TimelineMarker *markerAt(const QPoint &point) const;
+    std::optional<bool> rangeEdgeAt(const QPoint &point) const;
     const TimelineClip *clipAt(int row, int x) const;
     std::optional<bool> trimEdgeAt(const TimelineClip &clip, int x) const;
     void updateMarkerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
@@ -178,6 +185,7 @@ private:
     int movedRow(int row) const;
     void updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers);
     void updateMarquee(const QPoint &point);
+    void updateRangeDrag(int x, Qt::KeyboardModifiers modifiers);
     void updatePointerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
     int dragScrollStep(int x) const;
     void scrollWhileDragging();
@@ -201,6 +209,7 @@ private:
     std::optional<EdgeDrag> edgeDrag_;
     std::optional<MarkerDrag> markerDrag_;
     std::optional<MarqueeDrag> marquee_;
+    std::optional<RangeDrag> rangeDrag_;
     std::optional<int> snapLine_;
     QTimer dragScroll_;
     QPoint dragPoint_;

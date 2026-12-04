@@ -447,6 +447,10 @@ public:
         timeline_->moveMarker = [this](const QString &id, int frame) {
             if (const auto *marker = findMarker(id)) updateMarker(*marker, frame, marker->name, marker->tint);
         };
+        timeline_->moveRangeEdge = [this](bool inPoint, int frame) {
+            if (!rangeButton_->isEnabled()) return;
+            setMarkedRange(inPoint ? frame : in_, inPoint ? out_ : frame, true);
+        };
         timeline_->trackMenu = [this](const TimelineTrack &track, const QPoint &position, int gap) {
             showTrackMenu(track, position, gap);
         };
@@ -5353,7 +5357,7 @@ private:
     }
 
     void showRange() {
-        timeline_->setRange(hasRange() ? rangeStart() : -1, rangeEnd());
+        timeline_->setRange(in_, out_);
         rangeLabel_->setText(hasRange() ? tr("%1 – %2 s").arg(rangeStart() / fps_, 0, 'f', 2)
                                                         .arg(rangeEnd() / fps_, 0, 'f', 2)
                                         : QString{});
