@@ -81,6 +81,10 @@ public:
     void receiveWaveforms(const QList<QPair<QString, QString>> &batch, const QJsonObject &peaks);
     void setPosition(int frame);
     void setRange(int start, int end);
+    void zoom(double factor);
+    void zoomToFit();
+    void setFirstVisibleFrame(int frame);
+    std::function<void(int first, int visible, int total)> viewChanged;
     void setStickyEdges(bool enabled) { stickyEdges_ = enabled; }
     void setSnapping(bool enabled) { snapping_ = enabled; }
     QString selectedClip() const { return selected_; }
@@ -140,7 +144,10 @@ private:
     const TimelineClip *clipAt(int row, int x) const;
     std::optional<bool> trimEdgeAt(const TimelineClip &clip, int x) const;
     void updateMarkerDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
+    int visibleFrames() const;
+    int laneWidth() const;
     double frameX(double frame) const;
+    double frameAt(int x) const;
     double horizontalFrames(int distance) const;
     int rowAt(int y) const;
     void seekAt(int x, Qt::KeyboardModifiers modifiers);
@@ -154,6 +161,8 @@ private:
     QHash<QString, QVector<int>> waveforms_;
     std::vector<TimelineMarker> markers_;
     int frameCount_ = 0;
+    int firstVisibleFrame_ = 0;
+    int zoomedFrames_ = 0;
     int position_ = 0;
     double fps_ = 30;
     QString selected_;

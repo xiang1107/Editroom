@@ -15,6 +15,7 @@
 namespace {
 constexpr int TrackLabelWidth = 53;
 constexpr int RightMargin = 18;
+constexpr int MinimumVisibleFrames = 8;
 constexpr int MarkerTop = 27;
 constexpr int RulerHeight = 42;
 constexpr int TrackHeight = 37;
@@ -59,7 +60,7 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     snapLine_.reset();
     selected_.clear();
     setMinimumHeight(std::max(130, RulerHeight + int(tracks_.size()) * TrackHeight + 12));
-    update();
+    setFirstVisibleFrame(firstVisibleFrame_);
 }
 
 QList<QPair<QString, QString>> TimelineView::missingWaveforms() const {
@@ -96,6 +97,30 @@ void TimelineView::setPosition(int frame) {
 void TimelineView::setRange(int start, int end) {
     in_ = start;
     out_ = end;
+    update();
+}
+
+void TimelineView::zoom(double factor) {
+    if (!frameCount_) return;
+    const int before = visibleFrames();
+    const int minimum = std::min(MinimumVisibleFrames, frameCount_);
+    const int after = qRound(std::clamp(before / factor, double(minimum), double(frameCount_)));
+    if (after == before) return;
+    const double playhead = double(position_ - firstVisibleFrame_) / before;
+    const double anchor = playhead >= 0 && playhead <= 1 ? playhead : 0.5;
+    zoomedFrames_ = after == frameCount_ ? 0 : after;
+    setFirstVisibleFrame(qRound(position_ - anchor * after));
+}
+
+void TimelineView::zoomToFit() {
+    zoomedFrames_ = 0;
+    setFirstVisibleFrame(0);
+}
+
+void TimelineView::setFirstVisibleFrame(int frame) {
+    const int visible = visibleFrames();
+    firstVisibleFrame_ = std::clamp(frame, 0, frameCount_ - visible);
+    if (viewChanged) viewChanged(firstVisibleFrame_, visible, frameCount_);
     update();
 }
 
@@ -152,9 +177,20 @@ void TimelineView::selectClip(const QString &id) {
     }
 }
 
+int TimelineView::visibleFrames() const {
+    return zoomedFrames_ ? std::min(zoomedFrames_, frameCount_) : frameCount_;
+}
+
+int TimelineView::laneWidth() const {
+    return std::max(1, width() - TrackLabelWidth - RightMargin);
+}
+
 double TimelineView::frameX(double frame) const {
-    return TrackLabelWidth + frame * std::max(1, width() - TrackLabelWidth - RightMargin)
-        / std::max(1, frameCount_);
+    return TrackLabelWidth + (frame - firstVisibleFrame_) * laneWidth() / std::max(1, visibleFrames());
+}
+
+double TimelineView::frameAt(int x) const {
+    return firstVisibleFrame_ + horizontalFrames(x - TrackLabelWidth);
 }
 
 void TimelineView::paintEvent(QPaintEvent *) {
@@ -167,14 +203,18 @@ void TimelineView::paintEvent(QPaintEvent *) {
     }
 
     painter.fillRect(QRect(0, 0, width(), RulerHeight), QColor("#202838"));
+    const QRect lanes(TrackLabelWidth, 0, width() - TrackLabelWidth, height());
+    const auto clipPaintBounds = QRectF(lanes).adjusted(-6, 0, 6, 0);
+    const int lastVisibleFrame = firstVisibleFrame_ + visibleFrames();
     if (frameCount_) {
-        const int laneWidth = std::max(1, width() - TrackLabelWidth - RightMargin);
-        const int labelCount = std::max(1, laneWidth / 100);
-        const int framesPerLabel = std::max(1, int(std::ceil(double(frameCount_) / labelCount)));
+        painter.setClipRect(lanes);
+        const int labelCount = std::max(1, laneWidth() / 100);
+        const int framesPerLabel = std::max(1, int(std::ceil(double(visibleFrames()) / labelCount)));
         const int wholeSecond = std::max(1, int(std::lround(fps_)));
-        const int tick = framesPerLabel <= wholeSecond ? wholeSecond
-            : ((framesPerLabel + wholeSecond - 1) / wholeSecond) * wholeSecond;
-        for (int frame = 0; frame < frameCount_; frame += tick) {
+        const qint64 tick = framesPerLabel < wholeSecond ? framesPerLabel
+            : ((qint64(framesPerLabel) + wholeSecond - 1) / wholeSecond) * wholeSecond;
+        const qint64 firstTick = ((qint64(firstVisibleFrame_) + tick - 1) / tick) * tick;
+        for (qint64 frame = firstTick; frame < frameCount_ && frame <= lastVisibleFrame; frame += tick) {
             const int x = int(frameX(frame));
             painter.setPen(QColor("#a6b2c5"));
             painter.drawText(QRect(x + 5, 0, 90, RulerHeight - 4), Qt::AlignVCenter,
@@ -182,6 +222,7 @@ void TimelineView::paintEvent(QPaintEvent *) {
             painter.setPen(QColor("#303b4e"));
             painter.drawLine(x, RulerHeight - 5, x, height());
         }
+        painter.setClipping(false);
     }
 
     const QFontMetrics metrics = painter.fontMetrics();
@@ -196,7 +237,9 @@ void TimelineView::paintEvent(QPaintEvent *) {
             painter.setBrush(QColor("#e6c486"));
             painter.drawEllipse(QPoint(TrackLabelWidth - 7, y + TrackHeight / 2), 2, 2);
         }
+        painter.setClipRect(lanes);
         for (const auto &clip : track.clips) {
+            if (clip.end <= firstVisibleFrame_ || clip.start > lastVisibleFrame) continue;
             const double x = frameX(clip.start);
             const QRectF block(x, y + 4, std::max(1.0, frameX(clip.end) - x - 2), TrackHeight - 8);
             painter.setPen(clip.id == selected_ ? QPen(QColor("#c8d9ff"), 2) : Qt::NoPen);
@@ -204,7 +247,7 @@ void TimelineView::paintEvent(QPaintEvent *) {
             if (!track.enabled) color = QColor("#303a4a");
             if (clip.offline) color = QColor("#593f33");
             painter.setBrush(color);
-            painter.drawRoundedRect(block, 4, 4);
+            painter.drawRoundedRect(block.intersected(clipPaintBounds), 4, 4);
             const auto samples = waveforms_.constFind(clip.waveformKey);
             const bool hasWaveform = !track.video && samples != waveforms_.cend() && !samples->isEmpty()
                 && block.width() >= 6;
@@ -223,21 +266,24 @@ void TimelineView::paintEvent(QPaintEvent *) {
                     painter.drawLine(QPointF(position, bottom), QPointF(position, bottom - height));
                 }
             }
-            if (block.width() > 17) {
+            const auto labelBox = block.intersected(QRectF(lanes));
+            if (labelBox.width() > 17) {
                 painter.setPen(QColor("#e6edf8"));
                 auto name = clip.name;
                 if (clip.frozen) name = tr("%1 (freeze)").arg(name);
                 if (clip.reversed) name = tr("%1 (reversed)").arg(name);
                 if (clip.speed != 1) name = tr("%1 (%2%)").arg(name).arg(clip.speed * 100, 0, 'g', 6);
-                const auto label = metrics.elidedText(name, Qt::ElideRight, int(block.width()) - 14);
-                painter.drawText(block.adjusted(7, 0, -7, hasWaveform ? -11 : 0), Qt::AlignVCenter, label);
+                const auto label = metrics.elidedText(name, Qt::ElideRight, int(labelBox.width()) - 14);
+                painter.drawText(labelBox.adjusted(7, 0, -7, hasWaveform ? -11 : 0), Qt::AlignVCenter, label);
             }
         }
+        painter.setClipping(false);
         painter.setPen(QColor("#293446"));
         painter.drawLine(0, y + TrackHeight - 1, width(), y + TrackHeight - 1);
         y += TrackHeight;
     }
 
+    painter.setClipRect(lanes);
     for (const auto &marker : markers_) {
         const int position = markerDrag_ && markerDrag_->id == marker.id ? markerDrag_->target : marker.frame;
         if (position > frameCount_) continue;
@@ -260,7 +306,7 @@ void TimelineView::paintEvent(QPaintEvent *) {
 
     if (in_ >= 0) {
         const double left = frameX(in_), right = frameX(out_);
-        painter.fillRect(QRectF(left, 0, right - left, height()), QColor(153, 182, 255, 33));
+        painter.fillRect(QRectF(left, 0, right - left, height()).intersected(QRectF(lanes)), QColor(153, 182, 255, 33));
         painter.setPen(QPen(QColor("#a7bcff"), 1));
         painter.drawLine(QPointF(left, 0), QPointF(left, height()));
         painter.drawLine(QPointF(right, 0), QPointF(right, height()));
@@ -272,13 +318,10 @@ void TimelineView::paintEvent(QPaintEvent *) {
         const int row = drag.targetRow >= 0 ? drag.targetRow : drag.row;
         const QRectF ghost(left, RulerHeight + row * TrackHeight + 4,
                            std::max(1.0, width - 2), TrackHeight - 8);
-        painter.save();
-        painter.setClipRect(QRect(TrackLabelWidth, 0, this->width() - TrackLabelWidth, height()));
         painter.setPen(QPen(QColor(drag.valid ? "#c8d9ff" : "#f0a3a3"), 1, Qt::DashLine));
         painter.setBrush(drag.valid ? QColor(153, 182, 255, 90) : QColor(224, 107, 107, 65));
-        painter.drawRoundedRect(ghost, 4, 4);
+        painter.drawRoundedRect(ghost.intersected(clipPaintBounds), 4, 4);
         painter.drawLine(QPointF(left, 1), QPointF(left, height()));
-        painter.restore();
     }
     if (edgeDrag_ && edgeDrag_->active) {
         const double edge = frameX(edgeDrag_->edge + edgeDrag_->offset);
@@ -300,8 +343,7 @@ void TimelineView::paintEvent(QPaintEvent *) {
 }
 
 double TimelineView::horizontalFrames(int distance) const {
-    const int laneWidth = std::max(1, width() - TrackLabelWidth - RightMargin);
-    return double(distance) * frameCount_ / laneWidth;
+    return double(distance) * visibleFrames() / laneWidth();
 }
 
 double TimelineView::snapAdjustment(const QVector<double> &candidates, Qt::KeyboardModifiers modifiers,
@@ -340,7 +382,7 @@ double TimelineView::snapAdjustment(const QVector<double> &candidates, Qt::Keybo
 
 void TimelineView::seekAt(int x, Qt::KeyboardModifiers modifiers) {
     if (!frameCount_ || !seek) return;
-    const double candidate = horizontalFrames(x - TrackLabelWidth);
+    const double candidate = frameAt(x);
     const double target = candidate + snapAdjustment({candidate}, modifiers, 6, false);
     seek(qRound(std::clamp(target, 0.0, double(frameCount_ - 1))));
     update();
@@ -416,7 +458,7 @@ std::optional<bool> TimelineView::trimEdgeAt(const TimelineClip &clip, int x) co
 }
 
 const TimelineMarker *TimelineView::markerAt(const QPoint &point) const {
-    if (point.y() < MarkerTop || point.y() >= RulerHeight) return nullptr;
+    if (point.x() < TrackLabelWidth || point.y() < MarkerTop || point.y() >= RulerHeight) return nullptr;
     const TimelineMarker *closest = nullptr;
     double distance = 7;
     for (const auto &marker : markers_) {
@@ -448,8 +490,7 @@ void TimelineView::contextMenuEvent(QContextMenuEvent *event) {
     const auto &track = tracks_[row];
     int gap = -1;
     if (event->pos().x() >= TrackLabelWidth && frameCount_ > 0) {
-        const int frame = qRound(std::clamp(horizontalFrames(event->pos().x() - TrackLabelWidth),
-                                            0.0, double(frameCount_)));
+        const int frame = qRound(std::clamp(frameAt(event->pos().x()), 0.0, double(frameCount_)));
         const auto next = std::find_if(track.clips.begin(), track.clips.end(),
                                        [=](const auto &clip) { return clip.end > frame; });
         if (frame >= 0 && frame < frameCount_ && next != track.clips.end() && next->start > frame) gap = frame;

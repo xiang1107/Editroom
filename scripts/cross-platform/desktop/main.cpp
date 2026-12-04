@@ -54,6 +54,7 @@
 #include <QRegularExpressionValidator>
 #include <QSaveFile>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -66,6 +67,7 @@
 #include <QTemporaryFile>
 #include <QTextBoundaryFinder>
 #include <QTimer>
+#include <QToolButton>
 #include <QUrl>
 #include <QVideoWidget>
 #include <QVBoxLayout>
@@ -598,6 +600,9 @@ private:
         registerShortcut("ripple-tail", tr("Ripple trim end"), rippleTailAction_);
         registerShortcut("sticky-edges", tr("Sticky edges"), stickyEdgesAction_);
         registerShortcut("snapping", tr("Snapping"), snappingAction_);
+        registerShortcut("timeline-zoom-in", tr("Zoom in on timeline"), timelineZoomIn_);
+        registerShortcut("timeline-zoom-out", tr("Zoom out on timeline"), timelineZoomOut_);
+        registerShortcut("timeline-zoom-fit", tr("Fit timeline"), timelineZoomFit_);
         registerShortcut("duplicate", tr("Duplicate clip"), duplicateAction_);
         registerShortcut("detach-audio", tr("Detach audio"), detachAudioAction_);
         registerShortcut("freeze-frame", tr("Insert freeze frame"), freezeAction_);
@@ -923,6 +928,20 @@ private:
         addVideoTrack_->setObjectName("addVideoTrack");
         addAudioTrack_->setObjectName("addAudioTrack");
 
+        auto *view = menuBar()->addMenu(tr("&View"));
+        timelineZoomIn_ = view->addAction(tr("Zoom in on timeline"), this, [this] { timeline_->zoom(1.5); });
+        timelineZoomOut_ = view->addAction(tr("Zoom out on timeline"), this, [this] { timeline_->zoom(1 / 1.5); });
+        timelineZoomFit_ = view->addAction(tr("Fit timeline"), this, [this] { timeline_->zoomToFit(); });
+        timelineZoomIn_->setObjectName("timelineZoomIn");
+        timelineZoomOut_->setObjectName("timelineZoomOut");
+        timelineZoomFit_->setObjectName("timelineZoomFit");
+        timelineZoomIn_->setIconText(tr("+"));
+        timelineZoomOut_->setIconText(tr("−"));
+        timelineZoomFit_->setIconText(tr("Fit"));
+        timelineZoomIn_->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Equal), QKeySequence(Qt::Key_Equal)});
+        timelineZoomOut_->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Minus), QKeySequence(Qt::Key_Minus)});
+        timelineZoomFit_->setShortcuts({QKeySequence(Qt::SHIFT | Qt::Key_Z), QKeySequence(Qt::CTRL | Qt::Key_0)});
+
         auto *central = new QWidget;
         auto *layout = new QVBoxLayout(central);
         layout->setContentsMargins(14, 12, 14, 8);
@@ -1133,6 +1152,30 @@ private:
         timeline_ = new TimelineView;
         scroll->setWidget(timeline_);
         timelineLayout->addWidget(scroll, 1);
+        auto *timelineNavigation = new QHBoxLayout;
+        auto *timelineScroll = new QScrollBar(Qt::Horizontal);
+        timelineScroll->setObjectName("timelineScroll");
+        timelineScroll->setAccessibleName(tr("Scroll timeline"));
+        connect(timelineScroll, &QScrollBar::valueChanged, timeline_, &TimelineView::setFirstVisibleFrame);
+        timelineNavigation->addWidget(timelineScroll, 1);
+        for (auto *action : {timelineZoomOut_, timelineZoomIn_, timelineZoomFit_}) {
+            auto *button = new QToolButton;
+            button->setDefaultAction(action);
+            button->setAccessibleName(action->text());
+            timelineNavigation->addWidget(button);
+        }
+        timeline_->viewChanged = [this, timelineScroll](int first, int visible, int total) {
+            const QSignalBlocker block(timelineScroll);
+            timelineScroll->setRange(0, total - visible);
+            timelineScroll->setPageStep(visible);
+            timelineScroll->setValue(first);
+            timelineScroll->setEnabled(visible < total);
+            timelineZoomIn_->setEnabled(total > 0);
+            timelineZoomOut_->setEnabled(visible < total);
+            timelineZoomFit_->setEnabled(visible < total);
+        };
+        timeline_->zoomToFit();
+        timelineLayout->addLayout(timelineNavigation);
         workspace->addWidget(panels);
         workspace->addWidget(timelinePanel);
         workspace->setStretchFactor(0, 2);
@@ -4813,6 +4856,7 @@ private:
         if (indexChangedMedia) requestMediaIndex();
         showMarkers(project.markers);
         timeline_->setProject(frames_, fps_, project.tracks, project.markers);
+        if (opening) timeline_->zoomToFit();
         requestWaveforms();
         const auto focusClip = project.focusClip.isEmpty() ? selectedClip : project.focusClip;
         if (!focusClip.isEmpty()) timeline_->selectClip(focusClip);
@@ -5542,6 +5586,9 @@ private:
     QAction *rippleTailAction_;
     QAction *stickyEdgesAction_;
     QAction *snappingAction_;
+    QAction *timelineZoomIn_;
+    QAction *timelineZoomOut_;
+    QAction *timelineZoomFit_;
     QAction *addSolidAction_;
     QAction *addTitleAction_;
     QAction *editTitleAction_;
