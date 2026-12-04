@@ -420,8 +420,8 @@ public:
         timeline_->seek = [this](int frame) { seek(frame); };
         timeline_->skim = [this](std::optional<int> frame) { setSkimFrame(frame); };
         timeline_->selectionChanged = [this] { updateActions(); };
-        timeline_->moveSelection = [this](int frame, const QString &track) {
-            editTimeline("--move-to", frame, track);
+        timeline_->moveSelection = [this](int frame, const QString &track, const QString &anchor) {
+            editTimeline("--move-to", frame, track, anchor);
         };
         timeline_->trimSelection = [this](bool head, int offset) {
             const auto selected = timeline_->selectedClip();
@@ -493,7 +493,8 @@ public:
 
     bool startupPreviewVerified() const { return startupPreviewVerified_; }
 
-    void editTimeline(const QString &operation, int destination = -1, const QString &track = {}) {
+    void editTimeline(const QString &operation, int destination = -1, const QString &track = {},
+                      const QString &anchor = {}) {
         const bool deleting = operation == "--delete" || operation == "--ripple-delete";
         const bool moving = operation == "--move-to";
         if (deleting ? !deleteButton_->isEnabled()
@@ -509,6 +510,7 @@ public:
         const auto &selection = timeline_->selectedClips();
         if (selection.size() > 1) {
             if (!appendSelectionFile(arguments, selection)) return;
+            if (moving) arguments << "--selected-clip" << (anchor.isEmpty() ? selection.front() : anchor);
         } else if (!selection.isEmpty()) {
             arguments << "--selected-clip" << selection.front();
         }
@@ -5392,8 +5394,8 @@ private:
         splitButton_->setEnabled(openButton_->isEnabled() && !room_.isEmpty() && position_ > 0);
         trimButton_->setEnabled(splitButton_->isEnabled() && timeline_->canEditSelection());
         deleteButton_->setEnabled(openButton_->isEnabled() && timeline_->canEditSelection());
-        moveAction_->setEnabled(deleteButton_->isEnabled() && !timeline_->hasMultipleClipGroups());
-        duplicateAction_->setEnabled(moveAction_->isEnabled());
+        moveAction_->setEnabled(deleteButton_->isEnabled());
+        duplicateAction_->setEnabled(moveAction_->isEnabled() && !timeline_->hasMultipleClipGroups());
         closeGapsAction_->setEnabled(openButton_->isEnabled() && timeline_->canCloseAllGaps());
         const auto *source = selectedSourceClip();
         speedAction_->setEnabled(deleteButton_->isEnabled() && source);

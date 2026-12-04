@@ -3744,6 +3744,29 @@ def verify_clip_selection(room, invocation):
             "Pasting the selection changed offsets, duplicated links or overwrote untouched clips")
     require(edit("delete", "--delete") == [locked], "Deleting the selection left an unlocked clip or deleted a locked one")
 
+    moved = edit("move", "--move-to", "45", "--selected-clip", video["id"])
+    require(moved == [dict(base, start=1), dict(video, start=1.5), dict(audio, start=1), locked],
+            "Moving the selection changed a relative offset, link, or locked clip")
+
+    higher = dict(project["videoTracks"][1], id=uid("boxed move V3"))
+    source = room.with_name("boxed move source.room")
+    saved = json.loads(before)
+    saved["project"]["videoTracks"].append(higher)
+    source.write_text(json.dumps(saved), encoding="utf-8")
+    command = [*invocation[:-1], str(source)]
+    moved = edit("move across tracks", "--move-to", "45", "--selected-clip", video["id"],
+                 "--move-track", higher["id"], command=command)
+    require(moved == [dict(base, trackID=video["trackID"], start=1),
+                      dict(video, trackID=higher["id"], start=1.5), dict(audio, start=1), locked],
+            "Moving the selection across tracks lost the relative track spacing")
+    rejected = room.with_name("boxed rejected move.room")
+    for anchor, frame, track, reason in ((video["id"], "0", video["trackID"], b"before the start"),
+                                         (base["id"], "45", higher["id"], b"unlocked destination tracks")):
+        process = subprocess.run([*command, "--move-to", frame, "--selected-clip", anchor, "--move-track", track,
+                                  "--selection-file", str(selection), "--save-copy", str(rejected)], capture_output=True)
+        require(process.returncode != 0 and reason in process.stderr and not rejected.exists(),
+                "A group move outside the timeline or existing tracks wrote an edit")
+
     later = dict(base, id=uid("after boxed clips"), start=2.6, duration=0.3, sourceStart=0)
     source = room.with_name("boxed ripple source.room")
     saved = json.loads(before)
@@ -5142,7 +5165,7 @@ def main():
         verify_delete(room, invocation, tool, None if args.prepare_only else melt)
         print("PASS: deletion, linked and locked clips, and reopening an empty project", flush=True)
         verify_clip_selection(room, invocation)
-        print("PASS: split, trim, paste and ripple delete for multiple linked groups in one edit", flush=True)
+        print("PASS: split, trim, move, paste and ripple delete for multiple linked groups in one edit", flush=True)
         verify_drag_trim(room, invocation)
         print("PASS: timeline edge drags preserve linked offsets and stop at neighboring clips", flush=True)
         verify_sticky_trim(room)

@@ -104,7 +104,7 @@ public:
     std::function<void(int)> seek;
     std::function<void(std::optional<int>)> skim;
     std::function<void()> selectionChanged;
-    std::function<void(int, const QString &)> moveSelection;
+    std::function<void(int, const QString &, const QString &)> moveSelection;
     std::function<void(bool, int)> trimSelection;
     std::function<void(const QString &)> editMarker;
     std::function<void(const QString &, int)> moveMarker;
@@ -121,12 +121,14 @@ protected:
 
 private:
     struct ClipDrag {
+        QString anchor;
         int row;
         int start;
-        int length;
         QPoint press;
         int target;
         int targetRow;
+        bool group;
+        bool toggleOnClick;
         bool active = false;
         bool valid = true;
         bool canceled = false;
@@ -168,12 +170,13 @@ private:
     int rowAt(int y) const;
     void seekAt(int x, Qt::KeyboardModifiers modifiers);
     void updateDrag(const QPoint &point, Qt::KeyboardModifiers modifiers);
+    int movedRow(int row) const;
     void updateEdgeDrag(int x, Qt::KeyboardModifiers modifiers);
     void updateMarquee(const QPoint &point);
     void toggleClip(const TimelineClip &clip);
     double snapAdjustment(const QVector<double> &candidates, Qt::KeyboardModifiers modifiers, int pixels,
                           bool includePlayhead, const QString &excludedMarker = {},
-                          const TimelineClip *excludedClip = nullptr);
+                          const QSet<QString> *excludedClips = nullptr);
 
     std::vector<TimelineTrack> tracks_;
     QHash<QString, QVector<int>> waveforms_;

@@ -2751,7 +2751,8 @@ def track_settings_request(room, destination, request):
     return track_settings_copy(room, destination, request["track"], updates)
 
 
-def move_copy(room, destination, selected_clip, destination_frame, destination_track=None, *, overwrite=False):
+def move_copy(room, destination, selected_clip, destination_frame, destination_track=None, *, overwrite=False,
+              selection=None):
     validate_copy_path(destination)
     saved = read_room(room)
     timeline = load_timeline(room, saved)
@@ -2765,10 +2766,15 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
     if selected is None:
         raise ValueError("The selected clip is no longer in the project")
     link = selected.get("linkID")
-    moving = [clip for clip in project["clips"] if clip is selected or same_link(clip, link)]
+    if selection is None:
+        moving = [clip for clip in project["clips"] if clip is selected or same_link(clip, link)]
+    else:
+        moving = selected_groups(project, selection)
+        if selected not in moving:
+            raise ValueError("The move anchor must be part of the selection")
     moving_tracks = {clip["trackID"].lower() for clip in moving}
     locked = locked_tracks(project)
-    if moving_tracks & locked:
+    if any(clip["trackID"].lower() in locked for clip in moving):
         raise ValueError("The selection includes a clip on a locked track")
 
     same_track = True
@@ -2781,8 +2787,20 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         if target_id in locked:
             raise ValueError("The destination track is locked")
         same_track = selected["trackID"].lower() == target_id
-        selected["trackID"] = target["id"]
-        moving_tracks.add(target_id)
+        if selection is None:
+            selected["trackID"] = target["id"]
+        else:
+            tracks = project[kind + "Tracks"]
+            indices = {track["id"].lower(): index for index, track in enumerate(tracks)}
+            track_shift = indices[target_id] - indices[selected["trackID"].lower()]
+            for clip in moving:
+                index = indices.get(clip["trackID"].lower())
+                if index is None:
+                    continue
+                index += track_shift
+                if not 0 <= index < len(tracks) or tracks[index]["id"].lower() in locked:
+                    raise ValueError("The group must fit on unlocked destination tracks")
+                clip["trackID"] = tracks[index]["id"]
 
     fps = Fraction(timeline["fps"])
     at_same_frame = frame(selected["start"], fps) == destination_frame
@@ -2793,7 +2811,7 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
     for clip in moving:
         start = Fraction(str(clip["start"])) + delta
         if start < -epsilon:
-            raise ValueError("The move would place a linked clip before the start of the timeline")
+            raise ValueError("The move would place a clip before the start of the timeline")
         if overwrite and (start + Fraction(str(clip["duration"]))) * fps > last_frame:
             raise ValueError("The moved clip must fit within the timeline")
         clip["start"] = float(max(0, start))
@@ -2802,6 +2820,7 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         moving_ids = {clip["id"] for clip in moving}
         project["clips"] = [clip for clip in project["clips"] if clip["id"] not in moving_ids]
         overwrite_clips(project, moving)
+    moving_tracks.update(clip["trackID"].lower() for clip in moving)
     intervals = {track: [] for track in moving_tracks}
     for clip in project["clips"]:
         track = clip["trackID"].lower()
@@ -2812,7 +2831,10 @@ def move_copy(room, destination, selected_clip, destination_frame, destination_t
         track.sort()
         if any(end > next_start + epsilon for (_, end), (next_start, _) in zip(track, track[1:])):
             raise ValueError("The move would overlap another clip on the same track")
-    return dict(write_project_copy(saved, room, destination), editResult={"clips": moving})
+    result = dict(write_project_copy(saved, room, destination), editResult={"clips": moving})
+    if selection is not None:
+        result["focusClips"] = [clip["id"] for clip in moving]
+    return result
 
 
 def overwrite_clips(project, inserted):
@@ -7617,9 +7639,12 @@ def main():
         parser.error("An edit requires --save-copy and cannot be combined with --render")
     if args.selected_clip is not None and operation in (None, "place-source", "append", "track", "relink", "add-solid", "insert-title", "paste", "marker", "sequence", "sequence-color", "magic-plan", "close-gap", "captions-visible", "caption-style", "caption-text"):
         parser.error("--selected-clip requires a clip edit")
-    if args.selection_file is not None and (args.selected_clip is not None or operation not in
-                                           ("split", "trim-head", "trim-tail", "delete", "paste")):
-        parser.error("--selection-file requires a split, trim, delete or paste without --selected-clip")
+    if args.selection_file is not None:
+        if operation == "move":
+            if args.selected_clip is None:
+                parser.error("Use --selected-clip to specify the move anchor")
+        elif args.selected_clip is not None or operation not in ("split", "trim-head", "trim-tail", "delete", "paste"):
+            parser.error("--selection-file requires a split, trim, delete, move or paste")
     if args.folder_scan_active is not None and not (args.link_media_folder or args.refresh_media_folders):
         parser.error("--folder-scan-active needs a folder import or refresh")
     if args.match_first_video and not args.append_media:
@@ -7805,7 +7830,8 @@ def main():
         elif operation == "place-source":
             timeline = place_media_copy(room, args.save_copy.resolve(), json.loads(args.place_source))
         elif operation == "move":
-            timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track)
+            timeline = move_copy(room, args.save_copy.resolve(), args.selected_clip, frame_number, args.move_track,
+                                 selection=selection)
         elif args.sequence:
             width, height, rate = args.sequence
             timeline = sequence_copy(room, args.save_copy.resolve(), int(width), int(height), rate)
