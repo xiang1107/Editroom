@@ -44,6 +44,7 @@ void TimelineView::setProject(int frameCount, double frameRate, std::vector<Time
     frameCount_ = frameCount;
     fps_ = frameRate;
     position_ = 0;
+    skimPosition_.reset();
     tracks_ = std::move(tracks);
     QSet<QString> used;
     for (const auto &track : tracks_)
@@ -92,6 +93,17 @@ void TimelineView::receiveWaveforms(const QList<QPair<QString, QString>> &batch,
 void TimelineView::setPosition(int frame) {
     position_ = frame;
     update();
+}
+
+void TimelineView::setSkimPosition(std::optional<int> frame) {
+    const auto redraw = [this](std::optional<int> position) {
+        if (!position) return;
+        const auto x = frameX(*position);
+        if (x >= TrackLabelWidth && x < width()) update(int(x) - 1, 0, 3, height());
+    };
+    redraw(skimPosition_);
+    skimPosition_ = frame;
+    redraw(skimPosition_);
 }
 
 void TimelineView::setRange(int start, int end) {
@@ -340,6 +352,11 @@ void TimelineView::paintEvent(QPaintEvent *) {
     marker << QPointF(cursor - 5, 2) << QPointF(cursor + 5, 2) << QPointF(cursor, 9);
     painter.setBrush(QColor("#a7bcff"));
     painter.drawPolygon(marker);
+    if (skimPosition_) {
+        const auto x = frameX(*skimPosition_);
+        painter.setPen(QColor("#f0503c"));
+        painter.drawLine(QPointF(x, 0), QPointF(x, height()));
+    }
 }
 
 double TimelineView::horizontalFrames(int distance) const {
@@ -500,6 +517,7 @@ void TimelineView::contextMenuEvent(QContextMenuEvent *event) {
 
 void TimelineView::mousePressEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton) return;
+    if (skim) skim(std::nullopt);
     if (const auto *marker = markerAt(event->pos())) {
         markerDrag_ = MarkerDrag{marker->id, marker->frame, marker->frame, event->pos()};
         return;
@@ -538,12 +556,24 @@ void TimelineView::mouseMoveEvent(QMouseEvent *event) {
             setCursor(Qt::SizeHorCursor);
         else
             unsetCursor();
+        if (skim) {
+            const int x = event->pos().x();
+            if (frameCount_ && x >= TrackLabelWidth && x <= TrackLabelWidth + laneWidth())
+                skim(qRound(std::clamp(frameAt(x), 0.0, double(frameCount_ - 1))));
+            else
+                skim(std::nullopt);
+        }
         return;
     }
     if (markerDrag_) updateMarkerDrag(event->pos(), event->modifiers());
     else if (edgeDrag_) updateEdgeDrag(event->pos().x(), event->modifiers());
     else if (drag_) updateDrag(event->pos(), event->modifiers());
     else seekAt(event->pos().x(), event->modifiers());
+}
+
+void TimelineView::leaveEvent(QEvent *event) {
+    if (skim) skim(std::nullopt);
+    QWidget::leaveEvent(event);
 }
 
 void TimelineView::mouseDoubleClickEvent(QMouseEvent *event) {

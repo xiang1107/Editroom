@@ -80,6 +80,7 @@ public:
     QList<QPair<QString, QString>> missingWaveforms() const;
     void receiveWaveforms(const QList<QPair<QString, QString>> &batch, const QJsonObject &peaks);
     void setPosition(int frame);
+    void setSkimPosition(std::optional<int> frame);
     void setRange(int start, int end);
     void zoom(double factor);
     void zoomToFit();
@@ -96,6 +97,7 @@ public:
     void clearSelection();
     void selectClip(const QString &id);
     std::function<void(int)> seek;
+    std::function<void(std::optional<int>)> skim;
     std::function<void()> selectionChanged;
     std::function<void(int, const QString &)> moveSelection;
     std::function<void(bool, int)> trimSelection;
@@ -109,6 +111,7 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
@@ -164,6 +167,7 @@ private:
     int firstVisibleFrame_ = 0;
     int zoomedFrames_ = 0;
     int position_ = 0;
+    std::optional<int> skimPosition_;
     double fps_ = 30;
     QString selected_;
     std::optional<ClipDrag> drag_;
