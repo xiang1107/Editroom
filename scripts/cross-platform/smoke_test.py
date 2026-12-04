@@ -2275,9 +2275,13 @@ def verify_hlg_sequence(room, tool, probe, melt=None):
 
     step = signal_at(0.15)
     top = step[8 * width:9 * width]
-    require(len(set(top)) > 450 and abs(top[830] - 894) <= 12
-            and abs(step[(height // 2) * width + width // 2] - top[width // 2]) > 35,
-            f"HDR compositing lost source depth, its bright step, or its inset SDR picture: {len(set(top))}")
+    levels = len(set(top))
+    highlight = top[830]
+    base = top[width // 2]
+    inset = step[(height // 2) * width + width // 2]
+    require(levels > 450 and abs(highlight - 894) <= 12 and abs(inset - base) > 35,
+            f"HDR compositing failed: ramp levels={levels}, highlight={highlight} (source 894), "
+            f"ramp center={base}, inset SDR center={inset}, MLT {mlt_version}")
     white_signal = signal_at(0.62)[(height // 2) * width + width // 2]
     require(abs(white_signal - 721) < 9, f"SDR graphic white exceeded the HLG reference: {white_signal}")
     marked = room.with_name("square marked HDR sequence.mp4")
