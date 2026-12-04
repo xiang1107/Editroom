@@ -3,7 +3,7 @@
 
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -121,8 +121,11 @@ def build_installer(compiler, bundle, output):
                 commands.write(f'RMDir "$INSTDIR\\{relative}"\n')
             elif relative != r"bin\Editroom.exe":
                 commands.write(f'Delete "$INSTDIR\\{relative}"\n')
-    subprocess.run([str(compiler), "-V2", "-WX", f"-DINSTALLER_OUT={output}", f"-DBUNDLE_DIR={bundle}",
-                    f"-DUNINSTALL_FILES={manifest}", str(HERE / "windows_installer.nsi")],
+    compiler_path = PureWindowsPath if sys.platform == "win32" else Path
+    print("Compiling the Windows setup executable", flush=True)
+    subprocess.run([str(compiler), "-V2", "-WX", f"-DINSTALLER_OUT={compiler_path(str(output))}",
+                    f"-DBUNDLE_FILES={compiler_path(str(bundle)) / '*'}",
+                    f"-DUNINSTALL_FILES={compiler_path(str(manifest))}", str(HERE / "windows_installer.nsi")],
                    check=True, timeout=300)
 
 
@@ -132,6 +135,7 @@ def verify_installation(installer, working):
     if installed.exists() or shortcut.exists():
         raise ValueError("Installer verification requires a Windows user without an existing Editroom installation")
     working.mkdir()
+    print("Installing and reinstalling Editroom for the runner user", flush=True)
     subprocess.run([str(installer), "/S"], check=True, timeout=120)
     user_file = installed / "preserved project.room"
     user_file.write_text("User file", encoding="utf-8")
@@ -178,12 +182,12 @@ def main():
         if args.preview:
             with (bundle / "README.txt").open("a", encoding="utf-8") as readme:
                 readme.write("\nTest build for SDR editing and export. HDR export is under validation.\n")
-        verify(bundle, working, preview=args.preview)
         if installer:
             setup = working / "Editroom-Setup.exe"
             build_installer(args.prefix.resolve() / "bin" / "makensis.exe", bundle, setup)
             if args.check_install:
                 verify_installation(setup, working / "installed media tests")
+        verify(bundle, working, preview=args.preview)
         archive = Path(shutil.make_archive(str(working / "package"), "zip", working, bundle.name))
         if installer:
             installer.parent.mkdir(parents=True, exist_ok=True)
